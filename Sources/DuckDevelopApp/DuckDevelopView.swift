@@ -21,7 +21,7 @@ struct DuckDevelopView: View {
 
     var body: some View {
         ZStack {
-            Color(nsColor: .windowBackgroundColor)
+            Color.black
                 .ignoresSafeArea()
 
             // Main Canvas + Interactive Overlays
@@ -76,8 +76,7 @@ struct DuckDevelopView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1))
+                    .duckGlassCapsule()
                     .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
                     .padding(.top, 58)
                     Spacer()
@@ -157,8 +156,7 @@ struct DuckDevelopView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
+            .duckGlassCapsule(interactive: true)
 
             Spacer(minLength: 8)
 
@@ -195,8 +193,7 @@ struct DuckDevelopView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
+                .duckGlassCapsule(interactive: true)
             }
 
             Spacer(minLength: 8)
@@ -262,8 +259,7 @@ struct DuckDevelopView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
+            .duckGlassCapsule(interactive: true)
         }
     }
 
@@ -438,15 +434,27 @@ struct DuckDevelopView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 380)
-            Button {
-                model.openPhotoPanel()
-            } label: {
-                Label("Open Photo…", systemImage: "folder")
-                    .font(.system(size: 13, weight: .semibold))
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+            HStack(spacing: 10) {
+                Button {
+                    model.openFolderPanel()
+                } label: {
+                    Label("Open Folder…", systemImage: "folder.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button {
+                    model.openPhotoPanel()
+                } label: {
+                    Label("Open Photos…", systemImage: "photo.on.rectangle")
+                        .font(.system(size: 13, weight: .semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.bordered)
             }
-            .buttonStyle(.borderedProminent)
         }
     }
 
@@ -506,12 +514,7 @@ struct DuckDevelopView: View {
                 .padding(10)
             }
         }
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(.white.opacity(0.14), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.32), radius: 16, y: 6)
+        .duckGlassPanel(cornerRadius: 18)
     }
 
     // MARK: - Bottom Liquid Glass Filmstrip
@@ -579,12 +582,7 @@ struct DuckDevelopView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .frame(height: 76)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(.white.opacity(0.16), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
+        .duckGlassPanel(cornerRadius: 16)
     }
 }
 

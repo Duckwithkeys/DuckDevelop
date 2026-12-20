@@ -557,27 +557,63 @@ final class DuckDevelopModel: ObservableObject {
     func openPhotoPanel() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = [.image, .rawImage]
-        panel.message = "Choose one or more RAW or JPEG photos to develop"
+        panel.allowedContentTypes = [.image, .rawImage, .folder]
+        panel.message = "Choose photos or a folder to develop"
         if panel.runModal() == .OK, !panel.urls.isEmpty {
             openPhotos(urls: panel.urls)
         }
     }
 
+    func openFolderPanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a folder of RAW or JPEG photos to develop"
+        if panel.runModal() == .OK, let folder = panel.url {
+            openPhotos(urls: [folder])
+        }
+    }
+
     func openPhotos(urls: [URL]) {
+        // Expand any selected directories into their supported RAW/JPEG files
+        let fm = FileManager.default
+        let supported = PairedPhotoSource.rawExtensions.union(PairedPhotoSource.renderedExtensions)
+        var expanded: [URL] = []
+        for url in urls {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                if let entries = try? fm.contentsOfDirectory(
+                    at: url,
+                    includingPropertiesForKeys: [.isRegularFileKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    let matching = entries
+                        .filter { supported.contains($0.pathExtension.lowercased()) }
+                        .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+                    expanded.append(contentsOf: matching)
+                }
+            } else if supported.contains(url.pathExtension.lowercased()) {
+                expanded.append(url)
+            }
+        }
+
         // Deduplicate paired RAW+JPEG stems so each shot appears once in the filmstrip
         var seenStems = Set<String>()
         var items: [FilmstripItem] = []
-        for url in urls {
+        for url in expanded {
             let pair = PairedPhotoSource.discover(for: url)
             let stemKey = (pair.rawURL ?? pair.jpegURL)?.deletingPathExtension().path.lowercased() ?? url.path.lowercased()
             if seenStems.insert(stemKey).inserted {
                 items.append(FilmstripItem(source: pair, thumbnail: nil))
             }
         }
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty else {
+            statusBanner = "No supported RAW or JPEG photos found."
+            return
+        }
         filmstrip = items
         currentFilmstripIndex = 0
         loadFilmstripItem(at: 0)

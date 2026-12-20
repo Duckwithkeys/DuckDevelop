@@ -26,10 +26,15 @@ struct DuckDevelopApp: App {
         .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Open Photos…") {
+                Button("Open Photos or Folder…") {
                     model.openPhotoPanel()
                 }
                 .keyboardShortcut("o", modifiers: .command)
+
+                Button("Open Folder…") {
+                    model.openFolderPanel()
+                }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
 
                 Button("Save Recipe") {
                     model.saveRecipe()
