@@ -309,6 +309,8 @@ final class DuckDevelopModel: ObservableObject {
     @Published var pairedSource: PairedPhotoSource?
     @Published var photoInfo: PhotoInfo?
     @Published var previewImage: NSImage?
+    @Published var regionImage: NSImage?
+    @Published var regionRectNormalized: CGRect?
     @Published var scopeData: ScopeData?
     @Published var renderMs: Double = 0
     @Published var isLoading = false
@@ -372,6 +374,8 @@ final class DuckDevelopModel: ObservableObject {
     private var latestFrameHeight: UInt32 = 0
     private var downloadPollTimer: Timer?
     private var autoSaveTask: Task<Void, Never>?
+    private var viewportRegionTask: Task<Void, Never>?
+    private var isInRegionView = false
 
     init() {
         setupEngine()
@@ -475,21 +479,41 @@ final class DuckDevelopModel: ObservableObject {
 
         relay.onFrame = { [weak self] frame in
             let image = Self.makeNSImage(from: frame)
-            let scope = ScopeData.compute(rgba: frame.rgba, width: Int(frame.width), height: Int(frame.height))
             let rev = frame.revision
             let ms = frame.renderMs
+            let region = frame.region
+            let scope = (region == nil)
+                ? ScopeData.compute(rgba: frame.rgba, width: Int(frame.width), height: Int(frame.height))
+                : nil
             let rgba = frame.rgba
             let w = frame.width
             let h = frame.height
             Task { @MainActor [weak self] in
                 guard let self, rev >= self.shownRevision else { return }
                 self.shownRevision = rev
-                self.previewImage = image
-                self.scopeData = scope
                 self.renderMs = ms
-                self.latestFrameRGBA = rgba
-                self.latestFrameWidth = w
-                self.latestFrameHeight = h
+                if let reg = region, reg.count == 4,
+                   let info = self.photoInfo, info.width > 0, info.height > 0 {
+                    let fw = CGFloat(info.width)
+                    let fh = CGFloat(info.height)
+                    self.regionImage = image
+                    self.regionRectNormalized = CGRect(
+                        x: CGFloat(reg[0]) / fw,
+                        y: CGFloat(reg[1]) / fh,
+                        width: CGFloat(reg[2]) / fw,
+                        height: CGFloat(reg[3]) / fh
+                    )
+                } else {
+                    self.previewImage = image
+                    if let scope { self.scopeData = scope }
+                    self.latestFrameRGBA = rgba
+                    self.latestFrameWidth = w
+                    self.latestFrameHeight = h
+                    if self.zoomScale <= 1.05 {
+                        self.regionImage = nil
+                        self.regionRectNormalized = nil
+                    }
+                }
                 self.isLoading = false
             }
         }
@@ -636,6 +660,12 @@ final class DuckDevelopModel: ObservableObject {
                     self.extended = ext
                     self.zoomScale = 1.0
                     self.panOffset = .zero
+                    self.regionImage = nil
+                    self.regionRectNormalized = nil
+                    if self.isInRegionView {
+                        self.isInRegionView = false
+                        self.editor?.setView(maxEdge: 2048)
+                    }
                 }
             } catch let err as EditorError {
                 await MainActor.run { [weak self] in
@@ -651,6 +681,45 @@ final class DuckDevelopModel: ObservableObject {
                     self.statusBanner = "Could not open photo: \(error.localizedDescription)"
                 }
             }
+        }
+    }
+
+    // MARK: - Full-Resolution 1:1 Pixel Viewport Zoom (RAWmakase View::Region)
+
+    func updateViewportRegion(availRect: CGRect, imgRect: CGRect) {
+        viewportRegionTask?.cancel()
+        guard let editor, let info = photoInfo, info.width > 0, info.height > 0 else { return }
+        if zoomScale <= 1.05 {
+            if isInRegionView {
+                isInRegionView = false
+                regionImage = nil
+                regionRectNormalized = nil
+                editor.setView(maxEdge: 2048)
+            }
+            return
+        }
+        let fullW = Int(info.width)
+        let fullH = Int(info.height)
+        viewportRegionTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 45_000_000)
+            guard let self, !Task.isCancelled, self.zoomScale > 1.05 else { return }
+            let visible = availRect.intersection(imgRect)
+            guard !visible.isNull, visible.width > 4, visible.height > 4 else { return }
+            // Normalize visible rect to [0, 1] in image space with 12% overscan for silky micro-pans
+            let nx0 = (visible.minX - imgRect.minX) / max(1, imgRect.width)
+            let ny0 = (visible.minY - imgRect.minY) / max(1, imgRect.height)
+            let nw = visible.width / max(1, imgRect.width)
+            let nh = visible.height / max(1, imgRect.height)
+            let padX = nw * 0.12
+            let padY = nh * 0.12
+            let rx0 = max(0, Int(floor((nx0 - padX) * CGFloat(fullW))))
+            let ry0 = max(0, Int(floor((ny0 - padY) * CGFloat(fullH))))
+            let rx1 = min(fullW, Int(ceil((nx0 + nw + padX) * CGFloat(fullW))))
+            let ry1 = min(fullH, Int(ceil((ny0 + nh + padY) * CGFloat(fullH))))
+            let rw = max(16, rx1 - rx0)
+            let rh = max(16, ry1 - ry0)
+            self.isInRegionView = true
+            editor.setViewRegion(x: UInt32(rx0), y: UInt32(ry0), width: UInt32(rw), height: UInt32(rh))
         }
     }
 

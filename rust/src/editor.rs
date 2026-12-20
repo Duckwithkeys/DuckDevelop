@@ -233,6 +233,7 @@ pub struct Frame {
     pub rgba: Vec<u8>,
     pub gpu: bool,
     pub render_ms: f64,
+    pub region: Option<Vec<u32>>,
 }
 
 #[uniffi::export(callback_interface)]
@@ -274,6 +275,10 @@ impl Editor {
                         let started = Instant::now();
                         let (draft, gpu) = (frame.is_draft(), frame.on_gpu());
                         let (width, height) = (frame.width(), frame.height());
+                        let region = match frame.view() {
+                            View::Region(r) => Some(r.to_vec()),
+                            _ => None,
+                        };
                         let rgba = frame.into_rgba8();
                         sink.frame(Frame {
                             revision: tag,
@@ -283,6 +288,7 @@ impl Editor {
                             rgba,
                             gpu,
                             render_ms: (took + started.elapsed()).as_secs_f64() * 1000.,
+                            region,
                         });
                     }
                     Rendered::Failed { tag, error } => sink.failed(tag, format!("{error:#}")),
@@ -310,6 +316,12 @@ impl Editor {
                 is_builtin: p.is_builtin(),
             })
             .collect()
+    }
+
+    pub fn set_view_region(&self, x: u32, y: u32, width: u32, height: u32) {
+        let _ = self
+            .editor
+            .set_view(View::Region([x, y, width.max(1), height.max(1)]));
     }
 
     pub fn ask(&self) -> u64 {

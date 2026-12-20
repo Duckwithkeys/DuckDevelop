@@ -361,7 +361,29 @@ struct DuckDevelopView: View {
                                 }
                         )
 
+                    // Razor-sharp 100% native-pixel Metal tile overlay when zoomed in!
+                    if model.zoomScale > 1.05,
+                       let regImg = model.regionImage,
+                       let norm = model.regionRectNormalized {
+                        let regW = norm.width * imgRect.width
+                        let regH = norm.height * imgRect.height
+                        let regMidX = imgRect.minX + norm.midX * imgRect.width
+                        let regMidY = imgRect.minY + norm.midY * imgRect.height
+                        Image(nsImage: regImg)
+                            .resizable()
+                            .interpolation(model.zoomScale >= 6 ? .none : .high)
+                            .frame(width: regW, height: regH)
+                            .position(x: regMidX, y: regMidY)
+                            .allowsHitTesting(false)
+                    }
+
                     CanvasInteractiveOverlay(model: model, imageRect: imgRect)
+                        .onChange(of: model.zoomScale) { _, _ in
+                            model.updateViewportRegion(availRect: availRect, imgRect: imgRect)
+                        }
+                        .onChange(of: model.panOffset) { _, _ in
+                            model.updateViewportRegion(availRect: availRect, imgRect: imgRect)
+                        }
                 } else if model.isLoading {
                     VStack(spacing: 10) {
                         ProgressView().controlSize(.large)
