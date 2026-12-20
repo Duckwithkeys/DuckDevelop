@@ -25,6 +25,7 @@ struct DuckDevelopApp: App {
                 .preferredColorScheme(.dark)
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)
+                    Self.applyDockIcon()
                     NSApp.activate(ignoringOtherApps: true)
                 }
         }
@@ -92,6 +93,16 @@ struct DuckDevelopApp: App {
                     .keyboardShortcut("z", modifiers: [.command, .shift])
                     .disabled(!(model.history?.canRedo ?? false))
             }
+        }
+    }
+
+    @MainActor
+    private static func applyDockIcon() {
+        let isDark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
+        let iconName = isDark ? "AppIcon-Dark" : "AppIcon-Light"
+        if let url = Bundle.module.url(forResource: iconName, withExtension: "png", subdirectory: "Resources/AppIcons"),
+           let image = NSImage(contentsOf: url) {
+            NSApp.applicationIconImage = image
         }
     }
 }

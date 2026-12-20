@@ -123,21 +123,28 @@ struct DuckDevelopView: View {
                             sourcePill("RAW", isActive: src.active == .raw, color: .blue) {
                                 model.switchSourceKind(.raw)
                             }
-                            sourcePill("JPEG", isActive: src.active == .jpeg, color: .green) {
+                            sourcePill(src.renderedLabel, isActive: src.active == .jpeg, color: .green) {
                                 model.switchSourceKind(.jpeg)
                             }
                         }
                         .padding(2)
                         .background(.black.opacity(0.25), in: Capsule())
-                    } else {
-                        let isRaw = src.rawURL != nil
-                        Text(isRaw ? "RAW" : "JPEG")
+                    } else if src.rawURL != nil {
+                        Text("RAW")
                             .font(.system(size: 9, weight: .bold))
                             .fixedSize()
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background((isRaw ? Color.blue : Color.green).opacity(0.28), in: Capsule())
-                            .foregroundStyle(isRaw ? Color.blue : Color.green)
+                            .background(Color.blue.opacity(0.28), in: Capsule())
+                            .foregroundStyle(Color.blue)
+                    } else if src.jpegURL != nil {
+                        Text(src.renderedLabel)
+                            .font(.system(size: 9, weight: .bold))
+                            .fixedSize()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.28), in: Capsule())
+                            .foregroundStyle(Color.green)
                     }
                 }
                 .padding(.horizontal, 4)
@@ -501,6 +508,14 @@ struct DuckDevelopView: View {
                                             .padding(.horizontal, 3)
                                             .padding(.vertical, 1)
                                             .background(Color.blue.opacity(0.85), in: RoundedRectangle(cornerRadius: 3))
+                                            .foregroundStyle(.white)
+                                            .padding(3)
+                                    } else if item.source.jpegURL != nil {
+                                        Text(item.source.renderedLabel)
+                                            .font(.system(size: 7, weight: .bold))
+                                            .padding(.horizontal, 3)
+                                            .padding(.vertical, 1)
+                                            .background(Color.green.opacity(0.85), in: RoundedRectangle(cornerRadius: 3))
                                             .foregroundStyle(.white)
                                             .padding(3)
                                     }

@@ -14,6 +14,9 @@ let package = Package(
             name: "DuckDevelopApp",
             dependencies: ["DuckDevelopBinding"],
             path: "Sources/DuckDevelopApp",
+            resources: [
+                .copy("Resources"),
+            ],
             linkerSettings: [
                 .linkedFramework("CoreML"),
                 .linkedFramework("Metal"),

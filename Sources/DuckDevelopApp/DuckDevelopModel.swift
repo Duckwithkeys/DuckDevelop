@@ -132,6 +132,21 @@ struct PairedPhotoSource: Equatable, Sendable {
 
     var hasBoth: Bool { rawURL != nil && jpegURL != nil }
 
+    var renderedLabel: String {
+        guard let ext = jpegURL?.pathExtension.lowercased(), !ext.isEmpty else { return "JPEG" }
+        switch ext {
+        case "jpg", "jpeg": return "JPEG"
+        case "hif": return "HIF"
+        case "heif": return "HEIF"
+        case "heic": return "HEIC"
+        case "png": return "PNG"
+        case "tif", "tiff": return "TIFF"
+        case "jxl": return "JXL"
+        case "webp": return "WEBP"
+        default: return ext.uppercased()
+        }
+    }
+
     var baseName: String {
         (rawURL ?? jpegURL)?.deletingPathExtension().lastPathComponent ?? "Untitled"
     }
@@ -150,7 +165,7 @@ struct PairedPhotoSource: Equatable, Sendable {
         "raf", "dng", "arw", "cr2", "cr3", "nef", "nrw", "orf", "rw2", "pef", "srw", "iiq", "3fr"
     ]
     static let renderedExtensions: Set<String> = [
-        "jpg", "jpeg", "heic", "heif", "png", "tif", "tiff", "jxl"
+        "jpg", "jpeg", "hif", "heic", "heif", "png", "tif", "tiff", "jxl", "webp"
     ]
 
     static func discover(for url: URL) -> PairedPhotoSource {
