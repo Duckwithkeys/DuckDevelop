@@ -377,7 +377,7 @@ struct MaskCanvasOverlay: View {
 
                     Color.black.opacity(0.001)
                         .frame(width: imageRect.width, height: imageRect.height)
-                        .position(x: imageRect.midX, y: imageRect.midY)
+                        .contentShape(Rectangle())
                         .onContinuousHover { phase in
                             switch phase {
                             case .active(let loc):
@@ -405,6 +405,7 @@ struct MaskCanvasOverlay: View {
                                     }
                                 }
                         )
+                        .position(x: imageRect.midX, y: imageRect.midY)
 
                     // Live in-flight stroke preview
                     if !activeStroke.isEmpty {

@@ -257,10 +257,26 @@ pub fn generate_mask_bitmap(
         _ => return Err(format!("Unsupported AI mask kind: {kind}")),
     };
 
-    if kind == "background" {
-        for b in &mut cov_data {
-            *b = 255u8.saturating_sub(*b);
+    let total_px = cov_data.len().max(1);
+    let active_px = cov_data.iter().filter(|&&b| b > 16).count();
+    let ratio = active_px as f32 / total_px as f32;
+
+    match kind {
+        "subject" if ratio < 0.001 => {
+            return Err("No subject detected in this photo.".into());
         }
+        "background" => {
+            if ratio < 0.001 || ratio > 0.995 {
+                return Err("No distinct background detected in this photo.".into());
+            }
+            for b in &mut cov_data {
+                *b = 255u8.saturating_sub(*b);
+            }
+        }
+        "sky" if ratio < 0.001 => {
+            return Err("No sky detected in this photo.".into());
+        }
+        _ => {}
     }
 
     let bw = cov_w as u32;
