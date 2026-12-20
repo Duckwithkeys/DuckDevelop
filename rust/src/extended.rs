@@ -378,7 +378,8 @@ pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
                 .first()
                 .map(|c| c.kind.clone())
                 .unwrap_or_else(|| "Mask".to_string());
-            let (preview_w, preview_h, preview_alpha) = rasterize_group_preview(m, 224, 160);
+            let (preview_w, preview_h, preview_alpha) =
+                rasterize_group_preview(m, r.crop, 224, 160);
 
             MaskItem {
                 index: i as u32,
@@ -747,10 +748,22 @@ pub fn update_component_geometry(
 
 /// Rasterizes the full composited alpha preview (0..255) for a `MaskGroup` across all
 /// components (AI Bitmap, Brush strokes, Linear & Radial gradients) with Add/Subtract/Intersect.
-pub fn rasterize_group_preview(group: &MaskGroup, w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+pub fn rasterize_group_preview(
+    group: &MaskGroup,
+    crop: [f32; 4],
+    w: u32,
+    h: u32,
+) -> (u32, u32, Vec<u8>) {
     if group.components.is_empty() {
         return (0, 0, Vec::new());
     }
+    let cl = crop[0].clamp(0.0, 0.99);
+    let ct = crop[1].clamp(0.0, 0.99);
+    let cr = crop[2].clamp(cl + 0.01, 1.0);
+    let cb = crop[3].clamp(ct + 0.01, 1.0);
+    let cw = cr - cl;
+    let ch = cb - ct;
+
     let n = (w as usize) * (h as usize);
     let mut acc = vec![0.0f32; n];
 
@@ -762,9 +775,11 @@ pub fn rasterize_group_preview(group: &MaskGroup, w: u32, h: u32) -> (u32, u32, 
                     let bw = bmp.width.max(1);
                     let bh = bmp.height.max(1);
                     for y in 0..h {
-                        let sy = (((y as f32 + 0.5) * bh as f32 / h as f32) as u32).min(bh - 1);
+                        let ny = ct + ((y as f32 + 0.5) / h as f32) * ch;
+                        let sy = ((ny * bh as f32) as u32).min(bh - 1);
                         for x in 0..w {
-                            let sx = (((x as f32 + 0.5) * bw as f32 / w as f32) as u32).min(bw - 1);
+                            let nx = cl + ((x as f32 + 0.5) / w as f32) * cw;
+                            let sx = ((nx * bw as f32) as u32).min(bw - 1);
                             layer[(y * w + x) as usize] =
                                 bmp.data[(sy * bw + sx) as usize] as f32 / 255.0;
                         }
@@ -776,9 +791,9 @@ pub fn rasterize_group_preview(group: &MaskGroup, w: u32, h: u32) -> (u32, u32, 
                 let dy = to[1] - from[1];
                 let len2 = (dx * dx + dy * dy).max(1e-5);
                 for y in 0..h {
-                    let ny = (y as f32 + 0.5) / h as f32;
+                    let ny = ct + ((y as f32 + 0.5) / h as f32) * ch;
                     for x in 0..w {
-                        let nx = (x as f32 + 0.5) / w as f32;
+                        let nx = cl + ((x as f32 + 0.5) / w as f32) * cw;
                         let t = (((nx - from[0]) * dx + (ny - from[1]) * dy) / len2).clamp(0.0, 1.0);
                         let smooth = 1.0 - (t * t * (3.0 - 2.0 * t));
                         layer[(y * w + x) as usize] = smooth;
@@ -795,10 +810,10 @@ pub fn rasterize_group_preview(group: &MaskGroup, w: u32, h: u32) -> (u32, u32, 
                 let ry = radii[1].max(0.01);
                 let inner = (1.0 - feather.clamp(0.0, 0.99)).max(0.01);
                 for y in 0..h {
-                    let ny = (y as f32 + 0.5) / h as f32;
+                    let ny = ct + ((y as f32 + 0.5) / h as f32) * ch;
                     let dy = (ny - center[1]) / ry;
                     for x in 0..w {
-                        let nx = (x as f32 + 0.5) / w as f32;
+                        let nx = cl + ((x as f32 + 0.5) / w as f32) * cw;
                         let dx = (nx - center[0]) / rx;
                         let d = (dx * dx + dy * dy).sqrt();
                         let v = if d <= inner {
@@ -821,7 +836,6 @@ pub fn rasterize_group_preview(group: &MaskGroup, w: u32, h: u32) -> (u32, u32, 
                     if pts.is_empty() {
                         continue;
                     }
-                    // Bounding box in grid coords for speed
                     let (mut min_x, mut min_y, mut max_x, mut max_y) = (1.0f32, 1.0f32, 0.0f32, 0.0f32);
                     for p in pts.iter() {
                         min_x = min_x.min(p[0] - r);
@@ -829,14 +843,14 @@ pub fn rasterize_group_preview(group: &MaskGroup, w: u32, h: u32) -> (u32, u32, 
                         min_y = min_y.min(p[1] - r);
                         max_y = max_y.max(p[1] + r);
                     }
-                    let x0 = ((min_x.max(0.0) * w as f32) as u32).min(w);
-                    let x1 = (((max_x.min(1.0) * w as f32).ceil()) as u32).min(w);
-                    let y0 = ((min_y.max(0.0) * h as f32) as u32).min(h);
-                    let y1 = (((max_y.min(1.0) * h as f32).ceil()) as u32).min(h);
+                    let x0 = ((((min_x - cl) / cw).max(0.0) * w as f32) as u32).min(w);
+                    let x1 = (((((max_x - cl) / cw).min(1.0) * w as f32).ceil()) as u32).min(w);
+                    let y0 = ((((min_y - ct) / ch).max(0.0) * h as f32) as u32).min(h);
+                    let y1 = (((((max_y - ct) / ch).min(1.0) * h as f32).ceil()) as u32).min(h);
                     for y in y0..y1 {
-                        let ny = (y as f32 + 0.5) / h as f32;
+                        let ny = ct + ((y as f32 + 0.5) / h as f32) * ch;
                         for x in x0..x1 {
-                            let nx = (x as f32 + 0.5) / w as f32;
+                            let nx = cl + ((x as f32 + 0.5) / w as f32) * cw;
                             let mut min_d = f32::MAX;
                             if pts.len() == 1 {
                                 min_d = (nx - pts[0][0]).hypot(ny - pts[0][1]);

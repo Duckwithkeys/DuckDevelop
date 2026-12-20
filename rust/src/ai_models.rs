@@ -212,6 +212,7 @@ pub fn generate_mask_bitmap(
     rgba: &[u8],
     width: u32,
     height: u32,
+    crop: [f32; 4],
 ) -> Result<(String, u32, u32), String> {
     let expected = (width as usize) * (height as usize) * 4;
     if width == 0 || height == 0 || rgba.len() < expected {
@@ -279,14 +280,54 @@ pub fn generate_mask_bitmap(
         _ => {}
     }
 
-    let bw = cov_w as u32;
-    let bh = cov_h as u32;
+    let cl = crop[0].clamp(0.0, 0.99);
+    let ct = crop[1].clamp(0.0, 0.99);
+    let cr = crop[2].clamp(cl + 0.01, 1.0);
+    let cb = crop[3].clamp(ct + 0.01, 1.0);
+    let is_cropped = cl > 0.0005 || ct > 0.0005 || cr < 0.9995 || cb < 0.9995;
+
+    let (bw, bh, final_data) = if is_cropped {
+        // RAWmakase masks live in full uncropped [0, 1]² image-frame space.
+        // Embed the cropped segmentation coverage into the exact [cl..cr, ct..cb] sub-rect.
+        let cw = cr - cl;
+        let ch = cb - ct;
+        let est_w = ((cov_w as f32) / cw).round().max(cov_w as f32);
+        let est_h = ((cov_h as f32) / ch).round().max(cov_h as f32);
+        let max_dim = est_w.max(est_h);
+        let scale = if max_dim > 2048.0 { 2048.0 / max_dim } else { 1.0 };
+        let fw = ((est_w * scale).round() as u32).max(16);
+        let fh = ((est_h * scale).round() as u32).max(16);
+
+        let mut full = vec![0u8; (fw as usize) * (fh as usize)];
+        let x0 = ((cl * fw as f32).floor() as u32).min(fw.saturating_sub(1));
+        let x1 = ((cr * fw as f32).ceil() as u32).min(fw).max(x0 + 1);
+        let y0 = ((ct * fh as f32).floor() as u32).min(fh.saturating_sub(1));
+        let y1 = ((cb * fh as f32).ceil() as u32).min(fh).max(y0 + 1);
+
+        let sub_w = (x1 - x0) as f32;
+        let sub_h = (y1 - y0) as f32;
+        for y in y0..y1 {
+            let v = ((y - y0) as f32 + 0.5) / sub_h;
+            let sy = ((v * cov_h as f32) as usize).min(cov_h.saturating_sub(1));
+            let dst_row = (y as usize) * (fw as usize);
+            let src_row = sy * cov_w;
+            for x in x0..x1 {
+                let u = ((x - x0) as f32 + 0.5) / sub_w;
+                let sx = ((u * cov_w as f32) as usize).min(cov_w.saturating_sub(1));
+                full[dst_row + (x as usize)] = cov_data[src_row + sx];
+            }
+        }
+        (fw, fh, full)
+    } else {
+        (cov_w as u32, cov_h as u32, cov_data)
+    };
+
     let bitmap = Bitmap {
         width: bw,
         height: bh,
         channels: 1,
         depth: 1,
-        data: cov_data,
+        data: final_data,
     };
     let id = mask_assets::register(bitmap).map_err(|e| e.to_string())?;
     Ok((id, bw, bh))

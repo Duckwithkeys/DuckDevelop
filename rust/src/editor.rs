@@ -1022,10 +1022,16 @@ impl Editor {
         width: u32,
         height: u32,
     ) -> Result<ExtendedState> {
-        let (bitmap_id, bw, bh) = ai_models::generate_mask_bitmap(&kind, &rgba, width, height)
-            .map_err(|message| EditorError::Library {
-                kind: Kind::Other,
-                message,
+        let crop = self
+            .extended_state(key)
+            .map(|e| [e.crop.left, e.crop.top, e.crop.right, e.crop.bottom])
+            .unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        let (bitmap_id, bw, bh) =
+            ai_models::generate_mask_bitmap(&kind, &rgba, width, height, crop).map_err(|message| {
+                EditorError::Library {
+                    kind: Kind::Other,
+                    message,
+                }
             })?;
         let name = match kind.as_str() {
             "subject" => "Subject",
@@ -1224,10 +1230,16 @@ impl Editor {
         width: u32,
         height: u32,
     ) -> Result<ExtendedState> {
-        let (bitmap_id, bw, bh) = ai_models::generate_mask_bitmap(&kind, &rgba, width, height)
-            .map_err(|message| EditorError::Library {
-                kind: Kind::Other,
-                message,
+        let crop = self
+            .extended_state(key)
+            .map(|e| [e.crop.left, e.crop.top, e.crop.right, e.crop.bottom])
+            .unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        let (bitmap_id, bw, bh) =
+            ai_models::generate_mask_bitmap(&kind, &rgba, width, height, crop).map_err(|message| {
+                EditorError::Library {
+                    kind: Kind::Other,
+                    message,
+                }
             })?;
         self.edit(key, false, |_photo, recipe| {
             mutate_full(recipe, |full| {

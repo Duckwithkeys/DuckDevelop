@@ -313,12 +313,19 @@ struct MaskCanvasOverlay: View {
                         .allowsHitTesting(false)
                 }
 
+                // Crop mapping: RAWmakase masks live in full-frame [0, 1]² space,
+                // while `imageRect` displays the active crop [cl..cr, ct..cb].
+                let cl = model.extended?.crop.left ?? 0
+                let ct = model.extended?.crop.top ?? 0
+                let cw = max(0.01, (model.extended?.crop.right ?? 1) - cl)
+                let ch = max(0.01, (model.extended?.crop.bottom ?? 1) - ct)
+
                 // 2. Interactive Handles for Selected Linear Gradient Component
                 if let comp = selectedComp, comp.kind == "Linear Gradient" {
-                    let p0 = CGPoint(x: imageRect.minX + CGFloat(comp.x0) * imageRect.width,
-                                     y: imageRect.minY + CGFloat(comp.y0) * imageRect.height)
-                    let p1 = CGPoint(x: imageRect.minX + CGFloat(comp.x1) * imageRect.width,
-                                     y: imageRect.minY + CGFloat(comp.y1) * imageRect.height)
+                    let p0 = CGPoint(x: imageRect.minX + CGFloat((comp.x0 - cl) / cw) * imageRect.width,
+                                     y: imageRect.minY + CGFloat((comp.y0 - ct) / ch) * imageRect.height)
+                    let p1 = CGPoint(x: imageRect.minX + CGFloat((comp.x1 - cl) / cw) * imageRect.width,
+                                     y: imageRect.minY + CGFloat((comp.y1 - ct) / ch) * imageRect.height)
                     Path { p in p.move(to: p0); p.addLine(to: p1) }
                         .stroke(Color.white, lineWidth: 1.5)
                         .allowsHitTesting(false)
@@ -333,10 +340,10 @@ struct MaskCanvasOverlay: View {
 
                 // 3. Interactive Handles for Selected Radial Gradient Component
                 if let comp = selectedComp, comp.kind == "Radial Gradient" {
-                    let center = CGPoint(x: imageRect.minX + CGFloat(comp.x0) * imageRect.width,
-                                         y: imageRect.minY + CGFloat(comp.y0) * imageRect.height)
-                    let rx = max(12, CGFloat(abs(comp.x1 - comp.x0)) * imageRect.width)
-                    let ry = max(12, CGFloat(abs(comp.y1 - comp.y0)) * imageRect.height)
+                    let center = CGPoint(x: imageRect.minX + CGFloat((comp.x0 - cl) / cw) * imageRect.width,
+                                         y: imageRect.minY + CGFloat((comp.y0 - ct) / ch) * imageRect.height)
+                    let rx = max(12, CGFloat(abs(comp.x1 - comp.x0) / cw) * imageRect.width)
+                    let ry = max(12, CGFloat(abs(comp.y1 - comp.y0) / ch) * imageRect.height)
                     Ellipse()
                         .strokeBorder(Color.white, style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
                         .frame(width: rx * 2, height: ry * 2)
@@ -381,8 +388,10 @@ struct MaskCanvasOverlay: View {
                                     var flat: [Float] = []
                                     flat.reserveCapacity(activeStroke.count * 2)
                                     for pt in activeStroke {
-                                        flat.append(Float(pt.x / max(1, imageRect.width)).clamped(to: 0...1))
-                                        flat.append(Float(pt.y / max(1, imageRect.height)).clamped(to: 0...1))
+                                        let sx = Float(pt.x / max(1, imageRect.width)).clamped(to: 0...1)
+                                        let sy = Float(pt.y / max(1, imageRect.height)).clamped(to: 0...1)
+                                        flat.append((cl + sx * cw).clamped(to: 0...1))
+                                        flat.append((ct + sy * ch).clamped(to: 0...1))
                                     }
                                     activeStroke.removeAll()
                                     if !flat.isEmpty {
@@ -433,7 +442,11 @@ struct MaskCanvasOverlay: View {
     }
 
     private func maskPin(at point: CGPoint, color: Color, onDrag: @escaping (Float, Float, Bool) -> Void) -> some View {
-        Circle()
+        let cl = model.extended?.crop.left ?? 0
+        let ct = model.extended?.crop.top ?? 0
+        let cw = max(0.01, (model.extended?.crop.right ?? 1) - cl)
+        let ch = max(0.01, (model.extended?.crop.bottom ?? 1) - ct)
+        return Circle()
             .fill(color)
             .overlay(Circle().strokeBorder(Color.black.opacity(0.7), lineWidth: 1.5))
             .frame(width: 14, height: 14)
@@ -441,14 +454,14 @@ struct MaskCanvasOverlay: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { val in
-                        let nx = Float((val.location.x - imageRect.minX) / max(1, imageRect.width)).clamped(to: 0...1)
-                        let ny = Float((val.location.y - imageRect.minY) / max(1, imageRect.height)).clamped(to: 0...1)
-                        onDrag(nx, ny, false)
+                        let sx = Float((val.location.x - imageRect.minX) / max(1, imageRect.width)).clamped(to: 0...1)
+                        let sy = Float((val.location.y - imageRect.minY) / max(1, imageRect.height)).clamped(to: 0...1)
+                        onDrag((cl + sx * cw).clamped(to: 0...1), (ct + sy * ch).clamped(to: 0...1), false)
                     }
                     .onEnded { val in
-                        let nx = Float((val.location.x - imageRect.minX) / max(1, imageRect.width)).clamped(to: 0...1)
-                        let ny = Float((val.location.y - imageRect.minY) / max(1, imageRect.height)).clamped(to: 0...1)
-                        onDrag(nx, ny, true)
+                        let sx = Float((val.location.x - imageRect.minX) / max(1, imageRect.width)).clamped(to: 0...1)
+                        let sy = Float((val.location.y - imageRect.minY) / max(1, imageRect.height)).clamped(to: 0...1)
+                        onDrag((cl + sx * cw).clamped(to: 0...1), (ct + sy * ch).clamped(to: 0...1), true)
                     }
             )
     }
