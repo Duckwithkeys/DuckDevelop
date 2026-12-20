@@ -500,6 +500,7 @@ impl Editor {
     pub fn snapshot(&self, key: u64) -> Result<Arc<Snapshot>> {
         Ok(Arc::new(Snapshot {
             snap: self.editor.snapshot(PhotoKey::from_u64(key))?,
+            ctx: self.ctx.clone(),
         }))
     }
 
@@ -1167,6 +1168,7 @@ impl Editor {
 #[derive(uniffi::Object)]
 pub struct Snapshot {
     snap: rawmakase_core::Snapshot,
+    ctx: Context,
 }
 
 #[uniffi::export]
@@ -1179,6 +1181,9 @@ impl Snapshot {
         let mut request = ExportRequest::new(path);
         request.existing = Existing::Replace;
         request.settings.quality = quality.clamp(1, 100);
+        if self.snap.recipe().uses_ai_denoise() {
+            request.set_ai_denoise(Some(self.ctx.ai_denoise()));
+        }
         let exported = self
             .snap
             .photo()
