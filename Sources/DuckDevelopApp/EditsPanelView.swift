@@ -1,0 +1,858 @@
+//
+//  EditsPanelView.swift
+//  DuckDevelop
+//
+//  Exact RAWmakase Develop Edits panel order:
+//  Profile/Presets → White Balance (color gradient tracks + Auto + Eyedropper) →
+//  Tone → Presence → Tone Curve → Refine → Levels → Color Mixer (HSL) →
+//  Color Grading (4 interactive wheels) → Detail → Noise Reduction → AI Denoise →
+//  Lens Corrections → Distortion → Defringe → Vignetting → Transform →
+//  Effects (Post-Crop Vignette + Grain) → Calibration.
+//
+
+import DuckDevelopBinding
+import SwiftUI
+
+struct EditsPanelView: View {
+    @ObservedObject var model: DuckDevelopModel
+
+    @State private var expanded: Set<String> = [
+        "wb", "tone", "presence", "curve", "levels", "mixer", "grading"
+    ]
+    @State private var hslMode: Int = 0 // 0=Hue, 1=Sat, 2=Lum
+    @State private var activeGradingWheel: Int = 0 // 0=Shadows, 1=Midtones, 2=Highlights, 3=Global
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            profileAndPresetHeader
+
+            // 1. White Balance
+            panel("wb", title: "White Balance") {
+                whiteBalanceContent
+            }
+
+            // 2. Tone
+            panel("tone", title: "Tone") {
+                HStack(spacing: 6) {
+                    Button {
+                        model.applyAutoTone()
+                    } label: {
+                        Label("Auto Tone", systemImage: "wand.and.stars")
+                            .font(.system(size: 11, weight: .medium))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Toggle("HDR", isOn: Binding(
+                        get: { model.isHDR },
+                        set: { model.setHDR($0) }
+                    ))
+                    .toggleStyle(.button)
+                    .controlSize(.small)
+                    .font(.system(size: 11, weight: .medium))
+                }
+                controlRow("exposure")
+                controlRow("contrast")
+                controlRow("highlights")
+                controlRow("shadows")
+                controlRow("whites")
+                controlRow("blacks")
+            }
+
+            // 3. Presence
+            panel("presence", title: "Presence") {
+                controlRow("texture")
+                controlRow("clarity")
+                controlRow("dehaze")
+                controlRow("vibrance")
+                controlRow("saturation")
+            }
+
+            // 4. Tone Curve
+            panel("curve", title: "Tone Curve") {
+                if let curve = model.curveState {
+                    InteractiveToneCurveView(
+                        curve: curve,
+                        onInsert: { x, y in model.insertCurvePoint(x: x, y: y) },
+                        onMove: { idx, x, y, held in model.moveCurvePoint(index: idx, x: x, y: y, held: held) },
+                        onRemove: { idx in model.removeCurvePoint(index: idx) },
+                        onReset: { model.resetCurve() }
+                    )
+                }
+            }
+
+            // 5. Refine
+            panel("refine", title: "Refine") {
+                if let ext = model.extended {
+                    FloatSliderRow(
+                        label: "Refine Saturation",
+                        value: ext.refineCurveSat,
+                        range: 0...2,
+                        defaultValue: 1,
+                        format: { "\(Int($0 * 100))%" },
+                        onChange: { v, held in model.setCurveSaturation(v, held: held) }
+                    )
+                    let names = ["Highlights", "Lights", "Darks", "Shadows"]
+                    ForEach(0..<min(4, ext.parametric.count), id: \.self) { i in
+                        FloatSliderRow(
+                            label: names[i],
+                            value: ext.parametric[i],
+                            range: -1...1,
+                            defaultValue: 0,
+                            format: { "\(Int($0 * 100))" },
+                            onChange: { v, held in model.setParametric(index: UInt8(i), value: v, held: held) }
+                        )
+                    }
+                }
+            }
+
+            // 6. Levels
+            panel("levels", title: "Levels") {
+                controlRow("black_point")
+                controlRow("midtone")
+                controlRow("white_point")
+            }
+
+            // 7. Color Mixer (HSL)
+            panel("mixer", title: "Color Mixer") {
+                colorMixerContent
+            }
+
+            // 8. Color Grading
+            panel("grading", title: "Color Grading") {
+                colorGradingContent
+            }
+
+            // 9. Detail
+            panel("detail", title: "Detail") {
+                controlRow("sharpening")
+                controlRow("sharpening_radius")
+                controlRow("sharpening_detail")
+                controlRow("sharpening_masking")
+            }
+
+            // 10. Noise Reduction
+            panel("noise", title: "Noise Reduction") {
+                controlRow("noise_luma")
+                controlRow("luma_detail")
+                controlRow("luma_contrast")
+                controlRow("noise_chroma")
+                controlRow("chroma_detail")
+                controlRow("chroma_smoothness")
+            }
+
+            // 11. AI Denoise
+            panel("ai_denoise", title: "AI Denoise") {
+                aiDenoiseContent
+            }
+
+            // 12. Lens Corrections
+            panel("lens", title: "Lens Corrections") {
+                lensCorrectionsContent
+            }
+
+            // 13. Distortion
+            panel("distortion", title: "Distortion") {
+                if let ext = model.extended {
+                    FloatSliderRow(
+                        label: "Profile Distortion",
+                        value: ext.lens.distortion,
+                        range: 0...2,
+                        defaultValue: 1,
+                        format: { "\(Int($0 * 100))%" },
+                        onChange: { v, held in model.setLensSlider("distortion", value: v, held: held) }
+                    )
+                    FloatSliderRow(
+                        label: "Manual Distortion",
+                        value: ext.lens.manualDistortion,
+                        range: -1...1,
+                        defaultValue: 0,
+                        format: { "\(Int($0 * 100))" },
+                        onChange: { v, held in model.setLensSlider("manual_distortion", value: v, held: held) }
+                    )
+                }
+            }
+
+            // 14. Defringe
+            panel("defringe", title: "Defringe") {
+                if let ext = model.extended {
+                    FloatSliderRow(
+                        label: "Purple Amount",
+                        value: ext.lens.defringePurple,
+                        range: 0...1,
+                        defaultValue: 0,
+                        format: { "\(Int($0 * 100))" },
+                        onChange: { v, held in model.setLensSlider("defringe_purple", value: v, held: held) }
+                    )
+                    FloatSliderRow(
+                        label: "Green Amount",
+                        value: ext.lens.defringeGreen,
+                        range: 0...1,
+                        defaultValue: 0,
+                        format: { "\(Int($0 * 100))" },
+                        onChange: { v, held in model.setLensSlider("defringe_green", value: v, held: held) }
+                    )
+                }
+            }
+
+            // 15. Vignetting
+            panel("vignetting", title: "Vignetting") {
+                if let ext = model.extended {
+                    FloatSliderRow(
+                        label: "Profile Vignetting",
+                        value: ext.lens.vignetting,
+                        range: 0...2,
+                        defaultValue: 1,
+                        format: { "\(Int($0 * 100))%" },
+                        onChange: { v, held in model.setLensSlider("vignetting", value: v, held: held) }
+                    )
+                    FloatSliderRow(
+                        label: "Manual Amount",
+                        value: ext.lens.lensVignette,
+                        range: -1...1,
+                        defaultValue: 0,
+                        format: { "\(Int($0 * 100))" },
+                        onChange: { v, held in model.setLensSlider("lens_vignette", value: v, held: held) }
+                    )
+                    FloatSliderRow(
+                        label: "Midpoint",
+                        value: ext.lens.lensVignetteMidpoint,
+                        range: 0...1,
+                        defaultValue: 0.5,
+                        format: { "\(Int($0 * 100))" },
+                        onChange: { v, held in model.setLensSlider("lens_vignette_midpoint", value: v, held: held) }
+                    )
+                }
+            }
+
+            // 16. Transform (collapsed by default)
+            panel("transform", title: "Transform") {
+                controlRow("transform_vertical")
+                controlRow("transform_horizontal")
+                controlRow("transform_rotate")
+                controlRow("transform_aspect")
+                controlRow("transform_scale")
+                controlRow("transform_x")
+                controlRow("transform_y")
+            }
+
+            // 17. Effects (Post-Crop Vignette & Grain)
+            panel("effects", title: "Effects") {
+                if let ext = model.extended {
+                    Picker("Style", selection: Binding(
+                        get: { ext.vignetteStyle },
+                        set: { model.setVignetteStyle($0) }
+                    )) {
+                        Text("Highlight Priority").tag(UInt8(1))
+                        Text("Color Priority").tag(UInt8(2))
+                        Text("Paint Overlay").tag(UInt8(3))
+                    }
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .font(.system(size: 11))
+                }
+                controlRow("vignette")
+                controlRow("vignette_midpoint")
+                controlRow("vignette_roundness")
+                controlRow("vignette_feather")
+                controlRow("vignette_highlights")
+                Divider().opacity(0.3)
+                controlRow("grain")
+                controlRow("grain_size")
+                controlRow("grain_roughness")
+            }
+
+            // 18. Calibration
+            panel("calibration", title: "Calibration") {
+                controlRow("shadow_tint")
+                controlRow("red_primary_hue")
+                controlRow("red_primary_saturation")
+                controlRow("green_primary_hue")
+                controlRow("green_primary_saturation")
+                controlRow("blue_primary_hue")
+                controlRow("blue_primary_saturation")
+            }
+        }
+    }
+
+    // MARK: - Profile & Presets
+
+    private var profileAndPresetHeader: some View {
+        HStack(spacing: 6) {
+            Menu {
+                ForEach(model.profiles, id: \.name) { p in
+                    Button(p.name) { model.selectProfile(name: p.name) }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "camera.filters")
+                        .font(.system(size: 10))
+                    Text(model.activeProfile ?? "Profile")
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                ForEach(model.presets, id: \.id) { preset in
+                    Button(preset.name) { model.applyPreset(id: preset.id) }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10))
+                    Text("Presets")
+                        .font(.system(size: 11, weight: .medium))
+                        .fixedSize()
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    // MARK: - White Balance (Gradient Tracks + Auto + Eyedropper)
+
+    private var whiteBalanceContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Menu {
+                    ForEach(["As Shot", "Daylight", "Cloudy", "Shade", "Tungsten", "Fluorescent", "Flash"], id: \.self) { name in
+                        Button(name) { model.applyWBPreset(name) }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("WB Preset")
+                            .font(.system(size: 11, weight: .medium))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    model.applyAutoWB()
+                } label: {
+                    Text("Auto")
+                        .font(.system(size: 11, weight: .medium))
+                        .fixedSize()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Spacer()
+
+                Button {
+                    model.isWBEyedropperActive.toggle()
+                } label: {
+                    Image(systemName: "eyedropper")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(model.isWBEyedropperActive ? .black : .primary)
+                        .padding(5)
+                        .background(
+                            model.isWBEyedropperActive ? Color.yellow : Color.white.opacity(0.1),
+                            in: RoundedRectangle(cornerRadius: 6)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("White Balance Eyedropper — click any neutral grey/white area on the photo")
+            }
+
+            if let temp = model.controls["temperature"] {
+                GradientControlSliderRow(
+                    control: temp,
+                    gradient: LinearGradient(
+                        colors: [Color(red: 0.25, green: 0.55, blue: 1.0), Color(white: 0.85), Color(red: 1.0, green: 0.78, blue: 0.22)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    ),
+                    onChange: { v, held in model.setControl(id: temp.id, value: v, held: held) },
+                    onReset: { model.resetControl(id: temp.id) }
+                )
+            }
+
+            if let tint = model.controls["tint"] {
+                GradientControlSliderRow(
+                    control: tint,
+                    gradient: LinearGradient(
+                        colors: [Color(red: 0.25, green: 0.85, blue: 0.35), Color(white: 0.85), Color(red: 0.95, green: 0.28, blue: 0.85)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    ),
+                    onChange: { v, held in model.setControl(id: tint.id, value: v, held: held) },
+                    onReset: { model.resetControl(id: tint.id) }
+                )
+            }
+        }
+    }
+
+    // MARK: - Color Mixer (HSL)
+
+    private static let hslColors: [Color] = [
+        .red, .orange, .yellow, .green, .cyan, .blue, .purple, .pink
+    ]
+
+    private var colorMixerContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("HSL Mode", selection: $hslMode) {
+                Text("Hue").tag(0)
+                Text("Saturation").tag(1)
+                Text("Luminance").tag(2)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+
+            if let ext = model.extended {
+                ForEach(ext.hsl, id: \.index) { ch in
+                    let idx = Int(ch.index)
+                    let val: Float = hslMode == 0 ? ch.hue : (hslMode == 1 ? ch.saturation : ch.luminance)
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Self.hslColors[idx % Self.hslColors.count])
+                            .frame(width: 8, height: 8)
+                        FloatSliderRow(
+                            label: ch.name,
+                            value: val,
+                            range: -1...1,
+                            defaultValue: 0,
+                            format: { "\(Int($0 * 100))" },
+                            onChange: { v, held in
+                                model.setHSL(channel: ch.index, component: UInt8(hslMode), value: v, held: held)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Color Grading (4 Wheels + Blending & Balance)
+
+    private var colorGradingContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("Wheel", selection: $activeGradingWheel) {
+                Text("Shadows").tag(0)
+                Text("Midtones").tag(1)
+                Text("Highlights").tag(2)
+                Text("Global").tag(3)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+
+            if let ext = model.extended, activeGradingWheel < ext.grading.count {
+                let w = ext.grading[activeGradingWheel]
+                ColorWheelView(
+                    hue: w.hue,
+                    saturation: w.saturation,
+                    onChange: { h, s, held in
+                        model.setGradingWheel(region: w.index, hue: h, saturation: s, luminance: w.luminance, held: held)
+                    },
+                    onReset: {
+                        model.setGradingWheel(region: w.index, hue: 0, saturation: 0, luminance: 0, held: false)
+                    }
+                )
+                .frame(height: 140)
+                .frame(maxWidth: .infinity)
+
+                FloatSliderRow(
+                    label: "Luminance",
+                    value: w.luminance,
+                    range: -1...1,
+                    defaultValue: 0,
+                    format: { "\(Int($0 * 100))" },
+                    onChange: { l, held in
+                        model.setGradingWheel(region: w.index, hue: w.hue, saturation: w.saturation, luminance: l, held: held)
+                    }
+                )
+
+                Divider().opacity(0.25)
+
+                FloatSliderRow(
+                    label: "Blending",
+                    value: ext.gradingBlending,
+                    range: 0...1,
+                    defaultValue: 0.5,
+                    format: { "\(Int($0 * 100))" },
+                    onChange: { b, held in
+                        model.setGradingBlendBalance(blending: b, balance: ext.gradingBalance, held: held)
+                    }
+                )
+                FloatSliderRow(
+                    label: "Balance",
+                    value: ext.gradingBalance,
+                    range: -1...1,
+                    defaultValue: 0,
+                    format: { "\(Int($0 * 100))" },
+                    onChange: { bal, held in
+                        model.setGradingBlendBalance(blending: ext.gradingBlending, balance: bal, held: held)
+                    }
+                )
+            }
+        }
+    }
+
+    // MARK: - AI Denoise
+
+    private var aiDenoiseContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let pack = model.modelPack(id: "denoise"), !pack.installed {
+                ModelDownloadInlineCard(pack: pack) {
+                    model.downloadModelPack(id: "denoise")
+                }
+            }
+            Toggle("Enable AI Denoise", isOn: Binding(
+                get: { model.isAIDenoise },
+                set: { model.setAIDenoise($0) }
+            ))
+            .controlSize(.small)
+            .font(.system(size: 11, weight: .medium))
+
+            controlRow("ai_denoise_amount")
+        }
+    }
+
+    // MARK: - Lens Corrections
+
+    private var lensCorrectionsContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let ext = model.extended {
+                Toggle("Built-in Camera Lens Profile", isOn: Binding(
+                    get: { ext.lens.builtin },
+                    set: { model.setLensFlag("builtin", on: $0) }
+                ))
+                .controlSize(.small)
+                .font(.system(size: 11))
+
+                Toggle("Enable Profile Corrections (Lensfun)", isOn: Binding(
+                    get: { ext.lens.profile },
+                    set: { model.setLensFlag("profile", on: $0) }
+                ))
+                .controlSize(.small)
+                .font(.system(size: 11))
+
+                Toggle("Remove Chromatic Aberration", isOn: Binding(
+                    get: { ext.lens.ca },
+                    set: { model.setLensFlag("ca", on: $0) }
+                ))
+                .controlSize(.small)
+                .font(.system(size: 11))
+            }
+
+            if let lf = model.modelPack(id: "lensfun") {
+                HStack {
+                    Image(systemName: lf.installed ? "checkmark.circle.fill" : "arrow.down.circle")
+                        .foregroundStyle(lf.installed ? .green : .secondary)
+                        .font(.system(size: 11))
+                    Text(lf.installed ? "Lensfun DB Installed" : "Lensfun DB Not Installed")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if !lf.installed {
+                        Button("Download") { model.downloadModelPack(id: "lensfun") }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    @ViewBuilder
+    private func controlRow(_ id: String) -> some View {
+        if let ctrl = model.controls[id] {
+            ControlSliderRow(
+                control: ctrl,
+                onChange: { v, held in model.setControl(id: ctrl.id, value: v, held: held) },
+                onReset: { model.resetControl(id: ctrl.id) }
+            )
+        }
+    }
+
+    private func panel<Content: View>(_ id: String, title: String, @ViewBuilder content: () -> Content) -> some View {
+        let isOpen = expanded.contains(id)
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    if isOpen { expanded.remove(id) } else { expanded.insert(id) }
+                }
+            } label: {
+                HStack {
+                    Text(title)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .textCase(.uppercase)
+                    Spacer()
+                    Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isOpen {
+                content()
+            }
+        }
+        .padding(10)
+        .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+// MARK: - Gradient Track Slider (for White Balance Temp & Tint)
+
+struct GradientControlSliderRow: View {
+    let control: Control
+    let gradient: LinearGradient
+    let onChange: (Float, Bool) -> Void
+    let onReset: () -> Void
+
+    @State private var dragPos: Float?
+
+    private var position: Float {
+        dragPos ?? sliderPosition(control: control, value: control.value)
+    }
+
+    var body: some View {
+        VStack(spacing: 4) {
+            HStack {
+                Text(control.label)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.primary.opacity(0.9))
+                Spacer()
+                Text(control.text)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { onReset() }
+
+            GeometryReader { geo in
+                let w = max(1, geo.size.width)
+                let x = CGFloat(position) * w
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(gradient)
+                        .frame(height: 6)
+                    Circle()
+                        .fill(.white)
+                        .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
+                        .frame(width: 13, height: 13)
+                        .offset(x: min(max(0, x - 6.5), w - 13))
+                }
+                .frame(height: 16)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { val in
+                            let p = Float(min(max(0, val.location.x / w), 1))
+                            dragPos = p
+                            onChange(sliderValue(control: control, position: p), true)
+                        }
+                        .onEnded { val in
+                            let p = Float(min(max(0, val.location.x / w), 1))
+                            dragPos = nil
+                            onChange(sliderValue(control: control, position: p), false)
+                        }
+                )
+            }
+            .frame(height: 16)
+        }
+    }
+}
+
+// MARK: - Generic Float Slider Row
+
+struct FloatSliderRow: View {
+    let label: String
+    let value: Float
+    let range: ClosedRange<Float>
+    let defaultValue: Float
+    let format: (Float) -> String
+    let onChange: (Float, Bool) -> Void
+
+    @State private var localVal: Float?
+
+    var body: some View {
+        let shown = localVal ?? value
+        VStack(spacing: 2) {
+            HStack {
+                Text(label)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.primary.opacity(0.9))
+                Spacer()
+                Text(format(shown))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                localVal = nil
+                onChange(defaultValue, false)
+            }
+
+            Slider(
+                value: Binding(
+                    get: { Double(shown) },
+                    set: { v in
+                        let f = Float(v)
+                        localVal = f
+                        onChange(f, true)
+                    }
+                ),
+                in: Double(range.lowerBound)...Double(range.upperBound),
+                onEditingChanged: { editing in
+                    if !editing {
+                        let finalVal = localVal ?? value
+                        localVal = nil
+                        onChange(finalVal, false)
+                    }
+                }
+            )
+            .controlSize(.mini)
+        }
+    }
+}
+
+// MARK: - Interactive Color Grading Wheel
+
+struct ColorWheelView: View {
+    let hue: Float        // 0...1
+    let saturation: Float // 0...1
+    let onChange: (Float, Float, Bool) -> Void
+    let onReset: () -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let size = min(geo.size.width, geo.size.height)
+            let radius = size / 2
+            let center = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
+            let angle = CGFloat(hue) * .pi * 2
+            let puck = CGPoint(
+                x: center.x + cos(angle) * CGFloat(saturation) * (radius - 8),
+                y: center.y + sin(angle) * CGFloat(saturation) * (radius - 8)
+            )
+
+            ZStack {
+                Circle()
+                    .fill(
+                        AngularGradient(
+                            gradient: Gradient(colors: [.red, .yellow, .green, .cyan, .blue, .purple, .red]),
+                            center: .center
+                        )
+                    )
+                    .overlay(
+                        RadialGradient(
+                            gradient: Gradient(colors: [Color(white: 0.5), .clear]),
+                            center: .center,
+                            startRadius: 0,
+                            endRadius: radius
+                        )
+                    )
+                    .frame(width: size, height: size)
+                    .overlay(Circle().strokeBorder(.white.opacity(0.25), lineWidth: 1))
+
+                // Center crosshair
+                Circle()
+                    .fill(.white.opacity(0.6))
+                    .frame(width: 4, height: 4)
+                    .position(center)
+
+                // Draggable puck
+                Circle()
+                    .fill(Color(hue: Double(hue), saturation: Double(saturation), brightness: 1.0))
+                    .overlay(Circle().strokeBorder(.white, lineWidth: 2))
+                    .shadow(radius: 2)
+                    .frame(width: 14, height: 14)
+                    .position(puck)
+            }
+            .contentShape(Circle())
+            .onTapGesture(count: 2) { onReset() }
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { val in
+                        let (h, s) = polar(from: val.location, center: center, maxR: radius - 8)
+                        onChange(h, s, true)
+                    }
+                    .onEnded { val in
+                        let (h, s) = polar(from: val.location, center: center, maxR: radius - 8)
+                        onChange(h, s, false)
+                    }
+            )
+        }
+    }
+
+    private func polar(from pt: CGPoint, center: CGPoint, maxR: CGFloat) -> (Float, Float) {
+        let dx = pt.x - center.x
+        let dy = pt.y - center.y
+        var angle = atan2(dy, dx)
+        if angle < 0 { angle += .pi * 2 }
+        let h = Float(angle / (.pi * 2))
+        let s = Float(min(1, hypot(dx, dy) / max(1, maxR)))
+        return (h, s)
+    }
+}
+
+// MARK: - Inline Model Pack Download Card
+
+struct ModelDownloadInlineCard: View {
+    let pack: ModelPackStatus
+    let onDownload: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Image(systemName: "arrow.down.circle.fill")
+                    .foregroundStyle(.blue)
+                Text("\(pack.title) Model")
+                    .font(.system(size: 11, weight: .semibold))
+                Spacer()
+                Text("~\(pack.sizeMb) MB")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            Text(pack.description)
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+            if pack.downloading {
+                ProgressView(value: Double(pack.progress))
+                    .progressViewStyle(.linear)
+                Text("Downloading... \(Int(pack.progress * 100))%")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            } else {
+                Button {
+                    onDownload()
+                } label: {
+                    Label("Download \(pack.title) Model", systemImage: "icloud.and.arrow.down")
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+        .padding(8)
+        .background(.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.blue.opacity(0.3), lineWidth: 1))
+    }
+}

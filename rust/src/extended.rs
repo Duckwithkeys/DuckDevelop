@@ -1,0 +1,531 @@
+//! Extended Develop state & mutations built on `rawmakase_model::model::recipe::Recipe`
+//! (Crop, Straighten, Auto-Straighten, Orientation, HSL Color Mixer, 3-Way Color Grading,
+//! Refine/Parametric Curve, Lens Corrections, Spot Removal, Red-Eye, and Masks).
+
+use crate::editor::{EditorError, Kind, Result};
+use rawmakase_core::Recipe as CoreRecipe;
+use rawmakase_model::model::color_grading::Region;
+use rawmakase_model::model::effects::VignetteStyle;
+use rawmakase_model::model::masks::{
+    BITMAP_SAMPLING, BitmapMask, BrushStroke, LocalAdjust, MaskComponent, MaskGroup, MaskShape,
+};
+use rawmakase_model::model::recipe::Recipe as FullRecipe;
+use rawmakase_model::model::red_eye::{EyeKind, EyeType, RedEyeOp};
+use rawmakase_model::model::retouch::{RetouchMode, RetouchOp, RetouchShape};
+use rawmakase_model::model::saved_format;
+use std::sync::Arc;
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct CropState {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub straighten: f32,
+    pub rotation: u8,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub constrain_crop: bool,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct HslChannel {
+    pub index: u8,
+    pub name: String,
+    pub hue: f32,
+    pub saturation: f32,
+    pub luminance: f32,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct GradingWheel {
+    pub index: u8,
+    pub name: String,
+    pub hue: f32,        // 0..1
+    pub saturation: f32, // 0..1
+    pub luminance: f32,  // -1..1
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct LensState {
+    pub builtin: bool,
+    pub profile: bool,
+    pub ca: bool,
+    pub distortion: f32,
+    pub vignetting: f32,
+    pub manual_distortion: f32,
+    pub defringe_purple: f32,
+    pub defringe_green: f32,
+    pub lens_vignette: f32,
+    pub lens_vignette_midpoint: f32,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct SpotItem {
+    pub index: u32,
+    pub is_clone: bool,
+    pub cx: f32,
+    pub cy: f32,
+    pub sx: f32,
+    pub sy: f32,
+    pub radius: f32,
+    pub feather: f32,
+    pub opacity: f32,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct RedEyeItem {
+    pub index: u32,
+    pub is_pet: bool,
+    pub cx: f32,
+    pub cy: f32,
+    pub rx: f32,
+    pub ry: f32,
+    pub pupil_size: f32,
+    pub darken: f32,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MaskLocalAdjust {
+    pub temperature: f32,
+    pub tint: f32,
+    pub exposure: f32,
+    pub contrast: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub whites: f32,
+    pub blacks: f32,
+    pub texture: f32,
+    pub clarity: f32,
+    pub dehaze: f32,
+    pub hue: f32,
+    pub saturation: f32,
+    pub sharpness: f32,
+    pub noise: f32,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MaskItem {
+    pub index: u32,
+    pub name: String,
+    pub kind: String,
+    pub hidden: bool,
+    pub invert: bool,
+    pub amount: f32,
+    pub adjust: MaskLocalAdjust,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct ExtendedState {
+    pub crop: CropState,
+    pub refine_curve_sat: f32,
+    pub parametric: Vec<f32>,
+    pub hsl: Vec<HslChannel>,
+    pub grading: Vec<GradingWheel>,
+    pub grading_blending: f32,
+    pub grading_balance: f32,
+    pub lens: LensState,
+    pub vignette_style: u8,
+    pub spots: Vec<SpotItem>,
+    pub red_eyes: Vec<RedEyeItem>,
+    pub masks: Vec<MaskItem>,
+}
+
+const HSL_NAMES: [&str; 8] = [
+    "Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta",
+];
+
+impl From<LocalAdjust> for MaskLocalAdjust {
+    fn from(a: LocalAdjust) -> Self {
+        Self {
+            temperature: a.temperature,
+            tint: a.tint,
+            exposure: a.exposure,
+            contrast: a.contrast,
+            highlights: a.highlights,
+            shadows: a.shadows,
+            whites: a.whites,
+            blacks: a.blacks,
+            texture: a.texture,
+            clarity: a.clarity,
+            dehaze: a.dehaze,
+            hue: a.hue,
+            saturation: a.saturation,
+            sharpness: a.sharpness,
+            noise: a.noise,
+        }
+    }
+}
+
+impl From<MaskLocalAdjust> for LocalAdjust {
+    fn from(a: MaskLocalAdjust) -> Self {
+        Self {
+            temperature: a.temperature.clamp(-1.0, 1.0),
+            tint: a.tint.clamp(-1.0, 1.0),
+            exposure: a.exposure.clamp(-4.0, 4.0),
+            contrast: a.contrast.clamp(-1.0, 1.0),
+            highlights: a.highlights.clamp(-1.0, 1.0),
+            shadows: a.shadows.clamp(-1.0, 1.0),
+            whites: a.whites.clamp(-1.0, 1.0),
+            blacks: a.blacks.clamp(-1.0, 1.0),
+            texture: a.texture.clamp(-1.0, 1.0),
+            clarity: a.clarity.clamp(-1.0, 1.0),
+            dehaze: a.dehaze.clamp(-1.0, 1.0),
+            hue: a.hue.clamp(-180.0, 180.0),
+            saturation: a.saturation.clamp(-1.0, 1.0),
+            sharpness: a.sharpness.clamp(-1.0, 1.0),
+            noise: a.noise.clamp(-1.0, 1.0),
+            color: [0.0, 0.0],
+        }
+    }
+}
+
+pub fn decode_full(core: &CoreRecipe) -> Result<FullRecipe> {
+    saved_format::from_text(&core.to_json()).map_err(|e| EditorError::Library {
+        kind: Kind::Other,
+        message: e.to_string(),
+    })
+}
+
+pub fn encode_full(full: &FullRecipe) -> Result<CoreRecipe> {
+    let json = saved_format::to_text(full);
+    CoreRecipe::from_json(&json).map_err(Into::into)
+}
+
+pub fn mutate_full<T>(
+    core: &mut CoreRecipe,
+    f: impl FnOnce(&mut FullRecipe) -> Result<T>,
+) -> Result<T> {
+    let mut full = decode_full(core)?;
+    let out = f(&mut full)?;
+    *core = encode_full(&full)?;
+    Ok(out)
+}
+
+pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
+    let r = decode_full(core)?;
+    let hsl = HSL_NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, name)| HslChannel {
+            index: i as u8,
+            name: (*name).into(),
+            hue: r.hsl[i][0],
+            saturation: r.hsl[i][1],
+            luminance: r.hsl[i][2],
+        })
+        .collect();
+
+    let grading = Region::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, region)| {
+            let g = region.grade(&r);
+            GradingWheel {
+                index: i as u8,
+                name: region.title().into(),
+                hue: g[0],
+                saturation: g[1],
+                luminance: g[2],
+            }
+        })
+        .collect();
+
+    let spots = r
+        .retouch
+        .iter()
+        .enumerate()
+        .map(|(i, op)| {
+            let (cx, cy, radius) = match &op.shape {
+                RetouchShape::Spot { center, radius } => (center[0], center[1], *radius),
+                RetouchShape::Brush { points, radius } => {
+                    let p = points.first().copied().unwrap_or([0.5, 0.5]);
+                    (p[0], p[1], *radius)
+                }
+                RetouchShape::Strokes { strokes, radius } => {
+                    let p = strokes
+                        .first()
+                        .and_then(|s| s.first())
+                        .copied()
+                        .unwrap_or([0.5, 0.5]);
+                    (p[0], p[1], *radius)
+                }
+            };
+            SpotItem {
+                index: i as u32,
+                is_clone: op.mode == RetouchMode::Clone,
+                cx,
+                cy,
+                sx: (cx + op.offset[0]).clamp(0.0, 1.0),
+                sy: (cy + op.offset[1]).clamp(0.0, 1.0),
+                radius,
+                feather: op.feather,
+                opacity: op.opacity,
+            }
+        })
+        .collect();
+
+    let red_eyes = r
+        .red_eye
+        .iter()
+        .enumerate()
+        .map(|(i, op)| RedEyeItem {
+            index: i as u32,
+            is_pet: EyeType::of(op.kind) == EyeType::Pet,
+            cx: op.center[0],
+            cy: op.center[1],
+            rx: op.radius[0],
+            ry: op.radius[1],
+            pupil_size: op.pupil_size,
+            darken: op.darken,
+        })
+        .collect();
+
+    let masks = r
+        .masks
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let kind = m
+                .components
+                .first()
+                .map(|c| match &c.shape {
+                    MaskShape::Brush { .. } => "Brush",
+                    MaskShape::Linear { .. } => "Linear Gradient",
+                    MaskShape::Radial { .. } => "Radial Gradient",
+                    MaskShape::LuminanceRange { .. } => "Luminance Range",
+                    MaskShape::ColorRange { .. } => "Color Range",
+                    MaskShape::Bitmap(_) => "AI Mask",
+                })
+                .unwrap_or("Mask")
+                .to_string();
+            MaskItem {
+                index: i as u32,
+                name: if m.name.is_empty() {
+                    format!("Mask {}", i + 1)
+                } else {
+                    m.name.clone()
+                },
+                kind,
+                hidden: m.hidden,
+                invert: m.invert,
+                amount: m.amount,
+                adjust: m.adjust.into(),
+            }
+        })
+        .collect();
+
+    Ok(ExtendedState {
+        crop: CropState {
+            left: r.crop[0],
+            top: r.crop[1],
+            right: r.crop[2],
+            bottom: r.crop[3],
+            straighten: r.straighten,
+            rotation: r.rotation,
+            flip_x: r.flip_x,
+            flip_y: r.flip_y,
+            constrain_crop: r.constrain_crop,
+        },
+        refine_curve_sat: r.curve_saturation,
+        parametric: r.effects.parametric.to_vec(),
+        hsl,
+        grading,
+        grading_blending: r.effects.blending,
+        grading_balance: r.effects.balance,
+        lens: LensState {
+            builtin: r.lens_builtin,
+            profile: r.lens_profile,
+            ca: r.lens_ca,
+            distortion: r.lens_distortion,
+            vignetting: r.lens_vignetting,
+            manual_distortion: r.lens_manual_distortion,
+            defringe_purple: r.effects.defringe[0],
+            defringe_green: r.effects.defringe[1],
+            lens_vignette: r.effects.lens_vignette,
+            lens_vignette_midpoint: r.effects.lens_vignette_midpoint,
+        },
+        vignette_style: r.effects.vignette_style.code(),
+        spots,
+        red_eyes,
+        masks,
+    })
+}
+
+pub fn make_spot_op(
+    is_clone: bool,
+    cx: f32,
+    cy: f32,
+    sx: f32,
+    sy: f32,
+    radius: f32,
+    feather: f32,
+    opacity: f32,
+) -> RetouchOp {
+    RetouchOp {
+        mode: if is_clone {
+            RetouchMode::Clone
+        } else {
+            RetouchMode::Heal
+        },
+        shape: RetouchShape::Spot {
+            center: [cx.clamp(0.0, 1.0), cy.clamp(0.0, 1.0)],
+            radius: radius.clamp(0.002, 0.25),
+        },
+        feather: feather.clamp(0.0, 1.0),
+        opacity: opacity.clamp(0.0, 1.0),
+        offset: [
+            (sx.clamp(0.0, 1.0) - cx.clamp(0.0, 1.0)),
+            (sy.clamp(0.0, 1.0) - cy.clamp(0.0, 1.0)),
+        ],
+        patch: None,
+    }
+}
+
+pub fn make_red_eye_op(
+    is_pet: bool,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    pupil_size: f32,
+    darken: f32,
+) -> RedEyeOp {
+    RedEyeOp {
+        kind: if is_pet {
+            EyeType::Pet.new_kind()
+        } else {
+            EyeKind::Red
+        },
+        center: [cx.clamp(0.0, 1.0), cy.clamp(0.0, 1.0)],
+        radius: [rx.clamp(0.004, 0.25), ry.clamp(0.004, 0.25)],
+        correlation: 0.0,
+        pupil_size: pupil_size.clamp(0.0, 1.0),
+        darken: darken.clamp(0.0, 1.0),
+    }
+}
+
+pub fn make_bitmap_mask_group(name: String, bitmap_id: String, width: u32, height: u32) -> MaskGroup {
+    let shape = MaskShape::Bitmap(BitmapMask {
+        id: bitmap_id,
+        width,
+        height,
+        sampling: BITMAP_SAMPLING,
+        source: None,
+    });
+    MaskGroup {
+        id: None,
+        name,
+        components: vec![MaskComponent::new(shape)],
+        invert: false,
+        amount: 1.0,
+        adjust: LocalAdjust::default(),
+        hidden: false,
+        filters: Vec::new(),
+    }
+}
+
+pub fn make_shape_mask_group(
+    kind: &str,
+    name: String,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    feather: f32,
+) -> Result<MaskGroup> {
+    let shape = match kind {
+        "linear" => MaskShape::Linear {
+            from: [x0.clamp(0.0, 1.0), y0.clamp(0.0, 1.0)],
+            to: [x1.clamp(0.0, 1.0), y1.clamp(0.0, 1.0)],
+        },
+        "radial" => MaskShape::Radial {
+            center: [x0.clamp(0.0, 1.0), y0.clamp(0.0, 1.0)],
+            radii: [
+                (x1 - x0).abs().max(0.05).clamp(0.02, 0.9),
+                (y1 - y0).abs().max(0.05).clamp(0.02, 0.9),
+            ],
+            angle: 0.0,
+            feather: feather.clamp(0.0, 1.0),
+        },
+        "brush" => MaskShape::Brush {
+            strokes: vec![BrushStroke {
+                points: Arc::from([[x0.clamp(0.0, 1.0), y0.clamp(0.0, 1.0)]]),
+                radius: radius.clamp(0.005, 0.25),
+                feather: feather.clamp(0.0, 1.0),
+                flow: 1.0,
+                density: 1.0,
+                erase: false,
+                auto_mask: false,
+            }],
+        },
+        "luminance" => MaskShape::LuminanceRange {
+            low: x0.clamp(0.0, 1.0),
+            high: x1.clamp(0.0, 1.0).max(x0.clamp(0.0, 1.0) + 0.05).min(1.0),
+            falloff: [0.1, 0.1],
+        },
+        _ => {
+            return Err(EditorError::Library {
+                kind: Kind::Invalid,
+                message: format!("Unknown mask shape kind: {kind}"),
+            });
+        }
+    };
+    Ok(MaskGroup {
+        id: None,
+        name,
+        components: vec![MaskComponent::new(shape)],
+        invert: false,
+        amount: 1.0,
+        adjust: LocalAdjust::default(),
+        hidden: false,
+        filters: Vec::new(),
+    })
+}
+
+pub fn vignette_style_from_code(code: u8) -> VignetteStyle {
+    VignetteStyle::try_from(code).unwrap_or(VignetteStyle::HighlightPriority)
+}
+
+/// Estimates a horizon straighten angle (degrees, -15..15) from an RGBA preview frame
+/// using RAWmakase's own `upright::segments` line segment detector.
+pub fn estimate_straighten_angle(rgba: &[u8], width: u32, height: u32) -> f32 {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 16 || h < 16 || rgba.len() < w * h * 4 {
+        return 0.0;
+    }
+    let mut luma = Vec::with_capacity(w * h);
+    for px in rgba[..(w * h * 4)].chunks_exact(4) {
+        let y = (0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32) / 255.0;
+        luma.push(y);
+    }
+    let segs = rawmakase_engine::develop::upright::segments(&luma, w, h);
+    let mut weighted_sum = 0.0f64;
+    let mut weight_total = 0.0f64;
+    for s in segs {
+        let dx = (s.b[0] - s.a[0]) as f64;
+        let dy = (s.b[1] - s.a[1]) as f64;
+        let len = dx.hypot(dy);
+        if len < 12.0 {
+            continue;
+        }
+        let mut deg = dy.atan2(dx).to_degrees();
+        // Snap near-horizontal or near-vertical lines to ±12°
+        while deg > 45.0 {
+            deg -= 90.0;
+        }
+        while deg < -45.0 {
+            deg += 90.0;
+        }
+        if deg.abs() <= 12.0 {
+            weighted_sum += deg * len;
+            weight_total += len;
+        }
+    }
+    if weight_total < 1.0 {
+        return 0.0;
+    }
+    (-(weighted_sum / weight_total) as f32).clamp(-15.0, 15.0)
+}

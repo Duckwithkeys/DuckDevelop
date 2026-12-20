@@ -21,6 +21,15 @@ bindgen = ["uniffi/cli"]
 
 [dependencies]
 rawmakase-core = { path = "../vendor/rawmakase/crates/rawmakase-core", features = ["gpu-metal"] }
+rawmakase-model = { path = "../vendor/rawmakase/crates/rawmakase-model" }
+rawmakase-engine = { path = "../vendor/rawmakase/crates/rawmakase-engine" }
+rawmakase-cancel = { path = "../vendor/rawmakase/crates/rawmakase-cancel" }
+rawmakase-pack = { path = "../vendor/rawmakase/crates/rawmakase-pack" }
+rawmakase-inference = { path = "../vendor/rawmakase/crates/rawmakase-inference" }
+rawmakase-selection = { path = "../vendor/rawmakase/crates/rawmakase-selection" }
+rawmakase-denoise = { path = "../vendor/rawmakase/crates/rawmakase-denoise" }
+rawmakase-install = { path = "../vendor/rawmakase/crates/rawmakase-install" }
+rawmakase-protocol = { path = "../vendor/rawmakase/crates/rawmakase-protocol" }
 uniffi = "0.33"
 
 [profile.dev]

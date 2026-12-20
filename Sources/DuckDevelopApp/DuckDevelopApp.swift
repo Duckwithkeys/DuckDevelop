@@ -31,17 +31,17 @@ struct DuckDevelopApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("Open Photo…") {
-                    model.openPanel()
+                    model.openPhotoPanel()
                 }
                 .keyboardShortcut("o", modifiers: .command)
 
                 Button("Save Recipe") {
-                    model.saveSidecar()
+                    model.saveRecipe()
                 }
                 .keyboardShortcut("s", modifiers: .command)
 
                 Button("Export…") {
-                    model.exportPhoto()
+                    model.exportPhotoPanel()
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
             }

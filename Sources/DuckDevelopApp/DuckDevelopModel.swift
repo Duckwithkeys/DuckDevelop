@@ -2,608 +2,1128 @@
 //  DuckDevelopModel.swift
 //  DuckDevelop
 //
-//  MainActor ViewModel bridging DuckDevelopFFI (RAWmakase Rust/Metal engine)
-//  to DuckDevelop's native macOS SwiftUI + Liquid Glass UI.
+//  Main @MainActor state model for DuckDevelop:
+//  - RAW + JPEG pairing (Photomator-style, defaults to RAW, toggleable to JPEG)
+//  - Full RAWmakase Develop state (60 sliders, Crop, HSL, Grading, Lens, Retouch, Red-Eye, Masks)
+//  - Per-model on-demand ONNX downloads (Subject/Background, Sky, AI Denoise, Lensfun)
+//  - XMP Flags & Stars sidecar persistence + History timeline
 //
 
 import AppKit
-import CoreGraphics
+import Combine
 import DuckDevelopBinding
 import Foundation
-import SwiftUI
 import UniformTypeIdentifiers
 
-enum PhotoSourcePairKind: String, Sendable {
-    case raw = "RAW"
-    case jpeg = "JPEG"
-    case other = "IMAGE"
+// MARK: - Inspector Tabs & Tool Enums
+
+enum DevelopInspectorTab: String, CaseIterable, Identifiable {
+    case edits = "Edits"
+    case crop = "Crop"
+    case spots = "Spots"
+    case redEye = "Red-Eye"
+    case masks = "Masks"
+    case history = "History"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .edits: return "slider.horizontal.3"
+        case .crop: return "crop"
+        case .spots: return "bandage"
+        case .redEye: return "eye.slash"
+        case .masks: return "circle.lefthalf.filled"
+        case .history: return "clock.arrow.circlepath"
+        }
+    }
 }
 
+enum PhotoFlag: Int, CaseIterable, Sendable {
+    case none = 0
+    case picked = 1
+    case rejected = -1
+}
+
+enum CropAspectRatio: String, CaseIterable, Identifiable {
+    case free = "Free"
+    case original = "Original"
+    case r1x1 = "1:1"
+    case r4x3 = "4:3"
+    case r3x2 = "3:2"
+    case r16x9 = "16:9"
+    case r5x4 = "5:4"
+    case r4x5 = "4:5"
+    case r9x16 = "9:16"
+
+    var id: String { rawValue }
+
+    func ratio(originalAspect: CGFloat) -> CGFloat? {
+        switch self {
+        case .free: return nil
+        case .original: return originalAspect > 0 ? originalAspect : 1.5
+        case .r1x1: return 1.0
+        case .r4x3: return 4.0 / 3.0
+        case .r3x2: return 3.0 / 2.0
+        case .r16x9: return 16.0 / 9.0
+        case .r5x4: return 5.0 / 4.0
+        case .r4x5: return 4.0 / 5.0
+        case .r9x16: return 9.0 / 16.0
+        }
+    }
+}
+
+enum CropOverlayType: String, CaseIterable, Identifiable {
+    case ruleOfThirds = "Rule of Thirds"
+    case goldenSpiral = "Golden Spiral"
+    case goldenRatio = "Golden Ratio"
+    case triangles = "Triangle"
+    case grid = "Grid"
+    case none = "None"
+
+    var id: String { rawValue }
+}
+
+struct HistoryEntry: Identifiable, Sendable {
+    let id = UUID()
+    let title: String
+    let timestamp: Date
+}
+
+// MARK: - RAW + JPEG Pairing
+
 struct PairedPhotoSource: Equatable, Sendable {
+    enum ActiveKind: String, CaseIterable, Sendable {
+        case raw = "RAW"
+        case jpeg = "JPEG"
+    }
+
     let rawURL: URL?
     let jpegURL: URL?
-    let activeURL: URL
+    var active: ActiveKind
+
+    var activeURL: URL? {
+        switch active {
+        case .raw: return rawURL ?? jpegURL
+        case .jpeg: return jpegURL ?? rawURL
+        }
+    }
 
     var hasBoth: Bool { rawURL != nil && jpegURL != nil }
 
-    var activeKind: PhotoSourcePairKind {
-        let ext = activeURL.pathExtension.lowercased()
-        if Self.rawExtensions.contains(ext) { return .raw }
-        if ext == "jpg" || ext == "jpeg" { return .jpeg }
-        return .other
+    var baseName: String {
+        (rawURL ?? jpegURL)?.deletingPathExtension().lastPathComponent ?? "Untitled"
+    }
+
+    var recipeSidecarURL: URL? {
+        guard let url = activeURL else { return nil }
+        return url.deletingPathExtension().appendingPathExtension("duckdevelop")
+    }
+
+    var xmpSidecarURL: URL? {
+        guard let url = rawURL ?? jpegURL else { return nil }
+        return url.deletingPathExtension().appendingPathExtension("xmp")
     }
 
     static let rawExtensions: Set<String> = [
-        "raf", "arw", "dng", "cr2", "cr3", "nef", "nrw", "orf", "rw2", "pef", "srw"
+        "raf", "dng", "arw", "cr2", "cr3", "nef", "nrw", "orf", "rw2", "pef", "srw", "iiq", "3fr"
+    ]
+    static let renderedExtensions: Set<String> = [
+        "jpg", "jpeg", "heic", "heif", "png", "tif", "tiff", "jxl"
     ]
 
     static func discover(for url: URL) -> PairedPhotoSource {
+        let ext = url.pathExtension.lowercased()
         let dir = url.deletingLastPathComponent()
         let stem = url.deletingPathExtension().lastPathComponent
         let fm = FileManager.default
-        let siblings = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
 
-        var foundRAW: URL? = nil
-        var foundJPEG: URL? = nil
+        var foundRaw: URL? = rawExtensions.contains(ext) ? url : nil
+        var foundJpeg: URL? = renderedExtensions.contains(ext) ? url : nil
 
-        for file in siblings {
-            guard file.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(stem) == .orderedSame else {
-                continue
-            }
-            let ext = file.pathExtension.lowercased()
-            if rawExtensions.contains(ext) {
-                foundRAW = file
-            } else if ext == "jpg" || ext == "jpeg" {
-                foundJPEG = file
+        if let siblings = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for sibling in siblings {
+                guard sibling.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(stem) == .orderedSame else {
+                    continue
+                }
+                let sibExt = sibling.pathExtension.lowercased()
+                if foundRaw == nil, rawExtensions.contains(sibExt) {
+                    foundRaw = sibling
+                } else if foundJpeg == nil, renderedExtensions.contains(sibExt) {
+                    foundJpeg = sibling
+                }
             }
         }
-
-        // Default to RAW when both exist (Photomator style)
-        let preferred = foundRAW ?? foundJPEG ?? url
-        return PairedPhotoSource(rawURL: foundRAW, jpegURL: foundJPEG, activeURL: preferred)
+        return PairedPhotoSource(rawURL: foundRaw, jpegURL: foundJpeg, active: foundRaw != nil ? .raw : .jpeg)
     }
 }
 
-struct DevelopControlSection: Identifiable {
-    let id: String
-    let title: String
-    let icon: String
-    let controlIDs: [String]
+// MARK: - XMP Flags & Stars Helper
 
-    static let all: [DevelopControlSection] = [
-        DevelopControlSection(
-            id: "wb",
-            title: "White Balance",
-            icon: "thermometer.sun",
-            controlIDs: ["temperature", "tint", "incremental_temperature", "incremental_tint"]
-        ),
-        DevelopControlSection(
-            id: "basic",
-            title: "Basic Tone",
-            icon: "sun.max",
-            controlIDs: ["exposure", "contrast", "highlights", "shadows", "whites", "blacks"]
-        ),
-        DevelopControlSection(
-            id: "presence",
-            title: "Presence",
-            icon: "sparkles",
-            controlIDs: ["texture", "clarity", "dehaze", "vibrance", "saturation"]
-        ),
-        DevelopControlSection(
-            id: "parametric",
-            title: "Tone Curve (Parametric)",
-            icon: "point.topleft.down.to.point.bottomright.curvepath",
-            controlIDs: ["parametric_highlights", "parametric_lights", "parametric_darks", "parametric_shadows", "curve_saturation"]
-        ),
-        DevelopControlSection(
-            id: "detail",
-            title: "Sharpening & Denoise",
-            icon: "camera.filters",
-            controlIDs: [
-                "sharpening_amount", "sharpening_radius", "sharpening_detail", "sharpening_masking",
-                "ai_denoise_amount",
-                "luminance_noise", "luminance_detail", "luminance_contrast",
-                "color_noise", "color_noise_detail", "color_noise_smoothness"
-            ]
-        ),
-        DevelopControlSection(
-            id: "grading",
-            title: "Color Grading",
-            icon: "paintpalette",
-            controlIDs: ["grading_blending", "grading_balance"]
-        ),
-        DevelopControlSection(
-            id: "effects",
-            title: "Effects & Vignette",
-            icon: "circle.dashed",
-            controlIDs: [
-                "vignette_amount", "vignette_midpoint", "vignette_feather",
-                "grain_amount", "grain_size", "grain_roughness"
-            ]
-        ),
-        DevelopControlSection(
-            id: "optics",
-            title: "Lens & Transform",
-            icon: "crop.rotate",
-            controlIDs: [
-                "straighten", "transform_vertical", "transform_horizontal",
-                "transform_rotate", "transform_aspect", "transform_scale",
-                "transform_offset_x", "transform_offset_y",
-                "lens_distortion", "manual_distortion", "lens_vignetting",
-                "lens_vignette_amount", "lens_vignette_midpoint"
-            ]
-        ),
-        DevelopControlSection(
-            id: "calibration",
-            title: "Calibration",
-            icon: "slider.horizontal.below.square.filled.and.square",
-            controlIDs: [
-                "shadow_tint",
-                "red_primary_hue", "red_primary_saturation",
-                "green_primary_hue", "green_primary_saturation",
-                "blue_primary_hue", "blue_primary_saturation"
-            ]
-        ),
-    ]
+enum XMPRatingFlagStore {
+    static func read(from xmpURL: URL) -> (rating: Int, flag: PhotoFlag) {
+        guard let text = try? String(contentsOf: xmpURL, encoding: .utf8) else {
+            return (0, .none)
+        }
+        var rating = 0
+        if let r = extractInt(pattern: #"xmp:Rating="(-?\d+)""#, in: text)
+            ?? extractInt(pattern: #"<xmp:Rating>(-?\d+)</xmp:Rating>"#, in: text) {
+            rating = min(5, max(0, r))
+        }
+        var flag: PhotoFlag = .none
+        if let pick = extractInt(pattern: #"digiKam:PickLabel="(\d+)""#, in: text) {
+            if pick == 3 { flag = .picked }
+            else if pick == 1 { flag = .rejected }
+        } else if text.contains("xmp:Label=\"Picked\"") || text.contains("xmp:Label=\"Green\"") {
+            flag = .picked
+        } else if text.contains("xmp:Label=\"Rejected\"") || text.contains("xmp:Label=\"Red\"") {
+            flag = .rejected
+        }
+        return (rating, flag)
+    }
+
+    static func write(rating: Int, flag: PhotoFlag, to xmpURL: URL) {
+        let pickVal: Int
+        let labelVal: String
+        switch flag {
+        case .picked:
+            pickVal = 3
+            labelVal = "Picked"
+        case .rejected:
+            pickVal = 1
+            labelVal = "Rejected"
+        case .none:
+            pickVal = 0
+            labelVal = ""
+        }
+        if var text = try? String(contentsOf: xmpURL, encoding: .utf8), text.contains("rdf:Description") {
+            text = replaceOrInsertAttr(in: text, key: "xmp:Rating", value: "\(rating)")
+            text = replaceOrInsertAttr(in: text, key: "digiKam:PickLabel", value: "\(pickVal)")
+            if !labelVal.isEmpty {
+                text = replaceOrInsertAttr(in: text, key: "xmp:Label", value: labelVal)
+            }
+            try? text.write(to: xmpURL, atomically: true, encoding: .utf8)
+            return
+        }
+        let xml = """
+        <?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+        <x:xmpmeta xmlns:x="adobe:ns:meta/">
+         <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about=""
+            xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+            xmlns:digiKam="http://www.digikam.org/ns/1.0/"
+            xmp:Rating="\(rating)"
+            digiKam:PickLabel="\(pickVal)"\(labelVal.isEmpty ? "" : "\n            xmp:Label=\"\(labelVal)\"")/>
+         </rdf:RDF>
+        </x:xmpmeta>
+        <?xpacket end="w"?>
+        """
+        try? xml.write(to: xmpURL, atomically: true, encoding: .utf8)
+    }
+
+    private static func extractInt(pattern: String, in text: String) -> Int? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range(at: 1), in: text) else { return nil }
+        return Int(text[range])
+    }
+
+    private static func replaceOrInsertAttr(in text: String, key: String, value: String) -> String {
+        let pattern = "\(key)=\"[^\"]*\""
+        if let regex = try? NSRegularExpression(pattern: pattern),
+           regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
+            return regex.stringByReplacingMatches(
+                in: text,
+                range: NSRange(text.startIndex..., in: text),
+                withTemplate: "\(key)=\"\(value)\""
+            )
+        }
+        if let range = text.range(of: "<rdf:Description") {
+            var copy = text
+            copy.insert(contentsOf: " \(key)=\"\(value)\"", at: range.upperBound)
+            return copy
+        }
+        return text
+    }
 }
 
-final class FrameRelay: FrameSink, @unchecked Sendable {
+// MARK: - Frame Relay
+
+private final class FrameRelay: FrameSink, @unchecked Sendable {
     var onFrame: (@Sendable (Frame) -> Void)?
-    var onFailed: (@Sendable (UInt64, String) -> Void)?
+    var onFailed: (@Sendable (String) -> Void)?
 
-    func frame(frame: Frame) {
-        onFrame?(frame)
-    }
-
-    func failed(revision: UInt64, message: String) {
-        onFailed?(revision, message)
-    }
+    func frame(frame: Frame) { onFrame?(frame) }
+    func failed(revision: UInt64, message: String) { onFailed?(message) }
 }
+
+// MARK: - Main ViewModel
 
 @MainActor
 final class DuckDevelopModel: ObservableObject {
-    @Published var photo: PhotoInfo? = nil
-    @Published var sourcePair: PairedPhotoSource? = nil
-    @Published var controls: [String: Control] = [:]
-    @Published var curve: Curve? = nil
-    @Published var history: History? = nil
-    @Published var profiles: [ProfileInfo] = []
-    @Published var activeProfile: String? = nil
-    @Published var presets: [PresetInfo] = []
-    @Published var hdrEnabled: Bool = false
-    @Published var aiDenoiseEnabled: Bool = false
-
-    @Published var renderedImage: NSImage? = nil
-    @Published var scopeData: ScopeData? = nil
-    @Published var renderStatusText: String = ""
-    @Published var isBusy: Bool = false
-    @Published var errorMessage: String? = nil
-    @Published var statusToast: String? = nil
-
-    // Viewer state
-    @Published var zoomScale: CGFloat = 1.0
-    @Published var panOffset: CGSize = .zero
-    @Published var showScopes: Bool = true
-    @Published var scopeMode: ScopeMode = .waveform
-    @Published var isInspectorOpen: Bool = true
-    @Published var rating: Int = 0
-    @Published var pickFlag: Int = 0 // 1 = picked, -1 = rejected, 0 = none
-
     enum ScopeMode: String, CaseIterable, Identifiable {
         case waveform = "Waveform"
         case histogram = "Histogram"
         var id: String { rawValue }
     }
 
+    // Photo & Render State
+    @Published var pairedSource: PairedPhotoSource?
+    @Published var scopeMode: ScopeMode = .waveform
+    @Published var photoInfo: PhotoInfo?
+    @Published var previewImage: NSImage?
+    @Published var scopeData: ScopeData?
+    @Published var renderMs: Double = 0
+    @Published var isLoading = false
+    @Published var isExporting = false
+    @Published var statusBanner: String?
+
+    // Inspector & Navigation
+    @Published var activeTab: DevelopInspectorTab = .edits
+    @Published var showInspector = true
+    @Published var showScopeHUD = true
+    @Published var zoomScale: CGFloat = 1.0
+    @Published var panOffset: CGSize = .zero
+
+    // Flags & Stars
+    @Published var rating: Int = 0
+    @Published var flag: PhotoFlag = .none
+
+    // Core Controls, Curve, Presets, Profiles
+    @Published var controls: [String: Control] = [:]
+    @Published var curveState: Curve?
+    @Published var history: History?
+    @Published var presets: [PresetInfo] = []
+    @Published var profiles: [ProfileInfo] = []
+    @Published var activeProfile: String?
+    @Published var isHDR = false
+    @Published var isAIDenoise = false
+
+    // Extended Develop State (Crop, HSL, Grading, Lens, Retouch, Red-Eye, Masks)
+    @Published var extended: ExtendedState?
+
+    // Tool-specific UI state
+    @Published var isWBEyedropperActive = false
+    @Published var cropAspectRatio: CropAspectRatio = .free
+    @Published var cropOverlay: CropOverlayType = .ruleOfThirds
+    @Published var spotModeIsClone = false
+    @Published var spotRadius: Float = 0.022
+    @Published var spotFeather: Float = 0.5
+    @Published var spotOpacity: Float = 1.0
+    @Published var selectedSpotIndex: UInt32?
+    @Published var redEyeIsPet = false
+    @Published var redEyePupilSize: Float = 0.5
+    @Published var redEyeDarken: Float = 0.5
+    @Published var selectedRedEyeIndex: UInt32?
+    @Published var selectedMaskIndex: UInt32?
+
+    // Per-Model AI Downloads & Mask Generation
+    @Published var modelPacks: [ModelPackStatus] = []
+    @Published var pendingModelDownloadPrompt: String? // "subject" | "sky" | "denoise"
+    @Published var isGeneratingAIMask = false
+    @Published var historyEntries: [HistoryEntry] = []
+
     private var editor: Editor?
-    private var activeKey: UInt64 = 0
-    private var minRevision: UInt64 = 0
-    private var lastFrameRevision: UInt64 = 0
+    private let relay = FrameRelay()
+    private var currentKey: UInt64?
+    private var shownRevision: UInt64 = 0
+    private var latestFrameRGBA: Data?
+    private var latestFrameWidth: UInt32 = 0
+    private var latestFrameHeight: UInt32 = 0
+    private var downloadPollTimer: Timer?
 
     init() {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let dataDir = support.appendingPathComponent("DuckDevelop", isDirectory: true)
-        let cacheDir = caches.appendingPathComponent("DuckDevelop", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        setupEngine()
+        if let arg = CommandLine.arguments.first(where: { $0.hasPrefix("--photo=") }) {
+            let path = String(arg.dropFirst("--photo=".count))
+            openPhoto(url: URL(fileURLWithPath: path))
+        }
+    }
 
-        let relay = FrameRelay()
+    private func setupEngine() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("DuckDevelop", isDirectory: true)
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("DuckDevelop", isDirectory: true)
+        try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
+
         relay.onFrame = { [weak self] frame in
             let image = Self.makeNSImage(from: frame)
             let scope = ScopeData.compute(rgba: frame.rgba, width: Int(frame.width), height: Int(frame.height))
             let rev = frame.revision
             let ms = frame.renderMs
-            let gpu = frame.gpu
-            let draft = frame.draft
+            let rgba = frame.rgba
+            let w = frame.width
+            let h = frame.height
             Task { @MainActor [weak self] in
-                guard let self, rev >= self.minRevision, rev >= self.lastFrameRevision else { return }
-                self.lastFrameRevision = rev
-                self.renderedImage = image
-                if let scope { self.scopeData = scope }
-                let backend = gpu ? "Metal" : "CPU"
-                self.renderStatusText = String(format: "%@ · %.1f ms%@", backend, ms, draft ? " (draft)" : "")
+                guard let self, rev >= self.shownRevision else { return }
+                self.shownRevision = rev
+                self.previewImage = image
+                self.scopeData = scope
+                self.renderMs = ms
+                self.latestFrameRGBA = rgba
+                self.latestFrameWidth = w
+                self.latestFrameHeight = h
+                self.isLoading = false
             }
         }
-        relay.onFailed = { [weak self] _, message in
+        relay.onFailed = { [weak self] msg in
             Task { @MainActor [weak self] in
-                self?.errorMessage = message
+                self?.statusBanner = "Render error: \(msg)"
+                self?.isLoading = false
             }
         }
 
         do {
             let cfg = Config(
-                dataDir: dataDir.path,
-                cacheDir: cacheDir.path,
-                buildId: "duckdevelop-0.1.0",
+                dataDir: appSupport.path,
+                cacheDir: caches.path,
+                buildId: "duckdevelop-0.2",
                 gpu: true
             )
             let ed = try Editor(config: cfg, sink: relay)
+            ed.setView(maxEdge: 2048)
             self.editor = ed
             self.presets = ed.presets()
-            ed.setView(maxEdge: 1800)
+            self.modelPacks = ed.modelStatuses()
         } catch {
-            self.errorMessage = "Engine failed to initialize: \(error.localizedDescription)"
+            statusBanner = "Engine startup failed: \(error.localizedDescription)"
         }
     }
 
-    func openPanel() {
+    // MARK: - Open & RAW/JPEG Switching
+
+    func openPhotoPanel() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.title = "Open Photo in DuckDevelop"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        openPhoto(url: url)
+        panel.allowedContentTypes = [.image, .rawImage]
+        panel.message = "Choose a RAW or JPEG photo to develop"
+        if panel.runModal() == .OK, let url = panel.url {
+            openPhoto(url: url)
+        }
     }
 
-    func openPhoto(url: URL, forceSpecificFile: Bool = false) {
-        guard let editor else { return }
-        let pair: PairedPhotoSource
-        if forceSpecificFile {
-            let discovered = PairedPhotoSource.discover(for: url)
-            pair = PairedPhotoSource(rawURL: discovered.rawURL, jpegURL: discovered.jpegURL, activeURL: url)
-        } else {
-            pair = PairedPhotoSource.discover(for: url)
-        }
-        sourcePair = pair
-        let targetURL = pair.activeURL
-        let recipePath = sidecarURL(for: targetURL).path
+    func openPhoto(url: URL) {
+        let source = PairedPhotoSource.discover(for: url)
+        pairedSource = source
+        loadFlagsAndRating()
+        historyEntries = [HistoryEntry(title: "Opened \(source.baseName)", timestamp: Date())]
+        loadActiveSource()
+    }
 
+    func switchSourceKind(_ kind: PairedPhotoSource.ActiveKind) {
+        guard var src = pairedSource, src.active != kind else { return }
+        if kind == .raw, src.rawURL == nil { return }
+        if kind == .jpeg, src.jpegURL == nil { return }
+        src.active = kind
+        pairedSource = src
+        recordHistory("Switched to \(kind.rawValue)")
+        loadActiveSource()
+    }
+
+    private func loadActiveSource() {
+        guard let editor, let activeURL = pairedSource?.activeURL else { return }
+        isLoading = true
+        statusBanner = nil
         let key = editor.ask()
-        activeKey = key
-        isBusy = true
-        errorMessage = nil
-        zoomScale = 1.0
-        panOffset = .zero
+        currentKey = key
+        shownRevision = 0
+        let sidecar = pairedSource?.recipeSidecarURL
+        let recipePath = sidecar.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0.path : nil }
 
-        Task.detached(priority: .userInitiated) { [editor] in
+        Task.detached(priority: .userInitiated) {
             do {
-                let opened = try editor.open(key: key, path: targetURL.path, recipePath: recipePath)
+                let opened = try editor.open(key: key, path: activeURL.path, recipePath: recipePath)
+                let ext = try? editor.extendedState(key: key)
                 await MainActor.run { [weak self] in
-                    guard let self, self.activeKey == key else { return }
-                    self.minRevision = opened.revision
-                    self.lastFrameRevision = 0
+                    guard let self, self.currentKey == key else { return }
                     self.apply(state: opened.state)
-                    self.isBusy = false
+                    self.extended = ext
+                    self.zoomScale = 1.0
+                    self.panOffset = .zero
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    guard let self, self.activeKey == key else { return }
-                    self.isBusy = false
-                    self.errorMessage = error.localizedDescription
+                    self?.isLoading = false
+                    self?.statusBanner = "Could not open photo: \(error.localizedDescription)"
                 }
             }
         }
     }
 
-    func switchSource(to kind: PhotoSourcePairKind) {
-        guard let pair = sourcePair else { return }
-        if kind == .raw, let raw = pair.rawURL, raw != pair.activeURL {
-            openPhoto(url: raw, forceSpecificFile: true)
-        } else if kind == .jpeg, let jpg = pair.jpegURL, jpg != pair.activeURL {
-            openPhoto(url: jpg, forceSpecificFile: true)
+    // MARK: - Flags & Stars
+
+    private func loadFlagsAndRating() {
+        guard let xmp = pairedSource?.xmpSidecarURL else {
+            rating = 0
+            flag = .none
+            return
         }
+        let loaded = XMPRatingFlagStore.read(from: xmp)
+        rating = loaded.rating
+        flag = loaded.flag
     }
 
-    func setControl(_ id: String, value: Float, held: Bool) {
-        guard let editor, activeKey != 0 else { return }
-        do {
-            let updated = try editor.setParameter(key: activeKey, name: id, value: value, held: held)
+    func setRating(_ newRating: Int) {
+        let clamped = min(5, max(0, newRating))
+        rating = (rating == clamped) ? 0 : clamped
+        if let xmp = pairedSource?.xmpSidecarURL {
+            XMPRatingFlagStore.write(rating: rating, flag: flag, to: xmp)
+        }
+        recordHistory(rating == 0 ? "Cleared Star Rating" : "Rated \(rating) ★")
+    }
+
+    func setFlag(_ newFlag: PhotoFlag) {
+        flag = (flag == newFlag) ? .none : newFlag
+        if let xmp = pairedSource?.xmpSidecarURL {
+            XMPRatingFlagStore.write(rating: rating, flag: flag, to: xmp)
+        }
+        let label = flag == .picked ? "Picked" : (flag == .rejected ? "Rejected" : "Unflagged")
+        recordHistory("Flag: \(label)")
+    }
+
+    // MARK: - Core Sliders, WB, Presets, Profiles, Curve
+
+    func setControl(id: String, value: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let updated = try? editor.setParameter(key: key, name: id, value: value, held: held) {
             controls[updated.id] = updated
-            history = editor.history()
-        } catch {
-            errorMessage = error.localizedDescription
+            if !held {
+                refreshHistoryAndState(label: "\(updated.label): \(updated.text)")
+            }
         }
     }
 
-    func resetControl(_ id: String) {
-        guard let editor, activeKey != 0 else { return }
-        do {
-            let updated = try editor.resetParameter(key: activeKey, name: id)
+    func resetControl(id: String) {
+        guard let editor, let key = currentKey else { return }
+        if let updated = try? editor.resetParameter(key: key, name: id) {
             controls[updated.id] = updated
-            history = editor.history()
-        } catch {
-            errorMessage = error.localizedDescription
+            refreshHistoryAndState(label: "Reset \(updated.label)")
         }
     }
 
-    func releaseGesture() {
-        guard let editor, activeKey != 0 else { return }
-        editor.release(key: activeKey)
-        history = editor.history()
-    }
-
-    func autoTone() {
-        guard let editor, activeKey != 0 else { return }
-        let key = activeKey
-        isBusy = true
-        Task.detached(priority: .userInitiated) {
-            do {
-                let st = try editor.autoTone(key: key)
-                await MainActor.run { [weak self] in
-                    guard let self, self.activeKey == key else { return }
-                    self.apply(state: st)
-                    self.isBusy = false
-                    self.flashToast("Auto Tone Applied")
-                }
-            } catch {
-                await MainActor.run { [weak self] in
-                    self?.isBusy = false
-                    self?.errorMessage = error.localizedDescription
-                }
-            }
+    func applyAutoTone() {
+        guard let editor, let key = currentKey else { return }
+        if let st = try? editor.autoTone(key: key) {
+            apply(state: st)
+            recordHistory("Auto Tone")
         }
     }
 
-    func autoWhiteBalance() {
-        guard let editor, activeKey != 0 else { return }
-        let key = activeKey
-        isBusy = true
-        Task.detached(priority: .userInitiated) {
-            do {
-                let st = try editor.autoWhiteBalance(key: key)
-                await MainActor.run { [weak self] in
-                    guard let self, self.activeKey == key else { return }
-                    self.apply(state: st)
-                    self.isBusy = false
-                    self.flashToast("Auto White Balance")
-                }
-            } catch {
-                await MainActor.run { [weak self] in
-                    self?.isBusy = false
-                    self?.errorMessage = error.localizedDescription
+    func applyAutoWB() {
+        guard let editor, let key = currentKey else { return }
+        if let st = try? editor.autoWhiteBalance(key: key) {
+            apply(state: st)
+            recordHistory("Auto White Balance")
+        }
+    }
+
+    func applyWBPreset(_ name: String) {
+        guard let editor, let key = currentKey else { return }
+        if let st = try? editor.applyWbPreset(key: key, preset: name) {
+            apply(state: st)
+            recordHistory("WB: \(name)")
+        }
+    }
+
+    func pickWBAtNormalizedPoint(_ nx: CGFloat, _ ny: CGFloat) {
+        guard let editor, let key = currentKey,
+              let rgba = latestFrameRGBA,
+              latestFrameWidth > 0, latestFrameHeight > 0 else { return }
+        let w = Int(latestFrameWidth)
+        let h = Int(latestFrameHeight)
+        let px = min(w - 1, max(0, Int(nx * CGFloat(w))))
+        let py = min(h - 1, max(0, Int(ny * CGFloat(h))))
+        // Average a 5x5 patch around the click for noise-resistant sampling
+        var sr: Float = 0, sg: Float = 0, sb: Float = 0, count: Float = 0
+        rgba.withUnsafeBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            for dy in -2...2 {
+                let yy = min(h - 1, max(0, py + dy))
+                for dx in -2...2 {
+                    let xx = min(w - 1, max(0, px + dx))
+                    let idx = (yy * w + xx) * 4
+                    sr += Float(ptr[idx]) / 255.0
+                    sg += Float(ptr[idx + 1]) / 255.0
+                    sb += Float(ptr[idx + 2]) / 255.0
+                    count += 1
                 }
             }
+        }
+        guard count > 0 else { return }
+        if let st = try? editor.sampleWbFromRgb(key: key, r: sr / count, g: sg / count, b: sb / count) {
+            apply(state: st)
+            isWBEyedropperActive = false
+            recordHistory("WB Eyedropper")
+        }
+    }
+
+    func applyPreset(id: String) {
+        guard let editor, let key = currentKey else { return }
+        if let st = try? editor.applyPreset(key: key, presetId: id) {
+            apply(state: st)
+            refreshExtended()
+            let title = presets.first(where: { $0.id == id })?.name ?? id
+            recordHistory("Preset: \(title)")
+        }
+    }
+
+    func selectProfile(name: String) {
+        guard let editor, let key = currentKey else { return }
+        if let st = try? editor.setProfile(key: key, profileName: name) {
+            apply(state: st)
+            recordHistory("Profile: \(name)")
+        }
+    }
+
+    func setHDR(_ on: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let st = try? editor.setHdr(key: key, enabled: on) {
+            apply(state: st)
+            recordHistory(on ? "HDR On" : "HDR Off")
+        }
+    }
+
+    func setAIDenoise(_ on: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let st = try? editor.setAiDenoise(key: key, enabled: on) {
+            apply(state: st)
+            recordHistory(on ? "AI Denoise On" : "AI Denoise Off")
         }
     }
 
     func resetAll() {
-        guard let editor, activeKey != 0 else { return }
-        do {
-            let st = try editor.resetAll(key: activeKey)
+        guard let editor, let key = currentKey else { return }
+        if let st = try? editor.resetAll(key: key) {
             apply(state: st)
-            flashToast("Reset to Default")
-        } catch {
-            errorMessage = error.localizedDescription
+            refreshExtended()
+            recordHistory("Reset All Edits")
         }
     }
 
-    func applyPreset(_ preset: PresetInfo) {
-        guard let editor, activeKey != 0 else { return }
-        let key = activeKey
-        isBusy = true
+    // MARK: - Curve
+
+    func insertCurvePoint(x: Float, y: Float) -> UInt32? {
+        guard let editor, let key = currentKey else { return nil }
+        if let inserted = try? editor.curveInsert(key: key, x: x, y: y) {
+            curveState = inserted.curve
+            refreshHistoryAndState(label: "Tone Curve Point")
+            return inserted.index
+        }
+        return nil
+    }
+
+    func moveCurvePoint(index: UInt32, x: Float, y: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let c = try? editor.curveMove(key: key, index: index, x: x, y: y, held: held) {
+            curveState = c
+            if !held { refreshHistoryAndState(label: "Adjusted Tone Curve") }
+        }
+    }
+
+    func removeCurvePoint(index: UInt32) {
+        guard let editor, let key = currentKey else { return }
+        if let c = try? editor.curveRemove(key: key, index: index) {
+            curveState = c
+            refreshHistoryAndState(label: "Removed Curve Point")
+        }
+    }
+
+    func resetCurve() {
+        guard let editor, let key = currentKey else { return }
+        if let c = try? editor.curveReset(key: key) {
+            curveState = c
+            refreshHistoryAndState(label: "Reset Tone Curve")
+        }
+    }
+
+    // MARK: - Crop, Straighten & Orientation
+
+    func setCrop(left: Float, top: Float, right: Float, bottom: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.setCrop(key: key, left: left, top: top, right: right, bottom: bottom, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Crop") }
+        }
+    }
+
+    func setStraighten(_ angle: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.setStraighten(key: key, angle: angle, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: String(format: "Straighten %.1f°", angle)) }
+        }
+    }
+
+    func autoStraighten() {
+        guard let editor, let key = currentKey, let rgba = latestFrameRGBA else { return }
+        if let ext = try? editor.autoStraightenFrame(key: key, rgba: rgba, width: latestFrameWidth, height: latestFrameHeight) {
+            extended = ext
+            refreshHistoryAndState(label: String(format: "Auto Straighten (%.1f°)", ext.crop.straighten))
+        }
+    }
+
+    func rotate90(clockwise: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.rotate90(key: key, clockwise: clockwise) {
+            extended = ext
+            refreshHistoryAndState(label: clockwise ? "Rotate 90° CW" : "Rotate 90° CCW")
+        }
+    }
+
+    func flipAxis(horizontal: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.flipAxis(key: key, horizontal: horizontal) {
+            extended = ext
+            refreshHistoryAndState(label: horizontal ? "Flip Horizontal" : "Flip Vertical")
+        }
+    }
+
+    func setConstrainCrop(_ on: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.setConstrainCrop(key: key, on: on) {
+            extended = ext
+            refreshHistoryAndState(label: on ? "Constrain Crop On" : "Constrain Crop Off")
+        }
+    }
+
+    func resetCrop() {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.resetCrop(key: key) {
+            extended = ext
+            cropAspectRatio = .free
+            refreshHistoryAndState(label: "Reset Crop")
+        }
+    }
+
+    // MARK: - Refine, HSL, Color Grading, Lens, Vignette Style
+
+    func setParametric(index: UInt8, value: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.setParametric(key: key, index: index, value: value, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Refine Tone") }
+        }
+    }
+
+    func setCurveSaturation(_ value: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.setCurveSaturation(key: key, value: value, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Refine Saturation") }
+        }
+    }
+
+    func setHSL(channel: UInt8, component: UInt8, value: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.setHsl(key: key, channel: channel, component: component, value: value, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Color Mixer") }
+        }
+    }
+
+    func setGradingWheel(region: UInt8, hue: Float, saturation: Float, luminance: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.setGradingWheel(key: key, region: region, hue: hue, saturation: saturation, luminance: luminance, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Color Grading") }
+        }
+    }
+
+    func setGradingBlendBalance(blending: Float, balance: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.setGradingBlendBalance(key: key, blending: blending, balance: balance, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Color Grading Balance") }
+        }
+    }
+
+    func setLensFlag(_ flag: String, on: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.setLensFlag(key: key, flag: flag, on: on) {
+            extended = ext
+            refreshHistoryAndState(label: "Lens Correction: \(flag)")
+        }
+    }
+
+    func setLensSlider(_ name: String, value: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.setLensSlider(key: key, name: name, value: value, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Lens: \(name)") }
+        }
+    }
+
+    func setVignetteStyle(_ code: UInt8) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.setVignetteStyle(key: key, style: code) {
+            extended = ext
+            refreshHistoryAndState(label: "Vignette Style")
+        }
+    }
+
+    // MARK: - Spot Removal (Heal & Clone)
+
+    func addSpot(at cx: Float, cy: Float) {
+        guard let editor, let key = currentKey else { return }
+        let sx = min(0.95, cx + max(0.05, spotRadius * 2.5))
+        let sy = cy
+        if let ext = try? editor.addSpot(
+            key: key,
+            isClone: spotModeIsClone,
+            cx: cx, cy: cy, sx: sx, sy: sy,
+            radius: spotRadius, feather: spotFeather, opacity: spotOpacity
+        ) {
+            extended = ext
+            selectedSpotIndex = ext.spots.last?.index
+            refreshHistoryAndState(label: spotModeIsClone ? "Added Clone Spot" : "Added Heal Spot")
+        }
+    }
+
+    func updateSpot(_ spot: SpotItem, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.updateSpot(
+            key: key,
+            index: spot.index,
+            isClone: spot.isClone,
+            cx: spot.cx, cy: spot.cy, sx: spot.sx, sy: spot.sy,
+            radius: spot.radius, feather: spot.feather, opacity: spot.opacity,
+            held: held
+        ) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Adjusted Spot") }
+        }
+    }
+
+    func removeSpot(index: UInt32) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.removeSpot(key: key, index: index) {
+            extended = ext
+            selectedSpotIndex = nil
+            refreshHistoryAndState(label: "Removed Spot")
+        }
+    }
+
+    func clearSpots() {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.clearSpots(key: key) {
+            extended = ext
+            selectedSpotIndex = nil
+            refreshHistoryAndState(label: "Cleared All Spots")
+        }
+    }
+
+    // MARK: - Red-Eye
+
+    func addRedEye(cx: Float, cy: Float, radius: Float = 0.025) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.addRedEye(
+            key: key,
+            isPet: redEyeIsPet,
+            cx: cx, cy: cy,
+            rx: radius, ry: radius,
+            pupilSize: redEyePupilSize,
+            darken: redEyeDarken
+        ) {
+            extended = ext
+            selectedRedEyeIndex = ext.redEyes.last?.index
+            refreshHistoryAndState(label: redEyeIsPet ? "Added Pet-Eye" : "Added Red-Eye")
+        }
+    }
+
+    func updateRedEye(_ item: RedEyeItem, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.updateRedEye(
+            key: key,
+            index: item.index,
+            isPet: item.isPet,
+            cx: item.cx, cy: item.cy,
+            rx: item.rx, ry: item.ry,
+            pupilSize: item.pupilSize,
+            darken: item.darken,
+            held: held
+        ) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Adjusted Red-Eye") }
+        }
+    }
+
+    func removeRedEye(index: UInt32) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.removeRedEye(key: key, index: index) {
+            extended = ext
+            selectedRedEyeIndex = nil
+            refreshHistoryAndState(label: "Removed Red-Eye")
+        }
+    }
+
+    func clearRedEyes() {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.clearRedEyes(key: key) {
+            extended = ext
+            selectedRedEyeIndex = nil
+            refreshHistoryAndState(label: "Cleared Red-Eyes")
+        }
+    }
+
+    // MARK: - Masks & Per-Model AI Downloads
+
+    func refreshModelStatuses() {
+        guard let editor else { return }
+        modelPacks = editor.modelStatuses()
+    }
+
+    func modelPack(id: String) -> ModelPackStatus? {
+        modelPacks.first(where: { $0.id == id })
+    }
+
+    func requestAIMask(kind: String) {
+        refreshModelStatuses()
+        let packId = (kind == "sky") ? "sky" : "subject"
+        guard let pack = modelPack(id: packId) else { return }
+        if !pack.installed {
+            pendingModelDownloadPrompt = packId
+            return
+        }
+        guard pack.runtimeAvailable else {
+            statusBanner = "ONNX Runtime (libonnxruntime.dylib) not found. Install RAWmakase.app or place libonnxruntime.dylib in ~/Library/Application Support/RAWmakase/runtime."
+            return
+        }
+        runAIMask(kind: kind)
+    }
+
+    func downloadModelPack(id: String) {
+        guard let editor else { return }
+        pendingModelDownloadPrompt = nil
+        statusBanner = "Downloading \(id.capitalized) model pack..."
+        startDownloadPolling()
         Task.detached(priority: .userInitiated) {
             do {
-                let st = try editor.applyPreset(key: key, presetId: preset.id)
+                let updated = try editor.downloadModelPack(id: id)
                 await MainActor.run { [weak self] in
-                    guard let self, self.activeKey == key else { return }
-                    self.apply(state: st)
-                    self.isBusy = false
-                    self.flashToast("Preset: \(preset.name)")
+                    self?.stopDownloadPolling()
+                    self?.modelPacks = updated
+                    self?.statusBanner = "\(id.capitalized) model installed!"
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.isBusy = false
-                    self?.errorMessage = error.localizedDescription
+                    self?.stopDownloadPolling()
+                    self?.refreshModelStatuses()
+                    self?.statusBanner = "Download failed: \(error.localizedDescription)"
                 }
             }
         }
     }
 
-    func selectProfile(_ name: String) {
-        guard let editor, activeKey != 0 else { return }
-        do {
-            let st = try editor.setProfile(key: activeKey, profileName: name)
-            apply(state: st)
-            flashToast("Profile: \(name)")
-        } catch {
-            errorMessage = error.localizedDescription
+    private func startDownloadPolling() {
+        stopDownloadPolling()
+        downloadPollTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshModelStatuses()
+            }
         }
     }
 
-    func setHDR(_ enabled: Bool) {
-        guard let editor, activeKey != 0 else { return }
-        do {
-            let st = try editor.setHdr(key: activeKey, enabled: enabled)
-            apply(state: st)
-        } catch {
-            errorMessage = error.localizedDescription
+    private func stopDownloadPolling() {
+        downloadPollTimer?.invalidate()
+        downloadPollTimer = nil
+    }
+
+    private func runAIMask(kind: String) {
+        guard let editor, let key = currentKey, let rgba = latestFrameRGBA else { return }
+        let w = latestFrameWidth
+        let h = latestFrameHeight
+        isGeneratingAIMask = true
+        statusBanner = "Detecting \(kind)..."
+        Task.detached(priority: .userInitiated) {
+            do {
+                let ext = try editor.addAiMask(key: key, kind: kind, rgba: rgba, width: w, height: h)
+                await MainActor.run { [weak self] in
+                    self?.isGeneratingAIMask = false
+                    self?.extended = ext
+                    self?.selectedMaskIndex = ext.masks.last?.index
+                    self?.statusBanner = nil
+                    self?.refreshHistoryAndState(label: "AI Mask: \(kind.capitalized)")
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.isGeneratingAIMask = false
+                    self?.statusBanner = "AI Mask failed: \(error.localizedDescription)"
+                }
+            }
         }
     }
 
-    func setAIDenoise(_ enabled: Bool) {
-        guard let editor, activeKey != 0 else { return }
-        do {
-            let st = try editor.setAiDenoise(key: activeKey, enabled: enabled)
-            apply(state: st)
-        } catch {
-            errorMessage = error.localizedDescription
+    func addShapeMask(kind: String) {
+        guard let editor, let key = currentKey else { return }
+        let title: String
+        let (x0, y0, x1, y1): (Float, Float, Float, Float)
+        switch kind {
+        case "linear":
+            title = "Linear Gradient"
+            (x0, y0, x1, y1) = (0.5, 0.15, 0.5, 0.65)
+        case "radial":
+            title = "Radial Gradient"
+            (x0, y0, x1, y1) = (0.5, 0.5, 0.8, 0.8)
+        case "luminance":
+            title = "Luminance Range"
+            (x0, y0, x1, y1) = (0.5, 0.0, 1.0, 1.0)
+        default:
+            title = "Brush Mask"
+            (x0, y0, x1, y1) = (0.5, 0.5, 0.5, 0.5)
+        }
+        if let ext = try? editor.addShapeMask(key: key, kind: kind, name: title, x0: x0, y0: y0, x1: x1, y1: y1, radius: 0.08, feather: 0.5) {
+            extended = ext
+            selectedMaskIndex = ext.masks.last?.index
+            refreshHistoryAndState(label: "Added \(title)")
         }
     }
 
-    func curveInsert(x: Float, y: Float) -> UInt32? {
-        guard let editor, activeKey != 0 else { return nil }
-        do {
-            let res = try editor.curveInsert(key: activeKey, x: x, y: y)
-            curve = res.curve
-            history = editor.history()
-            return res.index
-        } catch {
-            errorMessage = error.localizedDescription
-            return nil
+    func updateMaskMeta(index: UInt32, hidden: Bool, invert: Bool, amount: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.updateMaskMeta(key: key, index: index, hidden: hidden, invert: invert, amount: amount, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Updated Mask") }
         }
     }
 
-    func curveMove(index: UInt32, x: Float, y: Float, held: Bool) {
-        guard let editor, activeKey != 0 else { return }
-        do {
-            curve = try editor.curveMove(key: activeKey, index: index, x: x, y: y, held: held)
-            history = editor.history()
-        } catch {
-            errorMessage = error.localizedDescription
+    func updateMaskAdjust(index: UInt32, adjust: MaskLocalAdjust, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.updateMaskAdjust(key: key, index: index, adjust: adjust, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Adjusted Mask") }
         }
     }
 
-    func curveRemove(index: UInt32) {
-        guard let editor, activeKey != 0 else { return }
-        do {
-            curve = try editor.curveRemove(key: activeKey, index: index)
-            history = editor.history()
-        } catch {
-            errorMessage = error.localizedDescription
+    func removeMask(index: UInt32) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.removeMask(key: key, index: index) {
+            extended = ext
+            selectedMaskIndex = ext.masks.last?.index
+            refreshHistoryAndState(label: "Removed Mask")
         }
     }
 
-    func curveReset() {
-        guard let editor, activeKey != 0 else { return }
-        do {
-            curve = try editor.curveReset(key: activeKey)
-            history = editor.history()
-        } catch {
-            errorMessage = error.localizedDescription
+    func clearMasks() {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.clearMasks(key: key) {
+            extended = ext
+            selectedMaskIndex = nil
+            refreshHistoryAndState(label: "Cleared All Masks")
         }
     }
+
+    // MARK: - Undo / Redo / Save / Export
 
     func undo() {
-        guard let editor, activeKey != 0 else { return }
-        do {
-            let st = try editor.undo(key: activeKey)
+        guard let editor, let key = currentKey else { return }
+        if let st = try? editor.undo(key: key) {
             apply(state: st)
-        } catch {
-            errorMessage = error.localizedDescription
+            refreshExtended()
+            recordHistory("Undo")
         }
     }
 
     func redo() {
-        guard let editor, activeKey != 0 else { return }
-        do {
-            let st = try editor.redo(key: activeKey)
+        guard let editor, let key = currentKey else { return }
+        if let st = try? editor.redo(key: key) {
             apply(state: st)
+            refreshExtended()
+            recordHistory("Redo")
+        }
+    }
+
+    func saveRecipe() {
+        guard let editor, let key = currentKey, let dest = pairedSource?.recipeSidecarURL else { return }
+        do {
+            try editor.saveEdit(key: key, path: dest.path)
+            history = editor.history()
+            statusBanner = "Saved \(dest.lastPathComponent)"
         } catch {
-            errorMessage = error.localizedDescription
+            statusBanner = "Save failed: \(error.localizedDescription)"
         }
     }
 
-    func saveSidecar() {
-        guard let editor, activeKey != 0, let pair = sourcePair else { return }
-        let outURL = sidecarURL(for: pair.activeURL)
-        let key = activeKey
-        Task.detached(priority: .userInitiated) {
-            do {
-                try editor.saveEdit(key: key, path: outURL.path)
-                await MainActor.run { [weak self] in
-                    self?.history = editor.history()
-                    self?.flashToast("Saved \(outURL.lastPathComponent)")
-                }
-            } catch {
-                await MainActor.run { [weak self] in
-                    self?.errorMessage = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    func exportPhoto() {
-        guard let editor, activeKey != 0, let photo else { return }
-        guard let snap = try? editor.snapshot(key: activeKey) else { return }
-
+    func exportPhotoPanel() {
+        guard let editor, let key = currentKey else { return }
         let panel = NSSavePanel()
-        let stem = URL(fileURLWithPath: photo.name).deletingPathExtension().lastPathComponent
-        panel.nameFieldStringValue = "\(stem).jpg"
         panel.allowedContentTypes = [.jpeg, .tiff, .png]
-        panel.allowsOtherFileTypes = true
-        panel.title = "Export Edited Photo"
+        panel.nameFieldStringValue = "\(pairedSource?.baseName ?? "Export").jpg"
+        panel.message = "Export full-resolution developed image"
         guard panel.runModal() == .OK, let dest = panel.url else { return }
 
-        isBusy = true
+        isExporting = true
+        statusBanner = "Exporting \(dest.lastPathComponent)..."
         Task.detached(priority: .userInitiated) {
             do {
+                let snap = try editor.snapshot(key: key)
                 let notice = try snap.export(path: dest.path)
                 await MainActor.run { [weak self] in
-                    self?.isBusy = false
-                    self?.flashToast(notice ?? "Exported \(dest.lastPathComponent)")
+                    self?.isExporting = false
+                    self?.statusBanner = notice?.isEmpty == false ? notice : "Exported \(dest.lastPathComponent)"
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.isBusy = false
-                    self?.errorMessage = error.localizedDescription
+                    self?.isExporting = false
+                    self?.statusBanner = "Export failed: \(error.localizedDescription)"
                 }
             }
         }
     }
 
-    private func sidecarURL(for url: URL) -> URL {
-        url.deletingPathExtension().appendingPathExtension("duckdevelop")
+    // MARK: - Helpers
+
+    private func recordHistory(_ title: String) {
+        historyEntries.append(HistoryEntry(title: title, timestamp: Date()))
+        if historyEntries.count > 100 {
+            historyEntries.removeFirst(historyEntries.count - 100)
+        }
+    }
+
+    private func refreshHistoryAndState(label: String) {
+        history = editor?.history()
+        recordHistory(label)
+    }
+
+    private func refreshExtended() {
+        guard let editor, let key = currentKey else { return }
+        extended = try? editor.extendedState(key: key)
     }
 
     private func apply(state: EditorState) {
-        photo = state.photo
-        var map: [String: Control] = [:]
-        for c in state.controls { map[c.id] = c }
-        controls = map
-        curve = state.curve
+        photoInfo = state.photo
+        controls = Dictionary(uniqueKeysWithValues: state.controls.map { ($0.id, $0) })
+        curveState = state.curve
         history = state.history
         profiles = state.profiles
         activeProfile = state.activeProfile
-        hdrEnabled = state.hdr
-        aiDenoiseEnabled = state.aiDenoise
-    }
-
-    private func flashToast(_ text: String) {
-        statusToast = text
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
-            if self?.statusToast == text {
-                self?.statusToast = nil
-            }
-        }
+        isHDR = state.hdr
+        isAIDenoise = state.aiDenoise
     }
 
     private nonisolated static func makeNSImage(from frame: Frame) -> NSImage? {
         let w = Int(frame.width)
         let h = Int(frame.height)
-        guard w > 0, h > 0, frame.rgba.count >= w * h * 4 else { return nil }
-        let data = Data(frame.rgba)
+        guard w > 0, h > 0 else { return nil }
+        let data = frame.rgba
         guard let provider = CGDataProvider(data: data as CFData) else { return nil }
-        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         guard let cg = CGImage(
             width: w,
             height: h,
             bitsPerComponent: 8,
             bitsPerPixel: 32,
             bytesPerRow: w * 4,
-            space: cs,
+            space: colorSpace,
             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
             provider: provider,
             decode: nil,
             shouldInterpolate: true,
             intent: .defaultIntent
-        ) else {
-            return nil
-        }
+        ) else { return nil }
         return NSImage(cgImage: cg, size: NSSize(width: w, height: h))
     }
 }

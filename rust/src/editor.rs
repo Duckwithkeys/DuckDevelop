@@ -1,3 +1,7 @@
+use crate::ai_models::{self, ModelPackStatus};
+use crate::extended::{
+    self, ExtendedState, MaskLocalAdjust, extract_extended, mutate_full,
+};
 use rawmakase_core::{
     CacheLimits, Cancel, Context, Current, Defaults, EditSession, ErrorKind, Existing,
     ExportRequest, Gesture, Gpu, Inserted, Parameter, Photo, PhotoKey, Preset, RawDefaults,
@@ -503,6 +507,599 @@ impl Editor {
         Ok(self
             .editor
             .save(PhotoKey::from_u64(key), |recipe| recipe.save_to(&path))??)
+    }
+
+    // MARK: - Extended Develop State (Crop, HSL, Grading, Lens, Retouch, Red-Eye, Masks)
+
+    pub fn extended_state(&self, key: u64) -> Result<ExtendedState> {
+        self.read(key, |c| extract_extended(c.session().recipe()))?
+    }
+
+    pub fn apply_wb_preset(&self, key: u64, preset: String) -> Result<EditorState> {
+        let (temp, tint) = match preset.as_str() {
+            "Daylight" => (5500.0f32, 10.0f32),
+            "Cloudy" => (6500.0, 10.0),
+            "Shade" => (7500.0, 10.0),
+            "Tungsten" => (2850.0, 0.0),
+            "Fluorescent" => (3800.0, 21.0),
+            "Flash" => (5500.0, 0.0),
+            _ => {
+                // "As Shot" — reset Temp & Tint to camera's starting recipe values
+                let defaults = self.defaults.clone();
+                self.edit(key, false, |photo, recipe| {
+                    let start = photo.starting_recipe(&defaults)?.recipe;
+                    let def_t = photo.control(&start, Parameter::Temperature).value;
+                    let def_ti = photo.control(&start, Parameter::Tint).value;
+                    photo.set(recipe, Parameter::Temperature, def_t)?;
+                    photo.set(recipe, Parameter::Tint, def_ti)?;
+                    Ok(())
+                })?;
+                return self.read(key, state);
+            }
+        };
+        self.edit(key, false, |photo, recipe| {
+            let t_ctrl = photo.control(recipe, Parameter::Temperature);
+            // RAW uses Kelvin (2000..50000), rendered JPEG uses relative (-100..100)
+            if t_ctrl.max > 1000.0 {
+                photo.set(recipe, Parameter::Temperature, temp)?;
+                photo.set(recipe, Parameter::Tint, tint)?;
+            } else {
+                let rel_temp = ((temp - 5500.0) / 50.0).clamp(-100.0, 100.0);
+                photo.set(recipe, Parameter::Temperature, rel_temp)?;
+                photo.set(recipe, Parameter::Tint, tint.clamp(-100.0, 100.0))?;
+            }
+            Ok(())
+        })?;
+        self.read(key, state)
+    }
+
+    pub fn sample_wb_from_rgb(&self, key: u64, r: f32, g: f32, b: f32) -> Result<EditorState> {
+        let r = r.max(0.01);
+        let g = g.max(0.01);
+        let b = b.max(0.01);
+        // Compute neutral shift in mireds / green-magenta
+        let rb_ratio = (b / r).ln();
+        let gm_ratio = (g / (0.5 * (r + b))).ln();
+        self.edit(key, false, |photo, recipe| {
+            let t_ctrl = photo.control(recipe, Parameter::Temperature);
+            let ti_ctrl = photo.control(recipe, Parameter::Tint);
+            if t_ctrl.max > 1000.0 {
+                let new_temp = (t_ctrl.value * (1.0 + rb_ratio * 0.65)).clamp(t_ctrl.min, t_ctrl.max);
+                let new_tint = (ti_ctrl.value + gm_ratio * 90.0).clamp(ti_ctrl.min, ti_ctrl.max);
+                photo.set(recipe, Parameter::Temperature, new_temp)?;
+                photo.set(recipe, Parameter::Tint, new_tint)?;
+            } else {
+                let new_temp = (t_ctrl.value + rb_ratio * 55.0).clamp(t_ctrl.min, t_ctrl.max);
+                let new_tint = (ti_ctrl.value + gm_ratio * 55.0).clamp(ti_ctrl.min, ti_ctrl.max);
+                photo.set(recipe, Parameter::Temperature, new_temp)?;
+                photo.set(recipe, Parameter::Tint, new_tint)?;
+            }
+            Ok(())
+        })?;
+        self.read(key, state)
+    }
+
+    pub fn set_crop(
+        &self,
+        key: u64,
+        left: f32,
+        top: f32,
+        right: f32,
+        bottom: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                let l = left.clamp(0.0, 0.95);
+                let t = top.clamp(0.0, 0.95);
+                let r = right.clamp(l + 0.05, 1.0);
+                let b = bottom.clamp(t + 0.05, 1.0);
+                full.crop = [l, t, r, b];
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn set_straighten(&self, key: u64, angle: f32, held: bool) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                full.straighten = angle.clamp(-45.0, 45.0);
+                full.straighten_auto = None;
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn auto_straighten_frame(
+        &self,
+        key: u64,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    ) -> Result<ExtendedState> {
+        let angle = extended::estimate_straighten_angle(&rgba, width, height);
+        self.set_straighten(key, angle, false)
+    }
+
+    pub fn rotate_90(&self, key: u64, clockwise: bool) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                full.rotation = if clockwise {
+                    (full.rotation + 1) % 4
+                } else {
+                    (full.rotation + 3) % 4
+                };
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn flip_axis(&self, key: u64, horizontal: bool) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if horizontal {
+                    full.flip_x = !full.flip_x;
+                } else {
+                    full.flip_y = !full.flip_y;
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn set_constrain_crop(&self, key: u64, on: bool) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                full.constrain_crop = on;
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn reset_crop(&self, key: u64) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                full.crop = [0.0, 0.0, 1.0, 1.0];
+                full.straighten = 0.0;
+                full.straighten_auto = None;
+                full.rotation = 0;
+                full.flip_x = false;
+                full.flip_y = false;
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn set_parametric(
+        &self,
+        key: u64,
+        index: u8,
+        value: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(slot) = full.effects.parametric.get_mut(index as usize) {
+                    *slot = value.clamp(-1.0, 1.0);
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn set_curve_saturation(&self, key: u64, value: f32, held: bool) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                full.curve_saturation = value.clamp(0.0, 2.0);
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn set_hsl(
+        &self,
+        key: u64,
+        channel: u8,
+        component: u8,
+        value: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(row) = full.hsl.get_mut(channel as usize) {
+                    if let Some(slot) = row.get_mut(component as usize) {
+                        *slot = value.clamp(-1.0, 1.0);
+                    }
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn set_grading_wheel(
+        &self,
+        key: u64,
+        region: u8,
+        hue: f32,
+        saturation: f32,
+        luminance: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                let g = [
+                    hue.rem_euclid(1.0),
+                    saturation.clamp(0.0, 1.0),
+                    luminance.clamp(-1.0, 1.0),
+                ];
+                match region {
+                    0 => full.grading[0] = g,
+                    1 => full.grading[1] = g,
+                    2 => full.grading[2] = g,
+                    _ => full.effects.global_grade = g,
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn set_grading_blend_balance(
+        &self,
+        key: u64,
+        blending: f32,
+        balance: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                full.effects.blending = blending.clamp(0.0, 1.0);
+                full.effects.balance = balance.clamp(-1.0, 1.0);
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn set_lens_flag(&self, key: u64, flag: String, on: bool) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                match flag.as_str() {
+                    "builtin" => full.lens_builtin = on,
+                    "profile" => full.lens_profile = on,
+                    "ca" => full.lens_ca = on,
+                    _ => {}
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn set_lens_slider(
+        &self,
+        key: u64,
+        name: String,
+        value: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                match name.as_str() {
+                    "distortion" => full.lens_distortion = value.clamp(0.0, 2.0),
+                    "vignetting" => full.lens_vignetting = value.clamp(0.0, 2.0),
+                    "manual_distortion" => full.lens_manual_distortion = value.clamp(-1.0, 1.0),
+                    "defringe_purple" => full.effects.defringe[0] = value.clamp(0.0, 1.0),
+                    "defringe_green" => full.effects.defringe[1] = value.clamp(0.0, 1.0),
+                    "lens_vignette" => full.effects.lens_vignette = value.clamp(-1.0, 1.0),
+                    "lens_vignette_midpoint" => {
+                        full.effects.lens_vignette_midpoint = value.clamp(0.0, 1.0)
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn set_vignette_style(&self, key: u64, style: u8) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                full.effects.vignette_style = extended::vignette_style_from_code(style);
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    // MARK: - Spot Removal (Heal & Clone)
+
+    pub fn add_spot(
+        &self,
+        key: u64,
+        is_clone: bool,
+        cx: f32,
+        cy: f32,
+        sx: f32,
+        sy: f32,
+        radius: f32,
+        feather: f32,
+        opacity: f32,
+    ) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                full.retouch.push(extended::make_spot_op(
+                    is_clone, cx, cy, sx, sy, radius, feather, opacity,
+                ));
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn update_spot(
+        &self,
+        key: u64,
+        index: u32,
+        is_clone: bool,
+        cx: f32,
+        cy: f32,
+        sx: f32,
+        sy: f32,
+        radius: f32,
+        feather: f32,
+        opacity: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(slot) = full.retouch.get_mut(index as usize) {
+                    *slot = extended::make_spot_op(
+                        is_clone, cx, cy, sx, sy, radius, feather, opacity,
+                    );
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn remove_spot(&self, key: u64, index: u32) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                let i = index as usize;
+                if i < full.retouch.len() {
+                    full.retouch.remove(i);
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn clear_spots(&self, key: u64) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                full.retouch.clear();
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    // MARK: - Red-Eye & Pet-Eye
+
+    pub fn add_red_eye(
+        &self,
+        key: u64,
+        is_pet: bool,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        pupil_size: f32,
+        darken: f32,
+    ) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                full.red_eye.push(extended::make_red_eye_op(
+                    is_pet, cx, cy, rx, ry, pupil_size, darken,
+                ));
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn update_red_eye(
+        &self,
+        key: u64,
+        index: u32,
+        is_pet: bool,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        pupil_size: f32,
+        darken: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(slot) = full.red_eye.get_mut(index as usize) {
+                    *slot = extended::make_red_eye_op(
+                        is_pet, cx, cy, rx, ry, pupil_size, darken,
+                    );
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn remove_red_eye(&self, key: u64, index: u32) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                let i = index as usize;
+                if i < full.red_eye.len() {
+                    full.red_eye.remove(i);
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn clear_red_eyes(&self, key: u64) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                full.red_eye.clear();
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    // MARK: - Masks & Per-Model AI Downloads
+
+    pub fn add_shape_mask(
+        &self,
+        key: u64,
+        kind: String,
+        name: String,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        feather: f32,
+    ) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                let group = extended::make_shape_mask_group(
+                    &kind, name, x0, y0, x1, y1, radius, feather,
+                )?;
+                full.masks.push(group);
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn add_ai_mask(
+        &self,
+        key: u64,
+        kind: String,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    ) -> Result<ExtendedState> {
+        let (bitmap_id, bw, bh) = ai_models::generate_mask_bitmap(&kind, &rgba, width, height)
+            .map_err(|message| EditorError::Library {
+                kind: Kind::Other,
+                message,
+            })?;
+        let name = match kind.as_str() {
+            "subject" => "Subject",
+            "background" => "Background",
+            "sky" => "Sky",
+            _ => "AI Mask",
+        }
+        .to_string();
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                full.masks.push(extended::make_bitmap_mask_group(
+                    name, bitmap_id, bw, bh,
+                ));
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn update_mask_meta(
+        &self,
+        key: u64,
+        index: u32,
+        hidden: bool,
+        invert: bool,
+        amount: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m) = full.masks.get_mut(index as usize) {
+                    m.hidden = hidden;
+                    m.invert = invert;
+                    m.amount = amount.clamp(0.0, 2.0);
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn update_mask_adjust(
+        &self,
+        key: u64,
+        index: u32,
+        adjust: MaskLocalAdjust,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m) = full.masks.get_mut(index as usize) {
+                    m.adjust = adjust.into();
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn remove_mask(&self, key: u64, index: u32) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                let i = index as usize;
+                if i < full.masks.len() {
+                    full.masks.remove(i);
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn clear_masks(&self, key: u64) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                full.masks.clear();
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn model_statuses(&self) -> Vec<ModelPackStatus> {
+        ai_models::all_statuses()
+    }
+
+    pub fn download_model_pack(&self, id: String) -> Result<Vec<ModelPackStatus>> {
+        ai_models::download_pack(&id).map_err(|message| EditorError::Library {
+            kind: Kind::Other,
+            message,
+        })?;
+        Ok(ai_models::all_statuses())
     }
 }
 

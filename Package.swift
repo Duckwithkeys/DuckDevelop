@@ -13,7 +13,11 @@ let package = Package(
         .executableTarget(
             name: "DuckDevelopApp",
             dependencies: ["DuckDevelopBinding"],
-            path: "Sources/DuckDevelopApp"
+            path: "Sources/DuckDevelopApp",
+            linkerSettings: [
+                .linkedFramework("CoreML"),
+                .linkedFramework("Metal"),
+            ]
         ),
     ]
 )
