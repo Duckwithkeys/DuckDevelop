@@ -23,7 +23,7 @@ struct DuckDevelopApp: App {
                     NSApp.activate(ignoringOtherApps: true)
                 }
         }
-        .windowStyle(.hiddenTitleBar)
+        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("Open Photos or Folder…") {

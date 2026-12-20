@@ -29,22 +29,13 @@ struct DuckDevelopView: View {
             photoCanvas
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            // Single Unified Top Bar (aligned cleanly with macOS traffic lights)
-            VStack {
-                topToolbar
-                    .padding(.leading, 76)
-                    .padding(.trailing, 12)
-                    .padding(.top, 8)
-                Spacer()
-            }
-
-            // Floating Inspector Panel (starts cleanly below the unified top bar — no stacked double header!)
+            // Floating Inspector Panel
             if model.showInspector && model.pairedSource != nil {
                 HStack {
                     Spacer()
                     inspectorPanel
                         .frame(width: 312)
-                        .padding(.top, 50)
+                        .padding(.top, 10)
                         .padding(.trailing, 10)
                         .padding(.bottom, model.filmstrip.count > 1 ? 92 : 10)
                 }
@@ -80,12 +71,13 @@ struct DuckDevelopView: View {
                     .padding(.vertical, 7)
                     .duckGlassCapsule()
                     .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
-                    .padding(.top, 58)
+                    .padding(.top, 12)
                     Spacer()
                 }
             }
         }
         .frame(minWidth: 1020, minHeight: 680)
+        .toolbar { nativeToolbar }
         .focusable()
         .focusEffectDisabled()
         .onKeyPress(.return) {
@@ -107,161 +99,132 @@ struct DuckDevelopView: View {
         }
     }
 
-    // MARK: - Single Unified Photomator-Style Top Bar
+    // MARK: - Native macOS Unified Top Toolbar (Matches DuckSort)
 
-    private var topToolbar: some View {
-        HStack(spacing: 10) {
-            // Left: Open, Revert, Zoom, Filename + RAW/JPEG + Flags/Stars
-            HStack(spacing: 8) {
-                Button {
-                    model.openPhotoPanel()
+    @ToolbarContentBuilder
+    private var nativeToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .navigation) {
+            Button {
+                model.openPhotoPanel()
+            } label: {
+                Label("Open", systemImage: "folder.badge.plus")
+            }
+            .help("Open Photos or Folder (⌘O)")
+
+            if let src = model.pairedSource {
+                HStack(spacing: 6) {
+                    Text(src.baseName)
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    if src.hasBoth {
+                        HStack(spacing: 2) {
+                            sourcePill("RAW", isActive: src.active == .raw, color: .blue) {
+                                model.switchSourceKind(.raw)
+                            }
+                            sourcePill("JPEG", isActive: src.active == .jpeg, color: .green) {
+                                model.switchSourceKind(.jpeg)
+                            }
+                        }
+                        .padding(2)
+                        .background(.black.opacity(0.25), in: Capsule())
+                    } else {
+                        let isRaw = src.rawURL != nil
+                        Text(isRaw ? "RAW" : "JPEG")
+                            .font(.system(size: 9, weight: .bold))
+                            .fixedSize()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background((isRaw ? Color.blue : Color.green).opacity(0.28), in: Capsule())
+                            .foregroundStyle(isRaw ? Color.blue : Color.green)
+                    }
+                }
+                .padding(.horizontal, 4)
+
+                flagsAndStarsBar
+                    .padding(.horizontal, 4)
+            }
+        }
+
+        ToolbarItem(placement: .principal) {
+            if model.pairedSource != nil {
+                HStack(spacing: 5) {
+                    Image(systemName: "minus")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Slider(
+                        value: Binding(
+                            get: { log2(Double(model.zoomScale)) },
+                            set: { model.zoomScale = CGFloat(pow(2.0, $0)) }
+                        ),
+                        in: 0...4
+                    )
+                    .frame(width: 84)
+                    .controlSize(.mini)
+                    Image(systemName: "plus")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Button {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            model.zoomScale = 1.0
+                            model.panOffset = .zero
+                        }
+                    } label: {
+                        Text(model.zoomScale <= 1.02 ? "Fit" : "\(Int(model.zoomScale * 100))%")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+
+        ToolbarItemGroup(placement: .primaryAction) {
+            if model.pairedSource != nil {
+                ForEach(DevelopInspectorTab.allCases) { tab in
+                    let isSelected = model.activeTab == tab && model.showInspector
+                    Button {
+                        if model.activeTab == tab && model.showInspector {
+                            withAnimation(.easeInOut(duration: 0.16)) { model.showInspector = false }
+                        } else {
+                            model.showInspector = true
+                            model.enterTab(tab)
+                        }
+                    } label: {
+                        Image(systemName: tab.icon)
+                            .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                    }
+                    .help(tab.rawValue)
+                }
+
+                Menu {
+                    Button("Undo (⌘Z)") { model.undo() }
+                        .disabled(!(model.history?.canUndo ?? false))
+                    Button("Redo (⇧⌘Z)") { model.redo() }
+                        .disabled(!(model.history?.canRedo ?? false))
+                    Divider()
+                    Button("Save Recipe (⌘S)") { model.saveRecipe() }
+                    Button("Revert to Original", role: .destructive) { model.resetAll() }
                 } label: {
-                    Image(systemName: "folder.badge.plus")
-                        .font(.system(size: 12, weight: .medium))
+                    Image(systemName: "ellipsis.circle")
+                }
+                .help("More Actions")
+
+                Button { model.exportPhotoPanel() } label: {
+                    Text("Export")
+                        .font(.system(size: 11, weight: .semibold))
+                        .fixedSize()
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.accentColor, in: Capsule())
+                        .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)
-                .help("Open Photos or Folder (⌘O)")
-
-                if let src = model.pairedSource {
-                    Divider().frame(height: 14)
-
-                    // Compact Zoom inline (just like Photomator!)
-                    HStack(spacing: 4) {
-                        Image(systemName: "minus")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Slider(
-                            value: Binding(
-                                get: { log2(Double(model.zoomScale)) },
-                                set: { model.zoomScale = CGFloat(pow(2.0, $0)) }
-                            ),
-                            in: 0...4
-                        )
-                        .frame(width: 72)
-                        .controlSize(.mini)
-                        Image(systemName: "plus")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Button {
-                            withAnimation(.easeOut(duration: 0.15)) {
-                                model.zoomScale = 1.0
-                                model.panOffset = .zero
-                            }
-                        } label: {
-                            Text(model.zoomScale <= 1.02 ? "Fit" : "\(Int(model.zoomScale * 100))%")
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .fixedSize()
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Divider().frame(height: 14)
-
-                    // Filename + dimensions + RAW/JPEG pill
-                    HStack(spacing: 6) {
-                        Text(src.baseName)
-                            .font(.system(size: 12, weight: .semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-
-                        if src.hasBoth {
-                            HStack(spacing: 2) {
-                                sourcePill("RAW", isActive: src.active == .raw, color: .blue) {
-                                    model.switchSourceKind(.raw)
-                                }
-                                sourcePill("JPEG", isActive: src.active == .jpeg, color: .green) {
-                                    model.switchSourceKind(.jpeg)
-                                }
-                            }
-                            .padding(2)
-                            .background(.black.opacity(0.25), in: Capsule())
-                        } else {
-                            let isRaw = src.rawURL != nil
-                            Text(isRaw ? "RAW" : "JPEG")
-                                .font(.system(size: 9, weight: .bold))
-                                .fixedSize()
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background((isRaw ? Color.blue : Color.green).opacity(0.28), in: Capsule())
-                                .foregroundStyle(isRaw ? Color.blue : Color.green)
-                        }
-                    }
-
-                    Divider().frame(height: 14)
-                    flagsAndStarsBar
-                }
+                .disabled(model.isExporting)
+                .help("Export Developed Photo (⇧⌘E)")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .duckGlassCapsule(interactive: true)
-
-            Spacer(minLength: 8)
-
-            // Right: Photomator-style Tool Icons (Edits | Crop | Masks | History) + More (•••) + Blue Export!
-            HStack(spacing: 4) {
-                if model.pairedSource != nil {
-                    ForEach(DevelopInspectorTab.allCases) { tab in
-                        let isSelected = model.activeTab == tab && model.showInspector
-                        Button {
-                            if model.activeTab == tab && model.showInspector {
-                                withAnimation(.easeInOut(duration: 0.16)) { model.showInspector = false }
-                            } else {
-                                model.showInspector = true
-                                model.enterTab(tab)
-                            }
-                        } label: {
-                            Image(systemName: tab.icon)
-                                .font(.system(size: 13, weight: .medium))
-                                .frame(width: 28, height: 24)
-                                .background(
-                                    isSelected ? Color.white.opacity(0.18) : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                )
-                                .foregroundStyle(isSelected ? .white : .secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(tab.rawValue)
-                    }
-
-                    Divider().frame(height: 14).padding(.horizontal, 3)
-
-                    // Compact ••• More Menu (Undo, Redo, Save, Reset All)
-                    Menu {
-                        Button("Undo (⌘Z)") { model.undo() }
-                            .disabled(!(model.history?.canUndo ?? false))
-                        Button("Redo (⇧⌘Z)") { model.redo() }
-                            .disabled(!(model.history?.canRedo ?? false))
-                        Divider()
-                        Button("Save Recipe (⌘S)") { model.saveRecipe() }
-                        Button("Revert to Original", role: .destructive) { model.resetAll() }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .font(.system(size: 13, weight: .medium))
-                            .frame(width: 26, height: 24)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("More Actions")
-
-                    // Clean primary Export button (Photomator-style far-right action)
-                    Button { model.exportPhotoPanel() } label: {
-                        Text("Export")
-                            .font(.system(size: 11, weight: .semibold))
-                            .fixedSize()
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5)
-                            .background(Color.accentColor, in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(model.isExporting)
-                    .help("Export Developed Photo (⇧⌘E)")
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .duckGlassCapsule(interactive: true)
         }
     }
 
@@ -314,9 +277,9 @@ struct DuckDevelopView: View {
 
     private var photoCanvas: some View {
         GeometryReader { geo in
-            let availWidth = max(1, geo.size.width - (model.showInspector && model.pairedSource != nil ? 336 : 0))
-            let bottomInset: CGFloat = model.filmstrip.count > 1 ? 148 : 68
-            let availRect = CGRect(x: 0, y: 56, width: availWidth, height: max(1, geo.size.height - bottomInset))
+            let availWidth = max(1, geo.size.width - (model.showInspector && model.pairedSource != nil ? 332 : 0))
+            let bottomInset: CGFloat = model.filmstrip.count > 1 ? 96 : 16
+            let availRect = CGRect(x: 0, y: 8, width: availWidth, height: max(1, geo.size.height - bottomInset))
 
             ZStack {
                 if let img = model.previewImage {
