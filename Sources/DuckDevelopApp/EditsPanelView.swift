@@ -530,9 +530,20 @@ struct EditsPanelView: View {
 
     private var aiDenoiseContent: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let pack = model.modelPack(id: "denoise"), !pack.installed {
-                ModelDownloadInlineCard(pack: pack) {
-                    model.downloadModelPack(id: "denoise")
+            if let pack = model.modelPack(id: "denoise") {
+                if !pack.installed {
+                    ModelDownloadInlineCard(pack: pack) {
+                        model.downloadModelPack(id: "denoise")
+                    }
+                } else {
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                            .font(.system(size: 11))
+                        Text("AI Denoise Model Installed")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             Toggle("Enable AI Denoise", isOn: Binding(

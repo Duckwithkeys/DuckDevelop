@@ -253,10 +253,15 @@ pub struct Editor {
 impl Editor {
     #[uniffi::constructor]
     pub fn new(config: Config, sink: Box<dyn FrameSink>) -> Result<Arc<Self>> {
+        let local_data = rawmakase_protocol::paths::local_data_dir();
+        let ort_candidates = ai_models::load_options().runtime;
         let ctx = Context::builder()
-            .data_dirs([PathBuf::from(config.data_dir)])
+            .data_dirs([PathBuf::from(config.data_dir), local_data.clone()])
+            .local_data_dir(local_data)
+            .onnx_runtimes(ort_candidates)
             .cache(config.cache_dir, CacheLimits::default(), config.build_id)
             .gpu(if config.gpu { Gpu::default() } else { Gpu::Off })
+            .gpu_exports(config.gpu)
             .build()?;
         let (presets, _) = ctx.presets();
         let (editor, renders) = rawmakase_core::Editor::new(&ctx);
