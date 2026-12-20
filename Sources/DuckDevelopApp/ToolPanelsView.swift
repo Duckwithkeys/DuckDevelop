@@ -92,15 +92,26 @@ struct CropPanelView: View {
                 .controlSize(.small)
             }
 
-            Button(role: .destructive) {
-                model.resetCrop()
-            } label: {
-                Label("Reset Crop & Straighten", systemImage: "arrow.counterclockwise")
-                    .font(.system(size: 11, weight: .medium))
-                    .frame(maxWidth: .infinity)
+            HStack(spacing: 6) {
+                Button {
+                    model.commitCropAndReturn()
+                } label: {
+                    Label("Apply Crop", systemImage: "checkmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button(role: .destructive) {
+                    model.resetCrop()
+                } label: {
+                    Label("Reset", systemImage: "arrow.counterclockwise")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
     }
 

@@ -152,21 +152,6 @@ struct CropBoxOverlay: View {
             handle(at: CGPoint(x: box.maxX, y: box.midY), isCorner: false) { s, dx, _ in
                 onUpdate(s.l, s.t, (s.r + dx).clamped(to: (s.l + 0.06)...1), s.b)
             }
-
-            VStack {
-                HStack(spacing: 8) {
-                    Text("Drag box or handles • Return to apply • Esc to cancel")
-                        .font(.system(size: 11, weight: .medium))
-                    Button("Done") { onCommit() }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.mini)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(.ultraThinMaterial, in: Capsule())
-                .padding(.top, 64)
-                Spacer()
-            }
         }
     }
 
