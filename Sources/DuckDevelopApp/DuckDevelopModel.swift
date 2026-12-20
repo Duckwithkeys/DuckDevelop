@@ -371,6 +371,7 @@ final class DuckDevelopModel: ObservableObject {
     private var latestFrameWidth: UInt32 = 0
     private var latestFrameHeight: UInt32 = 0
     private var downloadPollTimer: Timer?
+    private var autoSaveTask: Task<Void, Never>?
 
     init() {
         setupEngine()
@@ -799,6 +800,10 @@ final class DuckDevelopModel: ObservableObject {
         if let st = try? editor.resetAll(key: key) {
             apply(state: st)
             refreshExtended()
+            if let sidecar = pairedSource?.recipeSidecarURL {
+                try? FileManager.default.removeItem(at: sidecar)
+                notifyDuckSortEdited(sidecarURL: sidecar, removed: true)
+            }
             recordHistory("Reset All Edits")
         }
     }
@@ -1416,15 +1421,45 @@ final class DuckDevelopModel: ObservableObject {
         }
     }
 
-    func saveRecipe() {
+    func saveRecipe(silent: Bool = false) {
         guard let editor, let key = currentKey, let dest = pairedSource?.recipeSidecarURL else { return }
         do {
             try editor.saveEdit(key: key, path: dest.path)
             history = editor.history()
-            statusBanner = "Saved \(dest.lastPathComponent)"
+            notifyDuckSortEdited(sidecarURL: dest, removed: false)
+            if !silent {
+                statusBanner = "Saved \(dest.lastPathComponent)"
+            }
         } catch {
-            statusBanner = "Save failed: \(error.localizedDescription)"
+            if !silent {
+                statusBanner = "Save failed: \(error.localizedDescription)"
+            }
         }
+    }
+
+    private func scheduleAutoSave() {
+        autoSaveTask?.cancel()
+        autoSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled else { return }
+            self?.saveRecipe(silent: true)
+        }
+    }
+
+    private func notifyDuckSortEdited(sidecarURL: URL, removed: Bool) {
+        var info: [String: Any] = [
+            "sidecarPath": sidecarURL.path,
+            "removed": removed,
+        ]
+        if let photoPath = pairedSource?.activeURL?.path {
+            info["photoPath"] = photoPath
+        }
+        DistributedNotificationCenter.default().postNotificationName(
+            Notification.Name("com.ducksort.duckdevelop.edited"),
+            object: nil,
+            userInfo: info,
+            deliverImmediately: true
+        )
     }
 
     func exportPhotoPanel() {
@@ -1514,6 +1549,7 @@ final class DuckDevelopModel: ObservableObject {
     private func refreshHistoryAndState(label: String) {
         history = editor?.history()
         recordHistory(label)
+        scheduleAutoSave()
     }
 
     private func refreshExtended() {
