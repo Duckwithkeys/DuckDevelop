@@ -315,7 +315,18 @@ final class DuckDevelopModel: ObservableObject {
     @Published var renderMs: Double = 0
     @Published var isLoading = false
     @Published var isExporting = false
-    @Published var statusBanner: String?
+    @Published var statusBanner: String? {
+        didSet {
+            bannerDismissTask?.cancel()
+            guard statusBanner != nil else { return }
+            bannerDismissTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard !Task.isCancelled else { return }
+                self?.statusBanner = nil
+            }
+        }
+    }
+    private var bannerDismissTask: Task<Void, Never>?
 
     // Inspector & Navigation
     @Published var activeTab: DevelopInspectorTab = .edits
@@ -672,7 +683,7 @@ final class DuckDevelopModel: ObservableObject {
                     guard let self, self.currentKey == key else { return }
                     if case .Library(let kind, _) = err, kind == .cancelled { return }
                     self.isLoading = false
-                    self.statusBanner = "Could not open photo: \(err.localizedDescription)"
+                    self.statusBanner = "Could not open photo: \(Self.friendlyMessage(err))"
                 }
             } catch {
                 await MainActor.run { [weak self] in
@@ -1106,7 +1117,7 @@ final class DuckDevelopModel: ObservableObject {
             } catch {
                 await MainActor.run { [weak self] in
                     self?.isGeneratingAIMask = false
-                    self?.statusBanner = "AI Mask failed: \(error.localizedDescription)"
+                    self?.statusBanner = Self.friendlyMessage(error)
                 }
             }
         }
@@ -1400,7 +1411,7 @@ final class DuckDevelopModel: ObservableObject {
             } catch {
                 await MainActor.run { [weak self] in
                     self?.isGeneratingAIMask = false
-                    self?.statusBanner = "AI Mask failed: \(error.localizedDescription)"
+                    self?.statusBanner = Self.friendlyMessage(error)
                 }
             }
         }
@@ -1555,7 +1566,7 @@ final class DuckDevelopModel: ObservableObject {
             } catch {
                 await MainActor.run { [weak self] in
                     self?.isExporting = false
-                    self?.statusBanner = "Export failed: \(error.localizedDescription)"
+                    self?.statusBanner = "Export failed: \(Self.friendlyMessage(error))"
                 }
             }
         }
@@ -1607,6 +1618,20 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     // MARK: - Helpers
+
+    static func friendlyMessage(_ error: Error) -> String {
+        if let err = error as? EditorError {
+            switch err {
+            case .Library(_, let message): return message
+            case .UnknownControl(let name): return "Unknown control: \(name)"
+            case .UnknownPreset(let id): return "Unknown preset: \(id)"
+            case .UnknownProfile(let name): return "Unknown profile: \(name)"
+            case .NoSuchPoint(let index): return "Curve has no point \(index)"
+            case .Thread(let message): return message
+            }
+        }
+        return error.localizedDescription
+    }
 
     private func recordHistory(_ title: String) {
         historyEntries.append(HistoryEntry(title: title, timestamp: Date()))

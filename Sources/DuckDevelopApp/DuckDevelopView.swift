@@ -58,19 +58,30 @@ struct DuckDevelopView: View {
                 }
             }
 
-            // Transient Status Toast
+            // Transient Status Toast (top-center below toolbar — never covers filmstrip!)
             if let msg = model.statusBanner {
                 VStack {
+                    HStack(spacing: 8) {
+                        Text(msg)
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(2)
+                        Button {
+                            model.statusBanner = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+                    .padding(.top, 58)
                     Spacer()
-                    Text(msg)
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1))
-                        .padding(.bottom, 16)
                 }
-                .allowsHitTesting(false)
             }
         }
         .frame(minWidth: 1020, minHeight: 680)
