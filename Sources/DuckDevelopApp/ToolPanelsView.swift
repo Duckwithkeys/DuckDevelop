@@ -409,11 +409,31 @@ struct MaskingPanelView: View {
             }
 
             section("Manual Masks") {
+                Toggle("Show Mask Overlay (Ruby)", isOn: $model.showMaskOverlay)
+                    .controlSize(.small)
+                    .font(.system(size: 11, weight: .medium))
+
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
                     manualMaskBtn("Linear", icon: "rectangle.lefthalf.inset.filled") { model.addShapeMask(kind: "linear") }
                     manualMaskBtn("Radial", icon: "circle.dashed") { model.addShapeMask(kind: "radial") }
                     manualMaskBtn("Brush", icon: "paintbrush.pointed") { model.addShapeMask(kind: "brush") }
                     manualMaskBtn("Luminance", icon: "sun.max.fill") { model.addShapeMask(kind: "luminance") }
+                }
+
+                if let idx = model.selectedMaskIndex,
+                   let sel = (model.extended?.masks ?? []).first(where: { $0.index == idx }),
+                   sel.kind == "Brush" {
+                    FloatSliderRow(
+                        label: "Brush Size",
+                        value: model.maskBrushRadius,
+                        range: 0.01...0.2,
+                        defaultValue: 0.06,
+                        format: { "\(Int($0 * 500))" },
+                        onChange: { v, _ in model.maskBrushRadius = v }
+                    )
+                    Toggle("Erase Brush", isOn: $model.maskBrushErase)
+                        .controlSize(.small)
+                        .font(.system(size: 11))
                 }
             }
 

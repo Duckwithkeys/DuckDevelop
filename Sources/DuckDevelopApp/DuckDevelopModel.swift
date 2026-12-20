@@ -13,6 +13,7 @@ import AppKit
 import Combine
 import DuckDevelopBinding
 import Foundation
+import ImageIO
 import UniformTypeIdentifiers
 
 // MARK: - Inspector Tabs & Tool Enums
@@ -78,10 +79,34 @@ enum CropOverlayType: String, CaseIterable, Identifiable {
     case goldenSpiral = "Golden Spiral"
     case goldenRatio = "Golden Ratio"
     case triangles = "Triangle"
+    case center = "Center"
     case grid = "Grid"
     case none = "None"
 
     var id: String { rawValue }
+}
+
+enum ExportFormat: String, CaseIterable, Identifiable {
+    case jpeg = "JPEG"
+    case tiff = "TIFF (16-bit)"
+    case png = "PNG"
+    case jxl = "JPEG XL"
+
+    var id: String { rawValue }
+    var fileExtension: String {
+        switch self {
+        case .jpeg: return "jpg"
+        case .tiff: return "tif"
+        case .png: return "png"
+        case .jxl: return "jxl"
+        }
+    }
+}
+
+struct FilmstripItem: Identifiable, Equatable {
+    let id = UUID()
+    let source: PairedPhotoSource
+    var thumbnail: NSImage?
 }
 
 struct HistoryEntry: Identifiable, Sendable {
@@ -267,9 +292,22 @@ final class DuckDevelopModel: ObservableObject {
         var id: String { rawValue }
     }
 
+    // Multi-Photo Filmstrip
+    @Published var filmstrip: [FilmstripItem] = []
+    @Published var currentFilmstripIndex: Int = 0
+
+    // Export Sheet State
+    @Published var showExportSheet = false
+    @Published var exportFormat: ExportFormat = .jpeg
+    @Published var exportQuality: Double = 92
+
+    // Mask overlay & brush state
+    @Published var showMaskOverlay = true
+    @Published var maskBrushRadius: Float = 0.06
+    @Published var maskBrushErase = false
+
     // Photo & Render State
     @Published var pairedSource: PairedPhotoSource?
-    @Published var scopeMode: ScopeMode = .waveform
     @Published var photoInfo: PhotoInfo?
     @Published var previewImage: NSImage?
     @Published var scopeData: ScopeData?
@@ -334,9 +372,93 @@ final class DuckDevelopModel: ObservableObject {
 
     init() {
         setupEngine()
-        if let arg = CommandLine.arguments.first(where: { $0.hasPrefix("--photo=") }) {
-            let path = String(arg.dropFirst("--photo=".count))
-            openPhoto(url: URL(fileURLWithPath: path))
+        loadInitialCLIArguments()
+        registerDuckSortCommandListener()
+    }
+
+    private func registerDuckSortCommandListener() {
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.ducksort.duckdevelop.command"),
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let info = note.userInfo else { return }
+            let action = info["action"] as? String ?? "open"
+            let paths = (info["paths"] as? [String]) ?? []
+            let urls = paths.map { URL(fileURLWithPath: $0) }
+            let formatRaw = info["format"] as? String ?? ExportFormat.jpeg.rawValue
+            let quality = (info["quality"] as? Int) ?? 92
+            let outDirPath = info["outDir"] as? String
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                NSApp.activate(ignoringOtherApps: true)
+                if !urls.isEmpty {
+                    self.openPhotos(urls: urls)
+                }
+                if action == "export", let outDirPath {
+                    let fmt = ExportFormat(rawValue: formatRaw) ?? .jpeg
+                    self.batchExportToDirectory(URL(fileURLWithPath: outDirPath), format: fmt, quality: UInt8(clamping: quality))
+                }
+            }
+        }
+    }
+
+    func batchExportToDirectory(_ outDir: URL, format: ExportFormat, quality: UInt8) {
+        guard let editor, !filmstrip.isEmpty else { return }
+        if history?.unsaved == true { saveRecipe() }
+        let items = filmstrip.map { $0.source }
+        isExporting = true
+        statusBanner = "Exporting \(items.count) photos for DuckSort..."
+        Task.detached(priority: .userInitiated) {
+            var done = 0
+            for src in items {
+                guard let photoURL = src.activeURL else { continue }
+                let sidecar = src.recipeSidecarURL
+                let recipePath = sidecar.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0.path : nil }
+                let destURL = outDir.appendingPathComponent("\(src.baseName).\(format.fileExtension)")
+                do {
+                    let key = editor.ask()
+                    _ = try editor.open(key: key, path: photoURL.path, recipePath: recipePath)
+                    let snap = try editor.snapshot(key: key)
+                    _ = try snap.exportWithQuality(path: destURL.path, quality: quality)
+                    done += 1
+                    let progressDone = done
+                    await MainActor.run { [weak self] in
+                        self?.statusBanner = "Exported \(progressDone) / \(items.count)..."
+                    }
+                } catch {}
+            }
+            let finalDone = done
+            await MainActor.run { [weak self] in
+                self?.isExporting = false
+                self?.statusBanner = "Exported \(finalDone) of \(items.count) photos to \(outDir.lastPathComponent)"
+                if let idx = self?.currentFilmstripIndex {
+                    self?.loadFilmstripItem(at: idx)
+                }
+            }
+        }
+    }
+
+    private func loadInitialCLIArguments() {
+        var urls: [URL] = []
+        for arg in CommandLine.arguments {
+            if arg.hasPrefix("--photo=") {
+                let path = String(arg.dropFirst("--photo=".count))
+                urls.append(URL(fileURLWithPath: path))
+            } else if arg.hasPrefix("--photos-file=") {
+                let listPath = String(arg.dropFirst("--photos-file=".count))
+                if let text = try? String(contentsOfFile: listPath, encoding: .utf8) {
+                    for line in text.split(whereSeparator: \.isNewline) {
+                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            urls.append(URL(fileURLWithPath: trimmed))
+                        }
+                    }
+                }
+            }
+        }
+        if !urls.isEmpty {
+            openPhotos(urls: urls)
         }
     }
 
@@ -398,20 +520,87 @@ final class DuckDevelopModel: ObservableObject {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = true
         panel.allowedContentTypes = [.image, .rawImage]
-        panel.message = "Choose a RAW or JPEG photo to develop"
-        if panel.runModal() == .OK, let url = panel.url {
-            openPhoto(url: url)
+        panel.message = "Choose one or more RAW or JPEG photos to develop"
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            openPhotos(urls: panel.urls)
         }
     }
 
+    func openPhotos(urls: [URL]) {
+        // Deduplicate paired RAW+JPEG stems so each shot appears once in the filmstrip
+        var seenStems = Set<String>()
+        var items: [FilmstripItem] = []
+        for url in urls {
+            let pair = PairedPhotoSource.discover(for: url)
+            let stemKey = (pair.rawURL ?? pair.jpegURL)?.deletingPathExtension().path.lowercased() ?? url.path.lowercased()
+            if seenStems.insert(stemKey).inserted {
+                items.append(FilmstripItem(source: pair, thumbnail: nil))
+            }
+        }
+        guard !items.isEmpty else { return }
+        filmstrip = items
+        currentFilmstripIndex = 0
+        loadFilmstripItem(at: 0)
+        loadFilmstripThumbnails()
+    }
+
     func openPhoto(url: URL) {
-        let source = PairedPhotoSource.discover(for: url)
+        openPhotos(urls: [url])
+    }
+
+    func selectFilmstripIndex(_ idx: Int) {
+        guard idx >= 0, idx < filmstrip.count, idx != currentFilmstripIndex else { return }
+        if history?.unsaved == true {
+            saveRecipe()
+        }
+        currentFilmstripIndex = idx
+        loadFilmstripItem(at: idx)
+    }
+
+    func selectNextPhoto() {
+        guard !filmstrip.isEmpty else { return }
+        selectFilmstripIndex(min(filmstrip.count - 1, currentFilmstripIndex + 1))
+    }
+
+    func selectPreviousPhoto() {
+        guard !filmstrip.isEmpty else { return }
+        selectFilmstripIndex(max(0, currentFilmstripIndex - 1))
+    }
+
+    private func loadFilmstripItem(at idx: Int) {
+        guard idx >= 0, idx < filmstrip.count else { return }
+        let source = filmstrip[idx].source
         pairedSource = source
         loadFlagsAndRating()
         historyEntries = [HistoryEntry(title: "Opened \(source.baseName)", timestamp: Date())]
         loadActiveSource()
+    }
+
+    private func loadFilmstripThumbnails() {
+        let items = filmstrip
+        for (idx, item) in items.enumerated() {
+            guard let url = item.source.jpegURL ?? item.source.rawURL else { continue }
+            Task.detached(priority: .utility) {
+                let thumb = Self.makeFastThumbnail(url: url, maxPixel: 140)
+                await MainActor.run { [weak self] in
+                    guard let self, idx < self.filmstrip.count, self.filmstrip[idx].id == item.id else { return }
+                    self.filmstrip[idx].thumbnail = thumb
+                }
+            }
+        }
+    }
+
+    private nonisolated static func makeFastThumbnail(url: URL, maxPixel: Int) -> NSImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
     }
 
     func switchSourceKind(_ kind: PairedPhotoSource.ActiveKind) {
@@ -700,6 +889,37 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     // MARK: - Refine, HSL, Color Grading, Lens, Vignette Style
+
+    func setLevels(blackPoint: Float, whitePoint: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.setLevels(key: key, blackPoint: blackPoint, whitePoint: whitePoint, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Levels") }
+        }
+    }
+
+    func updateMaskGeometry(index: UInt32, x0: Float, y0: Float, x1: Float, y1: Float, feather: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.updateMaskGeometry(key: key, index: index, x0: x0, y0: y0, x1: x1, y1: y1, feather: feather, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Adjusted Mask") }
+        }
+    }
+
+    func addMaskBrushStroke(index: UInt32, pointsXY: [Float]) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.addMaskBrushStroke(
+            key: key,
+            index: index,
+            pointsXy: pointsXY,
+            radius: maskBrushRadius,
+            feather: 0.5,
+            erase: maskBrushErase
+        ) {
+            extended = ext
+            refreshHistoryAndState(label: maskBrushErase ? "Erased Mask Brush" : "Painted Mask Brush")
+        }
+    }
 
     func setParametric(index: UInt8, value: Float, held: Bool) {
         guard let editor, let key = currentKey else { return }
@@ -1048,11 +1268,14 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     func exportPhotoPanel() {
+        showExportSheet = true
+    }
+
+    func exportCurrent(format: ExportFormat, quality: UInt8) {
         guard let editor, let key = currentKey else { return }
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.jpeg, .tiff, .png]
-        panel.nameFieldStringValue = "\(pairedSource?.baseName ?? "Export").jpg"
-        panel.message = "Export full-resolution developed image"
+        panel.nameFieldStringValue = "\(pairedSource?.baseName ?? "Export").\(format.fileExtension)"
+        panel.message = "Export developed photo as \(format.rawValue)"
         guard panel.runModal() == .OK, let dest = panel.url else { return }
 
         isExporting = true
@@ -1060,7 +1283,7 @@ final class DuckDevelopModel: ObservableObject {
         Task.detached(priority: .userInitiated) {
             do {
                 let snap = try editor.snapshot(key: key)
-                let notice = try snap.export(path: dest.path)
+                let notice = try snap.exportWithQuality(path: dest.path, quality: quality)
                 await MainActor.run { [weak self] in
                     self?.isExporting = false
                     self?.statusBanner = notice?.isEmpty == false ? notice : "Exported \(dest.lastPathComponent)"
@@ -1069,6 +1292,51 @@ final class DuckDevelopModel: ObservableObject {
                 await MainActor.run { [weak self] in
                     self?.isExporting = false
                     self?.statusBanner = "Export failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func exportAllFilmstrip(format: ExportFormat, quality: UInt8) {
+        guard let editor, !filmstrip.isEmpty else { return }
+        if history?.unsaved == true { saveRecipe() }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.message = "Choose destination folder for \(filmstrip.count) developed \(format.rawValue) photos"
+        guard panel.runModal() == .OK, let outDir = panel.url else { return }
+
+        let items = filmstrip.map { $0.source }
+        isExporting = true
+        statusBanner = "Batch exporting \(items.count) photos..."
+        Task.detached(priority: .userInitiated) {
+            var done = 0
+            for src in items {
+                guard let photoURL = src.activeURL else { continue }
+                let sidecar = src.recipeSidecarURL
+                let recipePath = sidecar.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0.path : nil }
+                let destURL = outDir.appendingPathComponent("\(src.baseName).\(format.fileExtension)")
+                do {
+                    let key = editor.ask()
+                    _ = try editor.open(key: key, path: photoURL.path, recipePath: recipePath)
+                    let snap = try editor.snapshot(key: key)
+                    _ = try snap.exportWithQuality(path: destURL.path, quality: quality)
+                    done += 1
+                    let progressDone = done
+                    await MainActor.run { [weak self] in
+                        self?.statusBanner = "Exported \(progressDone) / \(items.count)..."
+                    }
+                } catch {
+                    // Continue exporting remaining photos
+                }
+            }
+            let finalDone = done
+            await MainActor.run { [weak self] in
+                self?.isExporting = false
+                self?.statusBanner = "Batch exported \(finalDone) of \(items.count) photos to \(outDir.lastPathComponent)"
+                if let idx = self?.currentFilmstripIndex {
+                    self?.loadFilmstripItem(at: idx)
                 }
             }
         }

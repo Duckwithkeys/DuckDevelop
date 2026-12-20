@@ -21,16 +21,12 @@ struct DuckDevelopApp: App {
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)
                     NSApp.activate(ignoringOtherApps: true)
-                    if let arg = CommandLine.arguments.first(where: { $0.hasPrefix("--photo=") }) {
-                        let path = String(arg.dropFirst("--photo=".count))
-                        model.openPhoto(url: URL(fileURLWithPath: path))
-                    }
                 }
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Open Photo…") {
+                Button("Open Photos…") {
                     model.openPhotoPanel()
                 }
                 .keyboardShortcut("o", modifiers: .command)
@@ -44,6 +40,18 @@ struct DuckDevelopApp: App {
                     model.exportPhotoPanel()
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
+
+                Divider()
+
+                Button("Previous Photo") {
+                    model.selectPreviousPhoto()
+                }
+                .keyboardShortcut(.leftArrow, modifiers: [])
+
+                Button("Next Photo") {
+                    model.selectNextPhoto()
+                }
+                .keyboardShortcut(.rightArrow, modifiers: [])
             }
             CommandGroup(replacing: .undoRedo) {
                 Button("Undo") { model.undo() }

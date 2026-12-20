@@ -1090,6 +1090,67 @@ impl Editor {
         self.extended_state(key)
     }
 
+    pub fn set_levels(
+        &self,
+        key: u64,
+        black_point: f32,
+        white_point: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                let bp = black_point.clamp(0.0, 0.95);
+                let wp = white_point.clamp(bp + 0.05, 1.0);
+                full.black_point = bp;
+                full.white_point = wp;
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn update_mask_geometry(
+        &self,
+        key: u64,
+        index: u32,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        feather: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m) = full.masks.get_mut(index as usize) {
+                    extended::update_mask_geometry(m, x0, y0, x1, y1, feather);
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn add_mask_brush_stroke(
+        &self,
+        key: u64,
+        index: u32,
+        points_xy: Vec<f32>,
+        radius: f32,
+        feather: f32,
+        erase: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m) = full.masks.get_mut(index as usize) {
+                    extended::append_brush_stroke(m, &points_xy, radius, feather, erase);
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
     pub fn model_statuses(&self) -> Vec<ModelPackStatus> {
         ai_models::all_statuses()
     }
@@ -1111,8 +1172,13 @@ pub struct Snapshot {
 #[uniffi::export]
 impl Snapshot {
     pub fn export(&self, path: String) -> Result<Option<String>> {
+        self.export_with_quality(path, 92)
+    }
+
+    pub fn export_with_quality(&self, path: String, quality: u8) -> Result<Option<String>> {
         let mut request = ExportRequest::new(path);
         request.existing = Existing::Replace;
+        request.settings.quality = quality.clamp(1, 100);
         let exported = self
             .snap
             .photo()

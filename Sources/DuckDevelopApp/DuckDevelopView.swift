@@ -41,6 +41,16 @@ struct DuckDevelopView: View {
                         .frame(width: 316)
                         .padding(.top, 56)
                         .padding(.trailing, 10)
+                        .padding(.bottom, model.filmstrip.count > 1 ? 92 : 10)
+                }
+            }
+
+            // Bottom Liquid Glass Filmstrip (when multiple photos are loaded)
+            if model.filmstrip.count > 1 {
+                VStack {
+                    Spacer()
+                    filmstripBar
+                        .padding(.horizontal, 12)
                         .padding(.bottom, 10)
                 }
             }
@@ -65,6 +75,9 @@ struct DuckDevelopView: View {
             if model.isWBEyedropperActive {
                 model.isWBEyedropperActive = false
             }
+        }
+        .sheet(isPresented: $model.showExportSheet) {
+            ExportOptionsSheet(model: model)
         }
     }
 
@@ -179,6 +192,13 @@ struct DuckDevelopView: View {
                 .disabled(!(model.history?.canRedo ?? false))
                 .help("Redo (⇧⌘Z)")
 
+                Button { model.resetAll() } label: {
+                    Image(systemName: "arrow.counterclockwise").font(.system(size: 12))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.pairedSource == nil)
+                .help("Reset All Edits")
+
                 Divider().frame(height: 16)
 
                 Button { model.saveRecipe() } label: {
@@ -272,7 +292,8 @@ struct DuckDevelopView: View {
     private var photoCanvas: some View {
         GeometryReader { geo in
             let availWidth = max(1, geo.size.width - (model.showInspector && model.pairedSource != nil ? 336 : 0))
-            let availRect = CGRect(x: 0, y: 56, width: availWidth, height: max(1, geo.size.height - 68))
+            let bottomInset: CGFloat = model.filmstrip.count > 1 ? 148 : 68
+            let availRect = CGRect(x: 0, y: 56, width: availWidth, height: max(1, geo.size.height - bottomInset))
 
             ZStack {
                 if let img = model.previewImage {
@@ -386,7 +407,7 @@ struct DuckDevelopView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     if model.showScopeHUD {
-                        ScopeHUDView(scope: model.scopeData, mode: $model.scopeMode)
+                        ScopeHUDView(scope: model.scopeData)
                     }
 
                     switch model.activeTab {
@@ -413,6 +434,142 @@ struct DuckDevelopView: View {
                 .strokeBorder(.white.opacity(0.14), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.32), radius: 16, y: 6)
+    }
+
+    // MARK: - Bottom Liquid Glass Filmstrip
+
+    private var filmstripBar: some View {
+        HStack(spacing: 10) {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(model.filmstrip.enumerated()), id: \.element.id) { idx, item in
+                            let isCurrent = idx == model.currentFilmstripIndex
+                            Button {
+                                model.selectFilmstripIndex(idx)
+                            } label: {
+                                ZStack(alignment: .bottomTrailing) {
+                                    if let thumb = item.thumbnail {
+                                        Image(nsImage: thumb)
+                                            .resizable()
+                                            .aspectRatio(contentMode: .fill)
+                                            .frame(width: 58, height: 58)
+                                            .clipped()
+                                    } else {
+                                        Rectangle()
+                                            .fill(Color.white.opacity(0.08))
+                                            .frame(width: 58, height: 58)
+                                            .overlay(ProgressView().controlSize(.mini))
+                                    }
+                                    if item.source.rawURL != nil {
+                                        Text("RAW")
+                                            .font(.system(size: 7, weight: .bold))
+                                            .padding(.horizontal, 3)
+                                            .padding(.vertical, 1)
+                                            .background(Color.blue.opacity(0.85), in: RoundedRectangle(cornerRadius: 3))
+                                            .foregroundStyle(.white)
+                                            .padding(3)
+                                    }
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .strokeBorder(isCurrent ? Color.accentColor : Color.white.opacity(0.15), lineWidth: isCurrent ? 2.5 : 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .id(item.id)
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                }
+                .onChange(of: model.currentFilmstripIndex) { _, newIdx in
+                    if newIdx >= 0, newIdx < model.filmstrip.count {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            proxy.scrollTo(model.filmstrip[newIdx].id, anchor: .center)
+                        }
+                    }
+                }
+            }
+
+            Text("\(model.currentFilmstripIndex + 1) / \(model.filmstrip.count)")
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+                .padding(.trailing, 6)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(height: 76)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(.white.opacity(0.16), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
+    }
+}
+
+// MARK: - Multi-Format Export Sheet
+
+struct ExportOptionsSheet: View {
+    @ObservedObject var model: DuckDevelopModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Export Developed Photo")
+                .font(.headline)
+
+            Picker("Format", selection: $model.exportFormat) {
+                ForEach(ExportFormat.allCases) { fmt in
+                    Text(fmt.rawValue).tag(fmt)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            if model.exportFormat == .jpeg || model.exportFormat == .jxl {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Quality")
+                            .font(.system(size: 12))
+                        Spacer()
+                        Text("\(Int(model.exportQuality))%")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $model.exportQuality, in: 50...100, step: 1)
+                }
+            }
+
+            HStack {
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+
+                Spacer()
+
+                if model.filmstrip.count > 1 {
+                    Button("Export All (\(model.filmstrip.count))…") {
+                        let fmt = model.exportFormat
+                        let q = UInt8(model.exportQuality)
+                        dismiss()
+                        model.exportAllFilmstrip(format: fmt, quality: q)
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                Button("Export Current…") {
+                    let fmt = model.exportFormat
+                    let q = UInt8(model.exportQuality)
+                    dismiss()
+                    model.exportCurrent(format: fmt, quality: q)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
     }
 }
 

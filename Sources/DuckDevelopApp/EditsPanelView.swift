@@ -109,9 +109,27 @@ struct EditsPanelView: View {
 
             // 6. Levels
             panel("levels", title: "Levels") {
-                controlRow("black_point")
+                if let ext = model.extended {
+                    FloatSliderRow(
+                        label: "Black Point",
+                        value: ext.blackPoint,
+                        range: 0...0.95,
+                        defaultValue: 0,
+                        format: { "\(Int($0 * 100))" },
+                        onChange: { v, held in model.setLevels(blackPoint: v, whitePoint: ext.whitePoint, held: held) }
+                    )
+                }
                 controlRow("midtone")
-                controlRow("white_point")
+                if let ext = model.extended {
+                    FloatSliderRow(
+                        label: "White Point",
+                        value: ext.whitePoint,
+                        range: 0.05...1.0,
+                        defaultValue: 1,
+                        format: { "\(Int($0 * 100))" },
+                        onChange: { v, held in model.setLevels(blackPoint: ext.blackPoint, whitePoint: v, held: held) }
+                    )
+                }
             }
 
             // 7. Color Mixer (HSL)
@@ -126,7 +144,7 @@ struct EditsPanelView: View {
 
             // 9. Detail
             panel("detail", title: "Detail") {
-                controlRow("sharpening")
+                controlRow("sharpening_amount")
                 controlRow("sharpening_radius")
                 controlRow("sharpening_detail")
                 controlRow("sharpening_masking")
@@ -134,12 +152,12 @@ struct EditsPanelView: View {
 
             // 10. Noise Reduction
             panel("noise", title: "Noise Reduction") {
-                controlRow("noise_luma")
-                controlRow("luma_detail")
-                controlRow("luma_contrast")
-                controlRow("noise_chroma")
-                controlRow("chroma_detail")
-                controlRow("chroma_smoothness")
+                controlRow("luminance_noise")
+                controlRow("luminance_detail")
+                controlRow("luminance_contrast")
+                controlRow("color_noise")
+                controlRow("color_noise_detail")
+                controlRow("color_noise_smoothness")
             }
 
             // 11. AI Denoise
@@ -233,8 +251,8 @@ struct EditsPanelView: View {
                 controlRow("transform_rotate")
                 controlRow("transform_aspect")
                 controlRow("transform_scale")
-                controlRow("transform_x")
-                controlRow("transform_y")
+                controlRow("transform_offset_x")
+                controlRow("transform_offset_y")
             }
 
             // 17. Effects (Post-Crop Vignette & Grain)
@@ -252,13 +270,11 @@ struct EditsPanelView: View {
                     .controlSize(.small)
                     .font(.system(size: 11))
                 }
-                controlRow("vignette")
+                controlRow("vignette_amount")
                 controlRow("vignette_midpoint")
-                controlRow("vignette_roundness")
                 controlRow("vignette_feather")
-                controlRow("vignette_highlights")
                 Divider().opacity(0.3)
-                controlRow("grain")
+                controlRow("grain_amount")
                 controlRow("grain_size")
                 controlRow("grain_roughness")
             }
@@ -372,7 +388,10 @@ struct EditsPanelView: View {
                 .help("White Balance Eyedropper — click any neutral grey/white area on the photo")
             }
 
-            if let temp = model.controls["temperature"] {
+            let tempId = model.pairedSource?.active == .jpeg ? "incremental_temperature" : "temperature"
+            let tintId = model.pairedSource?.active == .jpeg ? "incremental_tint" : "tint"
+
+            if let temp = model.controls[tempId] ?? model.controls["temperature"] {
                 GradientControlSliderRow(
                     control: temp,
                     gradient: LinearGradient(
@@ -385,7 +404,7 @@ struct EditsPanelView: View {
                 )
             }
 
-            if let tint = model.controls["tint"] {
+            if let tint = model.controls[tintId] ?? model.controls["tint"] {
                 GradientControlSliderRow(
                     control: tint,
                     gradient: LinearGradient(

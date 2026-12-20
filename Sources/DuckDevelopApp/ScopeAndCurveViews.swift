@@ -11,26 +11,13 @@ import SwiftUI
 
 struct ScopeHUDView: View {
     let scope: ScopeData?
-    @Binding var mode: DuckDevelopModel.ScopeMode
 
     var body: some View {
-        VStack(spacing: 6) {
-            HStack {
-                Picker("Scope", selection: $mode) {
-                    ForEach(DuckDevelopModel.ScopeMode.allCases) { m in
-                        Text(m.rawValue).tag(m)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.mini)
-            }
-
-            if mode == .waveform {
-                waveformCanvas
-            } else {
-                histogramCanvas
-            }
+        VStack(alignment: .leading, spacing: 4) {
+            Text("HISTOGRAM")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.secondary)
+            histogramCanvas
         }
         .padding(10)
         .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -38,42 +25,6 @@ struct ScopeHUDView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(Color.white.opacity(0.09), lineWidth: 0.75)
         )
-    }
-
-    private var waveformCanvas: some View {
-        Canvas { ctx, size in
-            guard let s = scope else { return }
-            let colW = size.width / CGFloat(s.waveCols)
-            let rowH = size.height / CGFloat(s.waveRows)
-
-            // Reference graticule lines (25%, 50%, 75%)
-            for frac in [0.25, 0.5, 0.75] {
-                let y = size.height * (1.0 - frac)
-                var line = Path()
-                line.move(to: CGPoint(x: 0, y: y))
-                line.addLine(to: CGPoint(x: size.width, y: y))
-                ctx.stroke(line, with: .color(.white.opacity(0.10)), lineWidth: 0.6)
-            }
-
-            for r in 0..<s.waveRows {
-                let y = size.height - CGFloat(r + 1) * rowH
-                let rowStart = r * s.waveCols
-                for c in 0..<s.waveCols {
-                    let idx = rowStart + c
-                    let vr = Double(s.waveR[idx])
-                    let vg = Double(s.waveG[idx])
-                    let vb = Double(s.waveB[idx])
-                    let peak = max(vr, max(vg, vb))
-                    guard peak > 0.04 else { continue }
-                    let rect = CGRect(x: CGFloat(c) * colW, y: y, width: max(1, colW), height: max(1, rowH))
-                    ctx.fill(
-                        Path(rect),
-                        with: .color(Color(red: vr, green: vg, blue: vb).opacity(min(1.0, peak * 1.15)))
-                    )
-                }
-            }
-        }
-        .frame(height: 82)
     }
 
     private var histogramCanvas: some View {

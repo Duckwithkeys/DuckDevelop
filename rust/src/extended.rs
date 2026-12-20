@@ -112,12 +112,22 @@ pub struct MaskItem {
     pub hidden: bool,
     pub invert: bool,
     pub amount: f32,
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub feather: f32,
+    pub preview_alpha: Vec<u8>,
+    pub preview_w: u32,
+    pub preview_h: u32,
     pub adjust: MaskLocalAdjust,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct ExtendedState {
     pub crop: CropState,
+    pub black_point: f32,
+    pub white_point: f32,
     pub refine_curve_sat: f32,
     pub parametric: Vec<f32>,
     pub hsl: Vec<HslChannel>,
@@ -286,16 +296,57 @@ pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
         .iter()
         .enumerate()
         .map(|(i, m)| {
+            let mut x0 = 0.5f32;
+            let mut y0 = 0.5f32;
+            let mut x1 = 0.5f32;
+            let mut y1 = 0.8f32;
+            let mut feather = 0.5f32;
+            let mut preview_alpha = Vec::new();
+            let mut preview_w = 0u32;
+            let mut preview_h = 0u32;
             let kind = m
                 .components
                 .first()
                 .map(|c| match &c.shape {
                     MaskShape::Brush { .. } => "Brush",
-                    MaskShape::Linear { .. } => "Linear Gradient",
-                    MaskShape::Radial { .. } => "Radial Gradient",
-                    MaskShape::LuminanceRange { .. } => "Luminance Range",
+                    MaskShape::Linear { from, to } => {
+                        x0 = from[0];
+                        y0 = from[1];
+                        x1 = to[0];
+                        y1 = to[1];
+                        "Linear Gradient"
+                    }
+                    MaskShape::Radial {
+                        center,
+                        radii,
+                        feather: f,
+                        ..
+                    } => {
+                        x0 = center[0];
+                        y0 = center[1];
+                        x1 = (center[0] + radii[0]).clamp(0.0, 1.0);
+                        y1 = (center[1] + radii[1]).clamp(0.0, 1.0);
+                        feather = *f;
+                        "Radial Gradient"
+                    }
+                    MaskShape::LuminanceRange { low, high, .. } => {
+                        x0 = *low;
+                        x1 = *high;
+                        "Luminance Range"
+                    }
                     MaskShape::ColorRange { .. } => "Color Range",
-                    MaskShape::Bitmap(_) => "AI Mask",
+                    MaskShape::Bitmap(bm) => {
+                        if let Ok(bmp) =
+                            rawmakase_model::storage::mask_assets::resolve_coverage(&bm.id)
+                        {
+                            let (pw, ph, down) =
+                                downsample_alpha(&bmp.data, bmp.width, bmp.height, 192);
+                            preview_w = pw;
+                            preview_h = ph;
+                            preview_alpha = down;
+                        }
+                        "AI Mask"
+                    }
                 })
                 .unwrap_or("Mask")
                 .to_string();
@@ -310,6 +361,14 @@ pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
                 hidden: m.hidden,
                 invert: m.invert,
                 amount: m.amount,
+                x0,
+                y0,
+                x1,
+                y1,
+                feather,
+                preview_alpha,
+                preview_w,
+                preview_h,
                 adjust: m.adjust.into(),
             }
         })
@@ -327,6 +386,8 @@ pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
             flip_y: r.flip_y,
             constrain_crop: r.constrain_crop,
         },
+        black_point: r.black_point,
+        white_point: r.white_point,
         refine_curve_sat: r.curve_saturation,
         parametric: r.effects.parametric.to_vec(),
         hsl,
@@ -486,6 +547,98 @@ pub fn make_shape_mask_group(
 
 pub fn vignette_style_from_code(code: u8) -> VignetteStyle {
     VignetteStyle::try_from(code).unwrap_or(VignetteStyle::HighlightPriority)
+}
+
+pub fn downsample_alpha(data: &[u8], w: u32, h: u32, max_edge: u32) -> (u32, u32, Vec<u8>) {
+    if w == 0 || h == 0 || data.len() < (w as usize) * (h as usize) {
+        return (0, 0, Vec::new());
+    }
+    let scale = (w.max(h) as f32 / max_edge as f32).max(1.0);
+    let dw = ((w as f32 / scale).round() as u32).max(1);
+    let dh = ((h as f32 / scale).round() as u32).max(1);
+    let mut out = Vec::with_capacity((dw as usize) * (dh as usize));
+    for y in 0..dh {
+        let sy = (((y as f32 + 0.5) * h as f32 / dh as f32) as u32).min(h - 1);
+        for x in 0..dw {
+            let sx = (((x as f32 + 0.5) * w as f32 / dw as f32) as u32).min(w - 1);
+            out.push(data[(sy as usize) * (w as usize) + (sx as usize)]);
+        }
+    }
+    (dw, dh, out)
+}
+
+pub fn append_brush_stroke(
+    group: &mut MaskGroup,
+    points_xy: &[f32],
+    radius: f32,
+    feather: f32,
+    erase: bool,
+) {
+    let mut pts = Vec::with_capacity(points_xy.len() / 2);
+    for chunk in points_xy.chunks_exact(2) {
+        pts.push([chunk[0].clamp(0.0, 1.0), chunk[1].clamp(0.0, 1.0)]);
+    }
+    if pts.is_empty() {
+        return;
+    }
+    let stroke = BrushStroke {
+        points: Arc::from(pts),
+        radius: radius.clamp(0.005, 0.25),
+        feather: feather.clamp(0.0, 1.0),
+        flow: 1.0,
+        density: 1.0,
+        erase,
+        auto_mask: false,
+    };
+    if let Some(comp) = group.components.first_mut() {
+        if let MaskShape::Brush { strokes } = &mut comp.shape {
+            strokes.push(stroke);
+            return;
+        }
+    }
+    group.components.push(MaskComponent::new(MaskShape::Brush {
+        strokes: vec![stroke],
+    }));
+}
+
+pub fn update_mask_geometry(
+    group: &mut MaskGroup,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    feather: f32,
+) {
+    if let Some(comp) = group.components.first_mut() {
+        match &mut comp.shape {
+            MaskShape::Linear { from, to } => {
+                *from = [x0.clamp(0.0, 1.0), y0.clamp(0.0, 1.0)];
+                *to = [x1.clamp(0.0, 1.0), y1.clamp(0.0, 1.0)];
+            }
+            MaskShape::Radial {
+                center,
+                radii,
+                feather: f,
+                ..
+            } => {
+                let cx = x0.clamp(0.0, 1.0);
+                let cy = y0.clamp(0.0, 1.0);
+                *center = [cx, cy];
+                *radii = [
+                    (x1 - cx).abs().clamp(0.02, 0.9),
+                    (y1 - cy).abs().clamp(0.02, 0.9),
+                ];
+                *f = feather.clamp(0.0, 1.0);
+            }
+            MaskShape::LuminanceRange { low, high, .. } => {
+                let l = x0.clamp(0.0, 0.95);
+                let h = x1.clamp(l + 0.05, 1.0);
+                *low = l;
+                *high = h;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Estimates a horizon straighten angle (degrees, -15..15) from an RGBA preview frame
