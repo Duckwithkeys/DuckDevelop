@@ -11,7 +11,12 @@ import SwiftUI
 
 @main
 struct DuckDevelopApp: App {
-    @StateObject private var model = DuckDevelopModel()
+    @StateObject private var model: DuckDevelopModel
+
+    init() {
+        _ = HeadlessExportRunner.runIfRequested()
+        _model = StateObject(wrappedValue: DuckDevelopModel())
+    }
 
     var body: some Scene {
         WindowGroup {
