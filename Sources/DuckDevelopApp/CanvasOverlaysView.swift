@@ -42,15 +42,22 @@ struct CanvasInteractiveOverlay: View {
                     }
             }
 
-            // 2. Interactive Crop Box & Guides
-            if model.activeTab == .crop, let crop = model.extended?.crop {
+            // 2. Interactive Crop Box & Guides (photo stays uncropped & rock-solid underneath!)
+            if model.activeTab == .crop {
+                let box = model.draftCrop ?? (
+                    l: model.extended?.crop.left ?? 0,
+                    t: model.extended?.crop.top ?? 0,
+                    r: model.extended?.crop.right ?? 1,
+                    b: model.extended?.crop.bottom ?? 1
+                )
                 CropBoxOverlay(
-                    crop: crop,
+                    boxTuple: box,
                     overlayType: model.cropOverlay,
                     imageRect: imageRect,
-                    onChange: { l, t, r, b, held in
-                        model.setCrop(left: l, top: t, right: r, bottom: b, held: held)
-                    }
+                    onUpdate: { l, t, r, b in
+                        model.draftCrop = (l: l, t: t, r: r, b: b)
+                    },
+                    onCommit: { model.commitCropAndReturn() }
                 )
             }
 
@@ -75,20 +82,16 @@ struct CanvasInteractiveOverlay: View {
 // MARK: - Interactive Crop Box (1:1 Drag, Zero Momentum)
 
 struct CropBoxOverlay: View {
-    let crop: CropState
+    let boxTuple: (l: Float, t: Float, r: Float, b: Float)
     let overlayType: CropOverlayType
     let imageRect: CGRect
-    let onChange: (Float, Float, Float, Float, Bool) -> Void
+    let onUpdate: (Float, Float, Float, Float) -> Void
+    let onCommit: () -> Void
 
     @State private var dragStart: (l: Float, t: Float, r: Float, b: Float)?
-    @State private var draft: (l: Float, t: Float, r: Float, b: Float)?
-
-    private var active: (l: Float, t: Float, r: Float, b: Float) {
-        draft ?? (crop.left, crop.top, crop.right, crop.bottom)
-    }
 
     var body: some View {
-        let cur = active
+        let cur = boxTuple
         let box = CGRect(
             x: imageRect.minX + CGFloat(cur.l) * imageRect.width,
             y: imageRect.minY + CGFloat(cur.t) * imageRect.height,
@@ -102,16 +105,16 @@ struct CropBoxOverlay: View {
                 path.addRect(imageRect)
                 path.addRect(box)
             }
-            .fill(Color.black.opacity(0.55), style: FillStyle(eoFill: true))
+            .fill(Color.black.opacity(0.62), style: FillStyle(eoFill: true))
             .allowsHitTesting(false)
 
-            // Drag inside crop box to move whole crop window
+            // Drag anywhere inside crop box to move the entire crop frame smoothly
             Rectangle()
                 .fill(Color.black.opacity(0.001))
                 .frame(width: box.width, height: box.height)
                 .position(x: box.midX, y: box.midY)
                 .gesture(
-                    DragGesture(minimumDistance: 2)
+                    DragGesture(minimumDistance: 1)
                         .onChanged { val in
                             let s = captureStart()
                             let w = s.r - s.l
@@ -120,23 +123,14 @@ struct CropBoxOverlay: View {
                             let dy = Float(val.translation.height / max(1, imageRect.height))
                             let nl = (s.l + dx).clamped(to: 0...(1 - w))
                             let nt = (s.t + dy).clamped(to: 0...(1 - h))
-                            commit(nl, nt, nl + w, nt + h, ended: false)
+                            onUpdate(nl, nt, nl + w, nt + h)
                         }
-                        .onEnded { val in
-                            let s = captureStart()
-                            let w = s.r - s.l
-                            let h = s.b - s.t
-                            let dx = Float(val.translation.width / max(1, imageRect.width))
-                            let dy = Float(val.translation.height / max(1, imageRect.height))
-                            let nl = (s.l + dx).clamped(to: 0...(1 - w))
-                            let nt = (s.t + dy).clamped(to: 0...(1 - h))
-                            commit(nl, nt, nl + w, nt + h, ended: true)
-                        }
+                        .onEnded { _ in dragStart = nil }
                 )
 
             // Composition guide inside crop box
             CropGuidePath(rect: box, type: overlayType)
-                .stroke(Color.white.opacity(0.62), lineWidth: 0.9)
+                .stroke(Color.white.opacity(0.65), lineWidth: 0.9)
                 .allowsHitTesting(false)
 
             // Crisp border
@@ -147,63 +141,67 @@ struct CropBoxOverlay: View {
                 .allowsHitTesting(false)
 
             // 4 Corner handles
-            handle(at: CGPoint(x: box.minX, y: box.minY), isCorner: true) { s, dx, dy, ended in
-                commit((s.l + dx).clamped(to: 0...(s.r - 0.06)), (s.t + dy).clamped(to: 0...(s.b - 0.06)), s.r, s.b, ended: ended)
+            handle(at: CGPoint(x: box.minX, y: box.minY), isCorner: true) { s, dx, dy in
+                onUpdate((s.l + dx).clamped(to: 0...(s.r - 0.06)), (s.t + dy).clamped(to: 0...(s.b - 0.06)), s.r, s.b)
             }
-            handle(at: CGPoint(x: box.maxX, y: box.minY), isCorner: true) { s, dx, dy, ended in
-                commit(s.l, (s.t + dy).clamped(to: 0...(s.b - 0.06)), (s.r + dx).clamped(to: (s.l + 0.06)...1), s.b, ended: ended)
+            handle(at: CGPoint(x: box.maxX, y: box.minY), isCorner: true) { s, dx, dy in
+                onUpdate(s.l, (s.t + dy).clamped(to: 0...(s.b - 0.06)), (s.r + dx).clamped(to: (s.l + 0.06)...1), s.b)
             }
-            handle(at: CGPoint(x: box.minX, y: box.maxY), isCorner: true) { s, dx, dy, ended in
-                commit((s.l + dx).clamped(to: 0...(s.r - 0.06)), s.t, s.r, (s.b + dy).clamped(to: (s.t + 0.06)...1), ended: ended)
+            handle(at: CGPoint(x: box.minX, y: box.maxY), isCorner: true) { s, dx, dy in
+                onUpdate((s.l + dx).clamped(to: 0...(s.r - 0.06)), s.t, s.r, (s.b + dy).clamped(to: (s.t + 0.06)...1))
             }
-            handle(at: CGPoint(x: box.maxX, y: box.maxY), isCorner: true) { s, dx, dy, ended in
-                commit(s.l, s.t, (s.r + dx).clamped(to: (s.l + 0.06)...1), (s.b + dy).clamped(to: (s.t + 0.06)...1), ended: ended)
+            handle(at: CGPoint(x: box.maxX, y: box.maxY), isCorner: true) { s, dx, dy in
+                onUpdate(s.l, s.t, (s.r + dx).clamped(to: (s.l + 0.06)...1), (s.b + dy).clamped(to: (s.t + 0.06)...1))
             }
 
             // 4 Edge handles
-            handle(at: CGPoint(x: box.midX, y: box.minY), isCorner: false) { s, _, dy, ended in
-                commit(s.l, (s.t + dy).clamped(to: 0...(s.b - 0.06)), s.r, s.b, ended: ended)
+            handle(at: CGPoint(x: box.midX, y: box.minY), isCorner: false) { s, _, dy in
+                onUpdate(s.l, (s.t + dy).clamped(to: 0...(s.b - 0.06)), s.r, s.b)
             }
-            handle(at: CGPoint(x: box.midX, y: box.maxY), isCorner: false) { s, _, dy, ended in
-                commit(s.l, s.t, s.r, (s.b + dy).clamped(to: (s.t + 0.06)...1), ended: ended)
+            handle(at: CGPoint(x: box.midX, y: box.maxY), isCorner: false) { s, _, dy in
+                onUpdate(s.l, s.t, s.r, (s.b + dy).clamped(to: (s.t + 0.06)...1))
             }
-            handle(at: CGPoint(x: box.minX, y: box.midY), isCorner: false) { s, dx, _, ended in
-                commit((s.l + dx).clamped(to: 0...(s.r - 0.06)), s.t, s.r, s.b, ended: ended)
+            handle(at: CGPoint(x: box.minX, y: box.midY), isCorner: false) { s, dx, _ in
+                onUpdate((s.l + dx).clamped(to: 0...(s.r - 0.06)), s.t, s.r, s.b)
             }
-            handle(at: CGPoint(x: box.maxX, y: box.midY), isCorner: false) { s, dx, _, ended in
-                commit(s.l, s.t, (s.r + dx).clamped(to: (s.l + 0.06)...1), s.b, ended: ended)
+            handle(at: CGPoint(x: box.maxX, y: box.midY), isCorner: false) { s, dx, _ in
+                onUpdate(s.l, s.t, (s.r + dx).clamped(to: (s.l + 0.06)...1), s.b)
+            }
+
+            // Subtle hint pill at top of image
+            VStack {
+                HStack(spacing: 8) {
+                    Text("Drag box or handles • Return to apply • Esc to cancel")
+                        .font(.system(size: 11, weight: .medium))
+                    Button("Done") { onCommit() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(.ultraThinMaterial, in: Capsule())
+                .padding(.top, 64)
+                Spacer()
             }
         }
     }
 
     private func captureStart() -> (l: Float, t: Float, r: Float, b: Float) {
         if let s = dragStart { return s }
-        let s = (crop.left, crop.top, crop.right, crop.bottom)
-        dragStart = s
-        return s
-    }
-
-    private func commit(_ l: Float, _ t: Float, _ r: Float, _ b: Float, ended: Bool) {
-        if ended {
-            dragStart = nil
-            draft = nil
-            onChange(l, t, r, b, false)
-        } else {
-            draft = (l, t, r, b)
-            onChange(l, t, r, b, true)
-        }
+        dragStart = boxTuple
+        return boxTuple
     }
 
     private func handle(
         at point: CGPoint,
         isCorner: Bool,
-        onDrag: @escaping ((l: Float, t: Float, r: Float, b: Float), Float, Float, Bool) -> Void
+        onDrag: @escaping ((l: Float, t: Float, r: Float, b: Float), Float, Float) -> Void
     ) -> some View {
-        Circle()
+        RoundedRectangle(cornerRadius: isCorner ? 3 : 2)
             .fill(Color.white)
-            .overlay(Circle().strokeBorder(Color.black.opacity(0.65), lineWidth: 1.5))
-            .frame(width: isCorner ? 14 : 10, height: isCorner ? 14 : 10)
-            .contentShape(Rectangle().size(width: 24, height: 24))
+            .overlay(RoundedRectangle(cornerRadius: isCorner ? 3 : 2).strokeBorder(Color.black.opacity(0.65), lineWidth: 1.2))
+            .frame(width: isCorner ? 14 : 18, height: isCorner ? 14 : 6)
+            .contentShape(Rectangle().size(width: 28, height: 28))
             .position(point)
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -211,14 +209,9 @@ struct CropBoxOverlay: View {
                         let s = captureStart()
                         let dx = Float(val.translation.width / max(1, imageRect.width))
                         let dy = Float(val.translation.height / max(1, imageRect.height))
-                        onDrag(s, dx, dy, false)
+                        onDrag(s, dx, dy)
                     }
-                    .onEnded { val in
-                        let s = captureStart()
-                        let dx = Float(val.translation.width / max(1, imageRect.width))
-                        let dy = Float(val.translation.height / max(1, imageRect.height))
-                        onDrag(s, dx, dy, true)
-                    }
+                    .onEnded { _ in dragStart = nil }
             )
     }
 }

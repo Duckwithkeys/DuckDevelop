@@ -74,9 +74,20 @@ struct DuckDevelopView: View {
             }
         }
         .frame(minWidth: 1020, minHeight: 680)
+        .focusable()
+        .focusEffectDisabled()
+        .onKeyPress(.return) {
+            if model.activeTab == .crop {
+                model.commitCropAndReturn()
+                return .handled
+            }
+            return .ignored
+        }
         .onExitCommand {
             if model.isWBEyedropperActive {
                 model.isWBEyedropperActive = false
+            } else if model.activeTab == .crop {
+                model.cancelCropAndReturn()
             }
         }
         .sheet(isPresented: $model.showExportSheet) {
@@ -415,8 +426,7 @@ struct DuckDevelopView: View {
             HStack(spacing: 4) {
                 ForEach(DevelopInspectorTab.allCases) { tab in
                     Button {
-                        model.activeTab = tab
-                        if tab == .masks { model.refreshModelStatuses() }
+                        model.enterTab(tab)
                     } label: {
                         VStack(spacing: 3) {
                             Image(systemName: tab.icon)
@@ -556,33 +566,92 @@ struct ExportOptionsSheet: View {
     @ObservedObject var model: DuckDevelopModel
     @Environment(\.dismiss) private var dismiss
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Export Developed Photo")
-                .font(.headline)
+    private func subtitle(for fmt: ExportFormat) -> String {
+        switch fmt {
+        case .jpeg: return "Universal • Small file"
+        case .tiff: return "Lossless 16-bit • Print"
+        case .png: return "Lossless 8-bit • Web"
+        case .jxl: return "Next-gen • High efficiency"
+        }
+    }
 
-            Picker("Format", selection: $model.exportFormat) {
-                ForEach(ExportFormat.allCases) { fmt in
-                    Text(fmt.rawValue).tag(fmt)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                Image(systemName: "square.and.arrow.up.circle.fill")
+                    .font(.system(size: 24))
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Export Developed Photo")
+                        .font(.headline)
+                    Text(model.pairedSource?.baseName ?? "Untitled")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("FORMAT")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    ForEach(ExportFormat.allCases) { fmt in
+                        let selected = model.exportFormat == fmt
+                        Button {
+                            model.exportFormat = fmt
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(fmt.rawValue)
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Spacer()
+                                    if selected {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                                Text(subtitle(for: fmt))
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                selected ? Color.accentColor.opacity(0.18) : Color.white.opacity(0.06),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(selected ? Color.accentColor : Color.white.opacity(0.12), lineWidth: selected ? 1.5 : 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
-            .pickerStyle(.segmented)
 
             if model.exportFormat == .jpeg || model.exportFormat == .jxl {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Quality")
-                            .font(.system(size: 12))
+                        Text("QUALITY")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
                         Spacer()
                         Text("\(Int(model.exportQuality))%")
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     }
                     Slider(value: $model.exportQuality, in: 50...100, step: 1)
                 }
+                .padding(10)
+                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
-            HStack {
+            Divider().opacity(0.3)
+
+            HStack(spacing: 10) {
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
 
@@ -609,7 +678,7 @@ struct ExportOptionsSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 400)
+        .frame(width: 440)
     }
 }
 

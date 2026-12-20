@@ -318,6 +318,9 @@ final class DuckDevelopModel: ObservableObject {
 
     // Inspector & Navigation
     @Published var activeTab: DevelopInspectorTab = .edits
+    @Published var previousTab: DevelopInspectorTab = .edits
+    @Published var draftCrop: (l: Float, t: Float, r: Float, b: Float)?
+    private var preCropSnapshot: (l: Float, t: Float, r: Float, b: Float)?
     @Published var showInspector = true
     @Published var showScopeHUD = true
     @Published var zoomScale: CGFloat = 1.0
@@ -839,7 +842,62 @@ final class DuckDevelopModel: ObservableObject {
 
     // MARK: - Crop, Straighten & Orientation
 
+    func enterTab(_ tab: DevelopInspectorTab) {
+        guard tab != activeTab else { return }
+        if activeTab == .crop {
+            commitDraftCrop(switchTo: tab)
+            return
+        }
+        if tab == .crop {
+            previousTab = activeTab
+            let cur = extended?.crop
+            let box = (l: cur?.left ?? 0, t: cur?.top ?? 0, r: cur?.right ?? 1, b: cur?.bottom ?? 1)
+            preCropSnapshot = box
+            draftCrop = box
+            // Show full uncropped frame underneath the interactive crop box (just like RAWmakase / Lightroom)
+            if let editor, let key = currentKey, (box.l > 0.001 || box.t > 0.001 || box.r < 0.999 || box.b < 0.999) {
+                _ = try? editor.setCrop(key: key, left: 0, top: 0, right: 1, bottom: 1, held: true)
+            }
+        }
+        activeTab = tab
+        if tab == .masks { refreshModelStatuses() }
+    }
+
+    func commitCropAndReturn() {
+        guard activeTab == .crop else { return }
+        commitDraftCrop(switchTo: previousTab == .crop ? .edits : previousTab)
+    }
+
+    func cancelCropAndReturn() {
+        guard activeTab == .crop else { return }
+        if let prev = preCropSnapshot, let editor, let key = currentKey {
+            if let ext = try? editor.setCrop(key: key, left: prev.l, top: prev.t, right: prev.r, bottom: prev.b, held: false) {
+                extended = ext
+            }
+        }
+        draftCrop = nil
+        preCropSnapshot = nil
+        activeTab = (previousTab == .crop) ? .edits : previousTab
+    }
+
+    private func commitDraftCrop(switchTo targetTab: DevelopInspectorTab) {
+        if let box = draftCrop, let editor, let key = currentKey {
+            if let ext = try? editor.setCrop(key: key, left: box.l, top: box.t, right: box.r, bottom: box.b, held: false) {
+                extended = ext
+                refreshHistoryAndState(label: "Crop")
+            }
+        }
+        draftCrop = nil
+        preCropSnapshot = nil
+        activeTab = targetTab
+        if targetTab == .masks { refreshModelStatuses() }
+    }
+
     func setCrop(left: Float, top: Float, right: Float, bottom: Float, held: Bool) {
+        if activeTab == .crop {
+            draftCrop = (l: left, t: top, r: right, b: bottom)
+            return
+        }
         guard let editor, let key = currentKey else { return }
         if let ext = try? editor.setCrop(key: key, left: left, top: top, right: right, bottom: bottom, held: held) {
             extended = ext
@@ -888,6 +946,10 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     func resetCrop() {
+        if activeTab == .crop {
+            draftCrop = (0, 0, 1, 1)
+            preCropSnapshot = (0, 0, 1, 1)
+        }
         guard let editor, let key = currentKey else { return }
         if let ext = try? editor.resetCrop(key: key) {
             extended = ext
