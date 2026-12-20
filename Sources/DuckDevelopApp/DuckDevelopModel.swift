@@ -634,10 +634,18 @@ final class DuckDevelopModel: ObservableObject {
                     self.zoomScale = 1.0
                     self.panOffset = .zero
                 }
+            } catch let err as EditorError {
+                await MainActor.run { [weak self] in
+                    guard let self, self.currentKey == key else { return }
+                    if case .Library(let kind, _) = err, kind == .cancelled { return }
+                    self.isLoading = false
+                    self.statusBanner = "Could not open photo: \(err.localizedDescription)"
+                }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.isLoading = false
-                    self?.statusBanner = "Could not open photo: \(error.localizedDescription)"
+                    guard let self, self.currentKey == key else { return }
+                    self.isLoading = false
+                    self.statusBanner = "Could not open photo: \(error.localizedDescription)"
                 }
             }
         }
