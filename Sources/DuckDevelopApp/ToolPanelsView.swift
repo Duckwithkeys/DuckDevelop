@@ -4,9 +4,8 @@
 //
 //  Dedicated inspector tabs matching RAWmakase's Develop workspace:
 //  - CropPanelView (Aspect Ratio, Visual Ruler, Auto-Straighten, Orientations, Overlays)
-//  - SpotRemovalPanelView (Heal / Clone, Size / Feather / Opacity, Spot list)
-//  - RedEyePanelView (Red-Eye / Pet-Eye, Pupil Size / Darken, Eye list)
-//  - MaskingPanelView (AI Subject / Background / Sky with per-model on-demand downloads,
+//  - MaskingPanelView (Multi-mask + Add / Subtract / Intersect component tree,
+//    AI Subject / Background / Sky with per-model on-demand downloads,
 //    Manual Brush / Linear / Radial / Luminance masks, and full Local Adjustments)
 //  - HistoryPanelView (Undo/Redo + chronological edit timeline)
 //
@@ -21,7 +20,6 @@ struct CropPanelView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Aspect Ratio
             section("Aspect Ratio") {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 58), spacing: 6)], spacing: 6) {
                     ForEach(CropAspectRatio.allCases) { ratio in
@@ -44,7 +42,6 @@ struct CropPanelView: View {
                 }
             }
 
-            // Straighten Ruler & Auto-Straighten
             section("Straighten") {
                 let angle = model.extended?.crop.straighten ?? 0
                 HStack {
@@ -68,7 +65,6 @@ struct CropPanelView: View {
                 .frame(height: 36)
             }
 
-            // Orientation (Rotate & Flip)
             section("Orientation") {
                 HStack(spacing: 8) {
                     orientBtn("Rotate Left", icon: "rotate.left") { model.rotate90(clockwise: false) }
@@ -86,7 +82,6 @@ struct CropPanelView: View {
                 }
             }
 
-            // Composition Overlays
             section("Overlay Guide") {
                 Picker("Overlay", selection: $model.cropOverlay) {
                     ForEach(CropOverlayType.allCases) { ov in
@@ -125,24 +120,15 @@ struct CropPanelView: View {
         guard let info = model.photoInfo, info.height > 0 else { return }
         let origAspect = CGFloat(info.width) / CGFloat(info.height)
         guard let target = aspect.ratio(originalAspect: origAspect) else { return }
-        // Fit largest centered crop box of `target` inside [0,1]x[0,1]
         let normRatio = target / origAspect
-        let w: Float
-        let h: Float
-        if normRatio >= 1 {
-            w = 1.0
-            h = Float(1.0 / normRatio)
-        } else {
-            w = Float(normRatio)
-            h = 1.0
-        }
+        let w: Float = normRatio >= 1 ? 1.0 : Float(normRatio)
+        let h: Float = normRatio >= 1 ? Float(1.0 / normRatio) : 1.0
         let l = (1.0 - w) / 2.0
         let t = (1.0 - h) / 2.0
         model.setCrop(left: l, top: t, right: l + w, bottom: t + h, held: false)
     }
 }
 
-/// Interactive visual angle ruler (-45° ... +45°). Double-click resets to 0°.
 struct StraightenRulerView: View {
     let angle: Float
     let onChange: (Float, Bool) -> Void
@@ -166,7 +152,6 @@ struct StraightenRulerView: View {
                     p.addLine(to: CGPoint(x: x, y: h - 2))
                     ctx.stroke(p, with: .color(deg == 0 ? .yellow : .white.opacity(isMajor ? 0.65 : 0.3)), lineWidth: deg == 0 ? 1.5 : 1)
                 }
-                // Center indicator needle
                 var needle = Path()
                 needle.move(to: CGPoint(x: center, y: 2))
                 needle.addLine(to: CGPoint(x: center, y: h - 2))
@@ -195,194 +180,31 @@ struct StraightenRulerView: View {
     }
 }
 
-// MARK: - Spot Removal Tab (Heal & Clone)
-
-struct SpotRemovalPanelView: View {
-    @ObservedObject var model: DuckDevelopModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            section("Mode") {
-                Picker("Spot Mode", selection: $model.spotModeIsClone) {
-                    Text("Heal").tag(false)
-                    Text("Clone").tag(true)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.small)
-
-                Text("Click anywhere on the photo to place a spot. Drag the dashed source circle to choose where to sample from.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            }
-
-            section("Brush Settings") {
-                FloatSliderRow(
-                    label: "Size",
-                    value: model.spotRadius,
-                    range: 0.004...0.15,
-                    defaultValue: 0.022,
-                    format: { "\(Int($0 * 1000))" },
-                    onChange: { v, _ in model.spotRadius = v }
-                )
-                FloatSliderRow(
-                    label: "Feather",
-                    value: model.spotFeather,
-                    range: 0...1,
-                    defaultValue: 0.5,
-                    format: { "\(Int($0 * 100))%" },
-                    onChange: { v, _ in model.spotFeather = v }
-                )
-                FloatSliderRow(
-                    label: "Opacity",
-                    value: model.spotOpacity,
-                    range: 0...1,
-                    defaultValue: 1.0,
-                    format: { "\(Int($0 * 100))%" },
-                    onChange: { v, _ in model.spotOpacity = v }
-                )
-            }
-
-            let spots = model.extended?.spots ?? []
-            section("Spots (\(spots.count))") {
-                if spots.isEmpty {
-                    Text("No spots yet.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(spots, id: \.index) { spot in
-                        HStack {
-                            Image(systemName: spot.isClone ? "doc.on.doc" : "bandage")
-                                .font(.system(size: 11))
-                                .foregroundStyle(model.selectedSpotIndex == spot.index ? Color.accentColor : .secondary)
-                            Text("\(spot.isClone ? "Clone" : "Heal") #\(spot.index + 1)")
-                                .font(.system(size: 11))
-                            Spacer()
-                            Button {
-                                model.removeSpot(index: spot.index)
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.vertical, 3)
-                        .padding(.horizontal, 6)
-                        .background(
-                            model.selectedSpotIndex == spot.index ? Color.white.opacity(0.1) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 5)
-                        )
-                        .onTapGesture { model.selectedSpotIndex = spot.index }
-                    }
-
-                    Button(role: .destructive) {
-                        model.clearSpots()
-                    } label: {
-                        Text("Clear All Spots")
-                            .font(.system(size: 11))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Red-Eye Tab
-
-struct RedEyePanelView: View {
-    @ObservedObject var model: DuckDevelopModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            section("Type") {
-                Picker("Eye Type", selection: $model.redEyeIsPet) {
-                    Text("Red Eye").tag(false)
-                    Text("Pet Eye").tag(true)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.small)
-
-                Text("Click on a pupil in the photo to remove red-eye or pet-eye glare.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            }
-
-            section("Correction") {
-                FloatSliderRow(
-                    label: "Pupil Size",
-                    value: model.redEyePupilSize,
-                    range: 0...1,
-                    defaultValue: 0.5,
-                    format: { "\(Int($0 * 100))%" },
-                    onChange: { v, _ in model.redEyePupilSize = v }
-                )
-                FloatSliderRow(
-                    label: "Darken",
-                    value: model.redEyeDarken,
-                    range: 0...1,
-                    defaultValue: 0.5,
-                    format: { "\(Int($0 * 100))%" },
-                    onChange: { v, _ in model.redEyeDarken = v }
-                )
-            }
-
-            let eyes = model.extended?.redEyes ?? []
-            section("Corrections (\(eyes.count))") {
-                if eyes.isEmpty {
-                    Text("No red-eye corrections yet.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(eyes, id: \.index) { eye in
-                        HStack {
-                            Image(systemName: eye.isPet ? "pawprint" : "eye")
-                                .font(.system(size: 11))
-                            Text("\(eye.isPet ? "Pet Eye" : "Red Eye") #\(eye.index + 1)")
-                                .font(.system(size: 11))
-                            Spacer()
-                            Button {
-                                model.removeRedEye(index: eye.index)
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.vertical, 3)
-                    }
-                    Button(role: .destructive) {
-                        model.clearRedEyes()
-                    } label: {
-                        Text("Clear All")
-                            .font(.system(size: 11))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Masking Tab (Per-Model On-Demand AI Downloads + Manual Masks + Local Adjustments)
+// MARK: - Masking Tab (RAWmakase / Lightroom Multi-Component Masking)
 
 struct MaskingPanelView: View {
     @ObservedObject var model: DuckDevelopModel
 
     var body: some View {
+        let masks = model.extended?.masks ?? []
+        let selectedMask = model.selectedMaskIndex.flatMap { idx in masks.first(where: { $0.index == idx }) }
+        let selectedComp = selectedMask.flatMap { m in
+            model.selectedMaskComponentIndex.flatMap { ci in m.components.first(where: { $0.index == ci }) } ?? m.components.last
+        }
+
         VStack(alignment: .leading, spacing: 12) {
-            section("AI Selections") {
+            section("Create New Mask") {
                 HStack(spacing: 6) {
                     aiButton("Subject", icon: "person.fill", kind: "subject", packId: "subject")
                     aiButton("Background", icon: "person.crop.rectangle", kind: "background", packId: "subject")
                     aiButton("Sky", icon: "cloud.sun.fill", kind: "sky", packId: "sky")
+                }
+
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                    manualMaskBtn("Brush", icon: "paintbrush.pointed") { model.addShapeMask(kind: "brush") }
+                    manualMaskBtn("Linear", icon: "rectangle.lefthalf.inset.filled") { model.addShapeMask(kind: "linear") }
+                    manualMaskBtn("Radial", icon: "circle.dashed") { model.addShapeMask(kind: "radial") }
+                    manualMaskBtn("Luminance", icon: "sun.max.fill") { model.addShapeMask(kind: "luminance") }
                 }
 
                 if model.isGeneratingAIMask {
@@ -394,109 +216,164 @@ struct MaskingPanelView: View {
                     }
                 }
 
-                // Inline per-model download prompt when user taps an AI button whose model isn't downloaded
                 if let pending = model.pendingModelDownloadPrompt,
                    let pack = model.modelPack(id: pending) {
                     ModelDownloadInlineCard(pack: pack) {
                         model.downloadModelPack(id: pending)
                     }
                 } else {
-                    // Show active download progress if any pack is currently downloading
                     ForEach(model.modelPacks.filter { $0.downloading }, id: \.id) { pack in
                         ModelDownloadInlineCard(pack: pack) {}
                     }
                 }
             }
 
-            section("Manual Masks") {
-                Toggle("Show Mask Overlay (Ruby)", isOn: $model.showMaskOverlay)
+            // Mask Stack + Multi-Component Add / Subtract / Intersect
+            section("Masks (\(masks.count))") {
+                Toggle("Show Red Overlay", isOn: $model.showMaskOverlay)
                     .controlSize(.small)
                     .font(.system(size: 11, weight: .medium))
 
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                    manualMaskBtn("Linear", icon: "rectangle.lefthalf.inset.filled") { model.addShapeMask(kind: "linear") }
-                    manualMaskBtn("Radial", icon: "circle.dashed") { model.addShapeMask(kind: "radial") }
-                    manualMaskBtn("Brush", icon: "paintbrush.pointed") { model.addShapeMask(kind: "brush") }
-                    manualMaskBtn("Luminance", icon: "sun.max.fill") { model.addShapeMask(kind: "luminance") }
-                }
-
-                if let idx = model.selectedMaskIndex,
-                   let sel = (model.extended?.masks ?? []).first(where: { $0.index == idx }),
-                   sel.kind == "Brush" {
-                    FloatSliderRow(
-                        label: "Brush Size",
-                        value: model.maskBrushRadius,
-                        range: 0.01...0.2,
-                        defaultValue: 0.06,
-                        format: { "\(Int($0 * 500))" },
-                        onChange: { v, _ in model.maskBrushRadius = v }
-                    )
-                    Toggle("Erase Brush", isOn: $model.maskBrushErase)
-                        .controlSize(.small)
-                        .font(.system(size: 11))
-                }
-            }
-
-            let masks = model.extended?.masks ?? []
-            section("Masks (\(masks.count))") {
                 if masks.isEmpty {
-                    Text("Select Subject, Background, Sky, or add a gradient/brush mask above.")
+                    Text("Create a Subject, Sky, Brush, or Gradient mask above. You can stack multiple masks and Add or Subtract components inside each.")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(masks, id: \.index) { m in
-                        HStack(spacing: 6) {
-                            Button {
-                                model.updateMaskMeta(index: m.index, hidden: !m.hidden, invert: m.invert, amount: m.amount, held: false)
-                            } label: {
-                                Image(systemName: m.hidden ? "eye.slash" : "eye")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(m.hidden ? .secondary : .primary)
-                            }
-                            .buttonStyle(.plain)
+                        let isSel = model.selectedMaskIndex == m.index
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 6) {
+                                Button {
+                                    model.updateMaskMeta(index: m.index, hidden: !m.hidden, invert: m.invert, amount: m.amount, held: false)
+                                } label: {
+                                    Image(systemName: m.hidden ? "eye.slash" : "eye")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(m.hidden ? .secondary : .primary)
+                                }
+                                .buttonStyle(.plain)
 
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(m.name)
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text(m.kind)
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(m.name)
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text("\(m.components.count) component\(m.components.count == 1 ? "" : "s")\(m.invert ? " • Inverted" : "")")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Spacer()
+
+                                Button {
+                                    model.updateMaskMeta(index: m.index, hidden: m.hidden, invert: !m.invert, amount: m.amount, held: false)
+                                } label: {
+                                    Image(systemName: "circle.lefthalf.filled")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(m.invert ? Color.accentColor : .secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Invert Mask")
+
+                                Button {
+                                    model.removeMask(index: m.index)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                model.selectedMaskIndex = m.index
+                                model.selectedMaskComponentIndex = m.components.last?.index
+                                model.showMaskOverlay = true
                             }
 
-                            Spacer()
+                            // Nested Components + Add / Subtract / Intersect Bar for Selected Mask
+                            if isSel {
+                                ForEach(m.components, id: \.index) { comp in
+                                    let isCompSel = (selectedComp?.index == comp.index)
+                                    HStack(spacing: 6) {
+                                        Text(comp.op == "Subtract" ? "−" : (comp.op == "Intersect" ? "∩" : "+"))
+                                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(comp.op == "Subtract" ? .orange : (comp.op == "Intersect" ? .purple : .green))
+                                            .frame(width: 12)
+                                        Text(comp.kind)
+                                            .font(.system(size: 10, weight: isCompSel ? .semibold : .regular))
+                                        Spacer()
+                                        if m.components.count > 1 {
+                                            Button {
+                                                model.removeMaskComponent(maskIndex: m.index, compIndex: comp.index)
+                                            } label: {
+                                                Image(systemName: "xmark")
+                                                    .font(.system(size: 9))
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        isCompSel ? Color.white.opacity(0.12) : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: 5)
+                                    )
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        model.selectedMaskComponentIndex = comp.index
+                                        model.showMaskOverlay = true
+                                    }
+                                }
 
-                            Button {
-                                model.updateMaskMeta(index: m.index, hidden: m.hidden, invert: !m.invert, amount: m.amount, held: false)
-                            } label: {
-                                Image(systemName: "circle.lefthalf.filled")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(m.invert ? Color.accentColor : .secondary)
+                                // Add / Subtract / Intersect Menus
+                                HStack(spacing: 5) {
+                                    componentOpMenu("+ Add", op: "Add", maskIndex: m.index)
+                                    componentOpMenu("− Subtract", op: "Subtract", maskIndex: m.index)
+                                    componentOpMenu("∩ Intersect", op: "Intersect", maskIndex: m.index)
+                                }
+                                .padding(.top, 2)
                             }
-                            .buttonStyle(.plain)
-                            .help("Invert Mask")
-
-                            Button {
-                                model.removeMask(index: m.index)
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
                         }
-                        .padding(6)
+                        .padding(7)
                         .background(
-                            model.selectedMaskIndex == m.index ? Color.accentColor.opacity(0.2) : Color.white.opacity(0.05),
-                            in: RoundedRectangle(cornerRadius: 6)
+                            isSel ? Color.accentColor.opacity(0.18) : Color.white.opacity(0.05),
+                            in: RoundedRectangle(cornerRadius: 8)
                         )
-                        .onTapGesture { model.selectedMaskIndex = m.index }
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(isSel ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 1)
+                        )
                     }
                 }
             }
 
-            if let idx = model.selectedMaskIndex,
-               let mask = masks.first(where: { $0.index == idx }) {
-                section("Mask Adjustments — \(mask.name)") {
+            // Brush settings when active component is a Brush
+            if let comp = selectedComp, comp.kind == "Brush" {
+                section(comp.op == "Subtract" ? "Subtract Brush" : "Add Brush") {
+                    Text("Move pointer over photo to preview brush size; click & drag to \(comp.op == "Subtract" ? "subtract from" : "paint into") the mask.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    FloatSliderRow(
+                        label: "Size",
+                        value: model.maskBrushRadius,
+                        range: 0.008...0.2,
+                        defaultValue: 0.05,
+                        format: { "\(Int($0 * 500))" },
+                        onChange: { v, _ in model.maskBrushRadius = v }
+                    )
+                    FloatSliderRow(
+                        label: "Feather",
+                        value: model.maskBrushFeather,
+                        range: 0...1,
+                        defaultValue: 0.5,
+                        format: { "\(Int($0 * 100))%" },
+                        onChange: { v, _ in model.maskBrushFeather = v }
+                    )
+                }
+            }
+
+            // Local Adjustments (automatically hides red overlay as soon as you drag!)
+            if let mask = selectedMask {
+                section("Local Adjustments — \(mask.name)") {
                     FloatSliderRow(
                         label: "Amount",
                         value: mask.amount,
@@ -504,6 +381,7 @@ struct MaskingPanelView: View {
                         defaultValue: 1.0,
                         format: { "\(Int($0 * 100))%" },
                         onChange: { v, held in
+                            model.showMaskOverlay = false
                             model.updateMaskMeta(index: mask.index, hidden: mask.hidden, invert: mask.invert, amount: v, held: held)
                         }
                     )
@@ -552,6 +430,24 @@ struct MaskingPanelView: View {
                 }
             }
         }
+    }
+
+    private func componentOpMenu(_ title: String, op: String, maskIndex: UInt32) -> some View {
+        Menu {
+            Button("Brush") { model.addMaskComponent(maskIndex: maskIndex, op: op, kind: "brush") }
+            Button("Linear Gradient") { model.addMaskComponent(maskIndex: maskIndex, op: op, kind: "linear") }
+            Button("Radial Gradient") { model.addMaskComponent(maskIndex: maskIndex, op: op, kind: "radial") }
+            Divider()
+            Button("AI Subject") { model.addAIMaskComponent(maskIndex: maskIndex, op: op, kind: "subject") }
+            Button("AI Sky") { model.addAIMaskComponent(maskIndex: maskIndex, op: op, kind: "sky") }
+        } label: {
+            Text(title)
+                .font(.system(size: 10, weight: .semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+                .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 5))
+        }
+        .buttonStyle(.plain)
     }
 
     private func aiButton(_ title: String, icon: String, kind: String, packId: String) -> some View {
@@ -673,8 +569,6 @@ struct HistoryPanelView: View {
         }
     }
 }
-
-// MARK: - Shared Section Box & Helper
 
 private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
     VStack(alignment: .leading, spacing: 7) {

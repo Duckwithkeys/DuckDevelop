@@ -1146,10 +1146,128 @@ impl Editor {
         feather: f32,
         erase: bool,
     ) -> Result<ExtendedState> {
+        self.add_component_brush_stroke(key, index, None, points_xy, radius, feather, erase)
+    }
+
+    pub fn add_component_brush_stroke(
+        &self,
+        key: u64,
+        mask_index: u32,
+        comp_index: Option<u32>,
+        points_xy: Vec<f32>,
+        radius: f32,
+        feather: f32,
+        erase: bool,
+    ) -> Result<ExtendedState> {
         self.edit(key, false, |_photo, recipe| {
             mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(index as usize) {
-                    extended::append_brush_stroke(m, &points_xy, radius, feather, erase);
+                if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                    extended::append_brush_stroke_to_component(
+                        m,
+                        comp_index.map(|i| i as usize),
+                        &points_xy,
+                        radius,
+                        feather,
+                        erase,
+                    );
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn add_mask_component(
+        &self,
+        key: u64,
+        mask_index: u32,
+        op: String,
+        kind: String,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        feather: f32,
+    ) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                    let comp = extended::make_component(&op, &kind, x0, y0, x1, y1, radius, feather)?;
+                    m.components.push(comp);
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn add_ai_mask_component(
+        &self,
+        key: u64,
+        mask_index: u32,
+        op: String,
+        kind: String,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    ) -> Result<ExtendedState> {
+        let (bitmap_id, bw, bh) = ai_models::generate_mask_bitmap(&kind, &rgba, width, height)
+            .map_err(|message| EditorError::Library {
+                kind: Kind::Other,
+                message,
+            })?;
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                    let mut group = extended::make_bitmap_mask_group(String::new(), bitmap_id, bw, bh);
+                    if let Some(mut comp) = group.components.pop() {
+                        comp.op = extended::parse_mask_op(&op);
+                        m.components.push(comp);
+                    }
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn update_component_geometry(
+        &self,
+        key: u64,
+        mask_index: u32,
+        comp_index: u32,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        feather: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                    extended::update_component_geometry(m, comp_index as usize, x0, y0, x1, y1, feather);
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn remove_mask_component(
+        &self,
+        key: u64,
+        mask_index: u32,
+        comp_index: u32,
+    ) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                    let i = comp_index as usize;
+                    if i < m.components.len() {
+                        m.components.remove(i);
+                    }
                 }
                 Ok(())
             })

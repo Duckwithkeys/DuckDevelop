@@ -1556,6 +1556,7 @@ dependencies = [
  "anyhow",
  "rawmakase-cancel",
  "rawmakase-decode",
+ "rawmakase-denoise",
  "rawmakase-editing",
  "rawmakase-engine",
  "rawmakase-export",

@@ -315,8 +315,7 @@ struct DuckDevelopView: View {
                     let canPan = model.zoomScale > 1.01
                         && !model.isWBEyedropperActive
                         && model.activeTab != .crop
-                        && model.activeTab != .spots
-                        && model.activeTab != .redEye
+                        && model.activeTab != .masks
 
                     Image(nsImage: img)
                         .resizable()
@@ -465,10 +464,6 @@ struct DuckDevelopView: View {
                         EditsPanelView(model: model)
                     case .crop:
                         CropPanelView(model: model)
-                    case .spots:
-                        SpotRemovalPanelView(model: model)
-                    case .redEye:
-                        RedEyePanelView(model: model)
                     case .masks:
                         MaskingPanelView(model: model)
                     case .history:

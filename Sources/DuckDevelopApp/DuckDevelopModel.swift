@@ -21,8 +21,6 @@ import UniformTypeIdentifiers
 enum DevelopInspectorTab: String, CaseIterable, Identifiable {
     case edits = "Edits"
     case crop = "Crop"
-    case spots = "Spots"
-    case redEye = "Red-Eye"
     case masks = "Masks"
     case history = "History"
 
@@ -32,8 +30,6 @@ enum DevelopInspectorTab: String, CaseIterable, Identifiable {
         switch self {
         case .edits: return "slider.horizontal.3"
         case .crop: return "crop"
-        case .spots: return "bandage"
-        case .redEye: return "eye.slash"
         case .masks: return "circle.lefthalf.filled"
         case .history: return "clock.arrow.circlepath"
         }
@@ -303,7 +299,10 @@ final class DuckDevelopModel: ObservableObject {
 
     // Mask overlay & brush state
     @Published var showMaskOverlay = true
-    @Published var maskBrushRadius: Float = 0.06
+    @Published var isEditingMaskSlider = false
+    @Published var selectedMaskComponentIndex: UInt32?
+    @Published var maskBrushRadius: Float = 0.05
+    @Published var maskBrushFeather: Float = 0.5
     @Published var maskBrushErase = false
 
     // Photo & Render State
@@ -976,18 +975,102 @@ final class DuckDevelopModel: ObservableObject {
         }
     }
 
+    func addMaskComponent(maskIndex: UInt32, op: String, kind: String) {
+        guard let editor, let key = currentKey else { return }
+        let (x0, y0, x1, y1): (Float, Float, Float, Float)
+        switch kind {
+        case "linear": (x0, y0, x1, y1) = (0.5, 0.2, 0.5, 0.7)
+        case "radial": (x0, y0, x1, y1) = (0.5, 0.5, 0.78, 0.78)
+        case "luminance": (x0, y0, x1, y1) = (0.5, 0.0, 1.0, 1.0)
+        default: (x0, y0, x1, y1) = (0.5, 0.5, 0.5, 0.5)
+        }
+        if let ext = try? editor.addMaskComponent(
+            key: key,
+            maskIndex: maskIndex,
+            op: op,
+            kind: kind,
+            x0: x0, y0: y0, x1: x1, y1: y1,
+            radius: maskBrushRadius,
+            feather: maskBrushFeather
+        ) {
+            extended = ext
+            selectedMaskIndex = maskIndex
+            if let mask = ext.masks.first(where: { $0.index == maskIndex }) {
+                selectedMaskComponentIndex = mask.components.last?.index
+            }
+            showMaskOverlay = true
+            refreshHistoryAndState(label: "\(op) \(kind.capitalized) to Mask")
+        }
+    }
+
+    func addAIMaskComponent(maskIndex: UInt32, op: String, kind: String) {
+        refreshModelStatuses()
+        let packId = (kind == "sky") ? "sky" : "subject"
+        guard let pack = modelPack(id: packId) else { return }
+        if !pack.installed {
+            pendingModelDownloadPrompt = packId
+            return
+        }
+        guard let editor, let key = currentKey, let rgba = latestFrameRGBA else { return }
+        let w = latestFrameWidth, h = latestFrameHeight
+        isGeneratingAIMask = true
+        statusBanner = "\(op)ing \(kind)..."
+        Task.detached(priority: .userInitiated) {
+            do {
+                let ext = try editor.addAiMaskComponent(key: key, maskIndex: maskIndex, op: op, kind: kind, rgba: rgba, width: w, height: h)
+                await MainActor.run { [weak self] in
+                    self?.isGeneratingAIMask = false
+                    self?.extended = ext
+                    self?.selectedMaskIndex = maskIndex
+                    if let m = ext.masks.first(where: { $0.index == maskIndex }) {
+                        self?.selectedMaskComponentIndex = m.components.last?.index
+                    }
+                    self?.showMaskOverlay = true
+                    self?.statusBanner = nil
+                    self?.refreshHistoryAndState(label: "\(op) AI \(kind.capitalized)")
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.isGeneratingAIMask = false
+                    self?.statusBanner = "AI Mask failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func updateComponentGeometry(maskIndex: UInt32, compIndex: UInt32, x0: Float, y0: Float, x1: Float, y1: Float, feather: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.updateComponentGeometry(key: key, maskIndex: maskIndex, compIndex: compIndex, x0: x0, y0: y0, x1: x1, y1: y1, feather: feather, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Adjusted Mask") }
+        }
+    }
+
+    func removeMaskComponent(maskIndex: UInt32, compIndex: UInt32) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.removeMaskComponent(key: key, maskIndex: maskIndex, compIndex: compIndex) {
+            extended = ext
+            if let m = ext.masks.first(where: { $0.index == maskIndex }) {
+                selectedMaskComponentIndex = m.components.last?.index
+            }
+            refreshHistoryAndState(label: "Removed Mask Component")
+        }
+    }
+
     func addMaskBrushStroke(index: UInt32, pointsXY: [Float]) {
         guard let editor, let key = currentKey else { return }
-        if let ext = try? editor.addMaskBrushStroke(
+        if let ext = try? editor.addComponentBrushStroke(
             key: key,
-            index: index,
+            maskIndex: index,
+            compIndex: selectedMaskComponentIndex,
             pointsXy: pointsXY,
             radius: maskBrushRadius,
-            feather: 0.5,
+            feather: maskBrushFeather,
             erase: maskBrushErase
         ) {
             extended = ext
-            refreshHistoryAndState(label: maskBrushErase ? "Erased Mask Brush" : "Painted Mask Brush")
+            showMaskOverlay = true
+            refreshHistoryAndState(label: "Painted Mask Brush")
         }
     }
 
@@ -1235,6 +1318,8 @@ final class DuckDevelopModel: ObservableObject {
                     self?.isGeneratingAIMask = false
                     self?.extended = ext
                     self?.selectedMaskIndex = ext.masks.last?.index
+                    self?.selectedMaskComponentIndex = ext.masks.last?.components.first?.index
+                    self?.showMaskOverlay = true
                     self?.statusBanner = nil
                     self?.refreshHistoryAndState(label: "AI Mask: \(kind.capitalized)")
                 }
@@ -1265,9 +1350,11 @@ final class DuckDevelopModel: ObservableObject {
             title = "Brush Mask"
             (x0, y0, x1, y1) = (0.5, 0.5, 0.5, 0.5)
         }
-        if let ext = try? editor.addShapeMask(key: key, kind: kind, name: title, x0: x0, y0: y0, x1: x1, y1: y1, radius: 0.08, feather: 0.5) {
+        if let ext = try? editor.addShapeMask(key: key, kind: kind, name: title, x0: x0, y0: y0, x1: x1, y1: y1, radius: maskBrushRadius, feather: maskBrushFeather) {
             extended = ext
             selectedMaskIndex = ext.masks.last?.index
+            selectedMaskComponentIndex = ext.masks.last?.components.first?.index
+            showMaskOverlay = true
             refreshHistoryAndState(label: "Added \(title)")
         }
     }
@@ -1281,6 +1368,9 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     func updateMaskAdjust(index: UInt32, adjust: MaskLocalAdjust, held: Bool) {
+        // Auto-hide red ruby overlay the moment you start adjusting sliders (just like RAWmakase / Lightroom!)
+        showMaskOverlay = false
+        isEditingMaskSlider = held
         guard let editor, let key = currentKey else { return }
         if let ext = try? editor.updateMaskAdjust(key: key, index: index, adjust: adjust, held: held) {
             extended = ext
