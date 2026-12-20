@@ -20,3 +20,4 @@ target/
 **/target/
 Sources/RawmakaseBinding/
 build/RawmakaseFFI.xcframework/
+Sources/DuckDevelopBinding/

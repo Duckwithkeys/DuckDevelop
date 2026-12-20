@@ -1,0 +1,30 @@
+[package]
+name = "duckdevelop-ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+description = "UniFFI Rust bridge exposing RAWmakase's core engine to DuckDevelop's SwiftUI macOS app"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["staticlib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+rawmakase-core = { path = "../vendor/rawmakase/crates/rawmakase-core", features = ["gpu-metal"] }
+uniffi = "0.33"
+
+[profile.dev]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
