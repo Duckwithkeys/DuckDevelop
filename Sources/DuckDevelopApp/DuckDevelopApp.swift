@@ -52,6 +52,26 @@ struct DuckDevelopApp: App {
                     model.selectNextPhoto()
                 }
                 .keyboardShortcut(.rightArrow, modifiers: [])
+
+                Divider()
+
+                Button("Zoom In") {
+                    model.zoomScale = min(16.0, model.zoomScale * 1.35)
+                }
+                .keyboardShortcut("=", modifiers: .command)
+
+                Button("Zoom Out") {
+                    let next = max(1.0, model.zoomScale / 1.35)
+                    model.zoomScale = next
+                    if next <= 1.01 { model.panOffset = .zero }
+                }
+                .keyboardShortcut("-", modifiers: .command)
+
+                Button("Zoom to Fit") {
+                    model.zoomScale = 1.0
+                    model.panOffset = .zero
+                }
+                .keyboardShortcut("0", modifiers: .command)
             }
             CommandGroup(replacing: .undoRedo) {
                 Button("Undo") { model.undo() }

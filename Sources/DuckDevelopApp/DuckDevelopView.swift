@@ -16,6 +16,9 @@ import SwiftUI
 struct DuckDevelopView: View {
     @ObservedObject var model: DuckDevelopModel
 
+    @State private var pinchStartZoom: CGFloat?
+    @State private var panStartOffset: CGSize?
+
     var body: some View {
         ZStack {
             Color(nsColor: .windowBackgroundColor)
@@ -298,16 +301,53 @@ struct DuckDevelopView: View {
             ZStack {
                 if let img = model.previewImage {
                     let imgRect = fittedRect(for: img.size, inside: availRect, zoom: model.zoomScale, pan: model.panOffset)
+                    let canPan = model.zoomScale > 1.01
+                        && !model.isWBEyedropperActive
+                        && model.activeTab != .crop
+                        && model.activeTab != .spots
+                        && model.activeTab != .redEye
 
                     Image(nsImage: img)
                         .resizable()
                         .interpolation(model.zoomScale >= 4 ? .none : .high)
                         .frame(width: imgRect.width, height: imgRect.height)
                         .position(x: imgRect.midX, y: imgRect.midY)
+                        .onTapGesture(count: 2) {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                if model.zoomScale > 1.05 {
+                                    model.zoomScale = 1.0
+                                    model.panOffset = .zero
+                                } else {
+                                    model.zoomScale = 3.0
+                                }
+                            }
+                        }
                         .gesture(
+                            DragGesture(minimumDistance: 2)
+                                .onChanged { val in
+                                    guard canPan else { return }
+                                    if panStartOffset == nil { panStartOffset = model.panOffset }
+                                    let base = panStartOffset ?? .zero
+                                    model.panOffset = CGSize(
+                                        width: base.width + val.translation.width,
+                                        height: base.height + val.translation.height
+                                    )
+                                }
+                                .onEnded { _ in
+                                    panStartOffset = nil
+                                }
+                        )
+                        .simultaneousGesture(
                             MagnificationGesture()
                                 .onChanged { val in
-                                    model.zoomScale = min(16.0, max(1.0, val))
+                                    if pinchStartZoom == nil { pinchStartZoom = model.zoomScale }
+                                    let base = pinchStartZoom ?? 1.0
+                                    let next = min(16.0, max(1.0, base * val))
+                                    model.zoomScale = next
+                                    if next <= 1.01 { model.panOffset = .zero }
+                                }
+                                .onEnded { _ in
+                                    pinchStartZoom = nil
                                 }
                         )
 
