@@ -1,0 +1,22 @@
+# macOS
+.DS_Store
+
+# Xcode & SwiftPM
+.build/
+.swiftpm/
+build/
+DerivedData/
+*.xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Rust & UniFFI generated artifacts
+target/
+**/target/
+Sources/RawmakaseBinding/
+build/RawmakaseFFI.xcframework/
