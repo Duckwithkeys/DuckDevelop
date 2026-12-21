@@ -668,7 +668,7 @@ struct DuckDevelopView: View {
                             Button {
                                 model.selectFilmstripIndex(idx)
                             } label: {
-                                ZStack(alignment: .bottomTrailing) {
+                                ZStack {
                                     if let thumb = item.thumbnail {
                                         Image(nsImage: thumb)
                                             .resizable()
@@ -681,6 +681,22 @@ struct DuckDevelopView: View {
                                             .frame(width: 58, height: 58)
                                             .overlay(ProgressView().controlSize(.mini))
                                     }
+
+                                    let hasEdit = (item.source.recipeSidecarURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
+                                        || (isCurrent && (model.history?.unsaved ?? false))
+                                    if hasEdit {
+                                        Circle()
+                                            .fill(Color(red: 1.0, green: 0.72, blue: 0.22))
+                                            .frame(width: 16, height: 16)
+                                            .overlay(
+                                                Image(systemName: "wand.and.stars")
+                                                    .font(.system(size: 8.5, weight: .bold))
+                                                    .foregroundStyle(.white)
+                                            )
+                                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                                            .padding(3)
+                                    }
+
                                     if item.source.rawURL != nil {
                                         Text("RAW")
                                             .font(.system(size: 7, weight: .bold))
@@ -688,6 +704,7 @@ struct DuckDevelopView: View {
                                             .padding(.vertical, 1)
                                             .background(Color.blue.opacity(0.85), in: RoundedRectangle(cornerRadius: 3))
                                             .foregroundStyle(.white)
+                                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                                             .padding(3)
                                     } else if item.source.jpegURL != nil {
                                         Text(item.source.renderedLabel)
@@ -696,6 +713,7 @@ struct DuckDevelopView: View {
                                             .padding(.vertical, 1)
                                             .background(Color.green.opacity(0.85), in: RoundedRectangle(cornerRadius: 3))
                                             .foregroundStyle(.white)
+                                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                                             .padding(3)
                                     }
                                 }
