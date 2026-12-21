@@ -90,6 +90,10 @@ struct DuckDevelopView: View {
         .onExitCommand {
             if model.isWBEyedropperActive {
                 model.isWBEyedropperActive = false
+            } else if model.isPointColorPickerActive {
+                model.isPointColorPickerActive = false
+            } else if model.isMixerTATActive {
+                model.isMixerTATActive = false
             } else if model.activeTab == .crop {
                 model.cancelCropAndReturn()
             }

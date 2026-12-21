@@ -570,10 +570,15 @@ struct EditsPanelView: View {
                                 } label: {
                                     Image(systemName: "arrow.up.and.down.circle")
                                         .font(.system(size: 13, weight: .medium))
-                                        .foregroundStyle(model.isMixerTATActive ? Color.accentColor : Color.secondary)
+                                        .foregroundStyle(model.isMixerTATActive ? .white : .secondary)
+                                        .frame(width: 24, height: 22)
+                                        .background(
+                                            model.isMixerTATActive ? Color.accentColor : Color.white.opacity(0.06),
+                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        )
                                 }
                                 .buttonStyle(.plain)
-                                .help("Targeted Adjustment: click & drag up/down on any color in the photo")
+                                .help("Targeted Adjustment: click & drag up/down on any color in the photo (hold ⌥/⇧ for fine control, Esc to exit)")
 
                                 Picker("HSL Mode", selection: Binding(
                                     get: { hslMode },
