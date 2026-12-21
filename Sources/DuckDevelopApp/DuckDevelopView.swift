@@ -263,7 +263,8 @@ struct DuckDevelopView: View {
                     flagsAndStarsBar
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 5)
+            .padding(.trailing, 5)
             .frame(height: 42)
             .duckGlassCapsule(interactive: true)
 
@@ -397,17 +398,16 @@ struct DuckDevelopView: View {
                             .font(.system(size: 13, weight: .semibold))
                             .fixedSize()
                             .padding(.horizontal, 16)
-                            .frame(height: 30)
+                            .frame(height: 32)
                             .background(DuckTheme.rawBadgeFill, in: Capsule())
                             .foregroundStyle(.white)
                     }
                     .buttonStyle(.plain)
                     .disabled(model.isExporting)
                     .help("Export Developed Photo (⇧⌘E)")
-                    .padding(.leading, 4)
+                    .padding(.leading, 2)
                 }
-                .padding(.leading, 8)
-                .padding(.trailing, 6)
+                .padding(.horizontal, 5)
                 .frame(height: 42)
                 .duckGlassCapsule(interactive: true)
             }
@@ -756,23 +756,7 @@ struct DuckDevelopView: View {
 
     private var inspectorPanel: some View {
         VStack(spacing: 0) {
-            // Pinned Inspector Section Header (exact match to DuckSort continuous sidebar)
-            HStack(spacing: 6) {
-                Image(systemName: model.activeTab.icon)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-                Text(model.activeTab.rawValue.uppercased())
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .tracking(0.6)
-                Spacer()
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-
-            Divider()
-
-            // Scrollable Tab Content (strictly clipped inside the sidebar)
+            // Scrollable Tab Content (active tab is already highlighted in the toolbar above)
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if model.showScopeHUD {
@@ -858,9 +842,9 @@ struct DuckDevelopView: View {
                                             .padding(3)
                                     }
                                 }
-                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                                         .strokeBorder(isCurrent ? Color.accentColor : Color.white.opacity(0.15), lineWidth: isCurrent ? 2.5 : 1)
                                 )
                             }
@@ -1075,15 +1059,15 @@ struct ToolbarHoverButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .frame(width: 32, height: 32)
+            .frame(width: 34, height: 32)
             .background(
-                Circle().fill(
+                Capsule().fill(
                     configuration.isPressed
                         ? Color.white.opacity(0.22)
-                        : (isHovered ? Color.white.opacity(0.14) : (isSelected ? Color.accentColor.opacity(0.18) : Color.clear))
+                        : (isHovered ? Color.white.opacity(0.14) : (isSelected ? Color.accentColor.opacity(0.22) : Color.clear))
                 )
             )
-            .contentShape(Circle())
+            .contentShape(Capsule())
             .onHover { isHovered = $0 }
     }
 }
@@ -1096,12 +1080,13 @@ struct DuckSortFlagButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .foregroundStyle(isActive ? activeColor : (isHovered ? Color.accentColor : Color.secondary))
-            .frame(width: 24, height: 24)
-            .background(Color.white.opacity(configuration.isPressed ? 0.14 : 0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .frame(width: 28, height: 28)
+            .background(Color.white.opacity(configuration.isPressed ? 0.16 : 0.07), in: Capsule())
             .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                Capsule()
                     .stroke(Color.white.opacity(0.12), lineWidth: 1)
             )
+            .contentShape(Capsule())
             .onHover { isHovered = $0 }
     }
 }
