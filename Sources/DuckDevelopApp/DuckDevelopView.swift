@@ -173,7 +173,8 @@ struct DuckDevelopView: View {
                 keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
                     // Never hijack arrow keys while typing in a text field/editor
                     if event.window?.firstResponder is NSText { return event }
-                    let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                    // Arrow keys include .numericPad / .function flags on macOS — only ignore real shortcut modifiers
+                    let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
                     guard mods.isEmpty, model.filmstrip.count > 1 else { return event }
                     switch event.keyCode {
                     case 123: // Left arrow
