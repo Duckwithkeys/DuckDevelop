@@ -2523,7 +2523,11 @@ final class DuckDevelopModel: ObservableObject {
                         await MainActor.run { [weak self] in
                             self?.statusBanner = "Upscaling \(superRes.rawValue) with Real-ESRGAN..."
                         }
-                        cg = try await SuperResolutionService.upscale(image: cg, mode: superRes)
+                        cg = try await SuperResolutionService.upscale(image: cg, mode: superRes) { done, total in
+                            Task { @MainActor [weak self] in
+                                self?.statusBanner = "Upscaling \(superRes.rawValue) with Real-ESRGAN (\(done)/\(total) tiles)..."
+                            }
+                        }
                     }
                     finalW = cg.width
                     finalH = cg.height

@@ -376,7 +376,11 @@ enum DebandFilter {
 // MARK: - Tiled Core ML Super Resolution (Real-ESRGAN x4 -> 2× or 4×)
 
 enum SuperResolutionService {
-    static func upscale(image: CGImage, mode: SuperResolutionMode) async throws -> CGImage {
+    static func upscale(
+        image: CGImage,
+        mode: SuperResolutionMode,
+        onProgress: (@Sendable (Int, Int) -> Void)? = nil
+    ) async throws -> CGImage {
         guard mode != .off else { return image }
         let compiledURL = try await AIModelManager.ensureCompiled(.superResolution)
 
@@ -396,67 +400,74 @@ enum SuperResolutionService {
             let tileInH = inDesc.value.imageConstraint?.pixelsHigh ?? 512
             let inputName = inDesc.key
 
-            // Run a single tile if image fits, else overlap-tile across the full frame
             let srcW = image.width
             let srcH = image.height
-            let targetScale = 4 // Real-ESRGAN x4 native scale
-            let x4W = srcW * targetScale
-            let x4H = srcH * targetScale
+            let modelScale = 4 // Real-ESRGAN x4 native scale
+            let outScale = mode.scale // 2 or 4
+            let outW = srcW * outScale
+            let outH = srcH * outScale
 
+            // Allocate directly at target resolution (2× = 4× less RAM and safely within 16K limits!)
             guard let canvas = CGContext(
-                data: nil, width: x4W, height: x4H,
+                data: nil, width: outW, height: outH,
                 bitsPerComponent: 8, bytesPerRow: 0,
                 space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else { return image }
+            ) else {
+                throw NSError(domain: "SuperResolutionService", code: -2, userInfo: [
+                    NSLocalizedDescriptionKey: "Could not allocate \(outW)×\(outH) output buffer for Super Resolution."
+                ])
+            }
+            canvas.interpolationQuality = .high
 
             let xRanges = DevelopMath.tileRanges(length: srcW, tileSize: tileInW, overlap: min(24, tileInW / 8))
             let yRanges = DevelopMath.tileRanges(length: srcH, tileSize: tileInH, overlap: min(24, tileInH / 8))
+            let totalTiles = xRanges.count * yRanges.count
+            let ciCtx = CIContext(options: [.useSoftwareRenderer: false])
+            var doneTiles = 0
 
             for yr in yRanges {
                 for xr in xRanges {
-                    let cropRect = CGRect(x: xr.lowerBound, y: yr.lowerBound, width: xr.count, height: yr.count)
-                    guard let tile = image.cropping(to: cropRect) else { continue }
-                    // Pad partial edge tiles at 1:1 scale (never stretch!) so Real-ESRGAN keeps true aspect ratio
-                    guard let paddedBuf = makeUnstretchedPixelBuffer(from: tile, width: tileInW, height: tileInH) else { continue }
-                    let provider = try MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(pixelBuffer: paddedBuf)])
-                    let output = try model.prediction(from: provider)
-                    guard let outBuf = output.featureValue(for: outName)?.imageBufferValue,
-                          let outTile = cgImage(from: outBuf) else { continue }
+                    try autoreleasepool {
+                        let cropRect = CGRect(x: xr.lowerBound, y: yr.lowerBound, width: xr.count, height: yr.count)
+                        guard let tile = image.cropping(to: cropRect),
+                              let paddedBuf = makeUnstretchedPixelBuffer(from: tile, width: tileInW, height: tileInH) else {
+                            return
+                        }
+                        let provider = try MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(pixelBuffer: paddedBuf)])
+                        let output = try model.prediction(from: provider)
+                        guard let outBuf = output.featureValue(for: outName)?.imageBufferValue else { return }
 
-                    let validOutW = xr.count * targetScale
-                    let validOutH = yr.count * targetScale
-                    let validCrop = CGRect(x: 0, y: 0, width: min(validOutW, outTile.width), height: min(validOutH, outTile.height))
-                    guard let trimmed = outTile.cropping(to: validCrop) else { continue }
+                        let ci = CIImage(cvPixelBuffer: outBuf)
+                        guard let outTile = ciCtx.createCGImage(ci, from: ci.extent) else { return }
 
-                    // CoreGraphics origin is bottom-left
-                    let destY = x4H - (yr.lowerBound * targetScale + trimmed.height)
-                    canvas.draw(trimmed, in: CGRect(
-                        x: xr.lowerBound * targetScale,
-                        y: destY,
-                        width: trimmed.width,
-                        height: trimmed.height
-                    ))
+                        let validModelW = min(xr.count * modelScale, outTile.width)
+                        let validModelH = min(yr.count * modelScale, outTile.height)
+                        let validCrop = CGRect(x: 0, y: 0, width: validModelW, height: validModelH)
+                        guard let trimmed = outTile.cropping(to: validCrop) else { return }
+
+                        // Draw directly at target 2× (supersampled) or 4× scale into canvas!
+                        let destW = xr.count * outScale
+                        let destH = yr.count * outScale
+                        let destY = outH - (yr.lowerBound * outScale + destH)
+                        canvas.draw(trimmed, in: CGRect(
+                            x: xr.lowerBound * outScale,
+                            y: destY,
+                            width: destW,
+                            height: destH
+                        ))
+                    }
+                    doneTiles += 1
+                    onProgress?(doneTiles, totalTiles)
                 }
             }
 
-            guard let fullX4 = canvas.makeImage() else { return image }
-            if mode == .x4 { return fullX4 }
-
-            // 2× mode: supersampled 4× → crisp Lanczos downsample to 2×
-            let outW = srcW * 2
-            let outH = srcH * 2
-            let ci = CIImage(cgImage: fullX4)
-            let filter = CIFilter(name: "CILanczosScaleTransform")!
-            filter.setValue(ci, forKey: kCIInputImageKey)
-            filter.setValue(0.5, forKey: kCIInputScaleKey)
-            filter.setValue(1.0, forKey: kCIInputAspectRatioKey)
-            let ciCtx = CIContext(options: [.useSoftwareRenderer: false])
-            if let scaled = filter.outputImage,
-               let out2x = ciCtx.createCGImage(scaled, from: CGRect(x: 0, y: 0, width: outW, height: outH)) {
-                return out2x
+            guard let result = canvas.makeImage() else {
+                throw NSError(domain: "SuperResolutionService", code: -3, userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to finalize \(outW)×\(outH) upscaled image."
+                ])
             }
-            return fullX4
+            return result
         }.value
     }
 }
