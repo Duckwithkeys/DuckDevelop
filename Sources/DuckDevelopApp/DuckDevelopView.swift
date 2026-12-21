@@ -350,6 +350,26 @@ struct DuckDevelopView: View {
             if model.pairedSource != nil {
                 HStack(spacing: 8) {
                     HStack(spacing: 2) {
+                        Button {
+                            model.applyAutoTone()
+                            if !model.showInspector {
+                                withAnimation(panelAnimation) {
+                                    model.showInspector = true
+                                    model.enterTab(.edits)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "wand.and.stars")
+                                .font(.system(size: 15, weight: .medium))
+                        }
+                        .buttonStyle(ToolbarHoverButtonStyle())
+                        .help("Auto Enhance Tone")
+                        .accessibilityLabel("Auto Enhance")
+
+                        Divider()
+                            .frame(height: 16)
+                            .padding(.horizontal, 2)
+
                         ForEach(DevelopInspectorTab.allCases) { tab in
                             let isSelected = model.activeTab == tab && model.showInspector
                             Button {
