@@ -30,8 +30,13 @@ let package = Package(
         ),
         .testTarget(
             name: "DuckDevelopTests",
-            dependencies: ["DuckDevelopCore"],
-            path: "Tests/DuckDevelopTests"
+            dependencies: ["DuckDevelopCore", "DuckDevelopBinding"],
+            path: "Tests/DuckDevelopTests",
+            linkerSettings: [
+                .linkedFramework("CoreML"),
+                .linkedFramework("Metal"),
+                .linkedFramework("MetalKit"),
+            ]
         ),
     ]
 )

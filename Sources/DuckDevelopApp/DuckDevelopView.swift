@@ -11,6 +11,7 @@
 //
 
 import DuckDevelopBinding
+import DuckDevelopCore
 import SwiftUI
 
 struct DuckDevelopView: View {
@@ -20,6 +21,7 @@ struct DuckDevelopView: View {
     @State private var scrollMonitor: Any?
     @State private var keyMonitor: Any?
     @State private var magnifyMonitor: Any?
+    @State private var isFullScreen = false
     @State private var hoveredStar: Int? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -32,7 +34,7 @@ struct DuckDevelopView: View {
             // Full-width Top Toolbar Backing with Floating Liquid Glass Capsules
             // (icons stay stationary above the sidebar when toggling the inspector!)
             liquidGlassToolbar
-                .padding(.leading, 88) // room for centered macOS traffic lights
+                .padding(.leading, isFullScreen ? 14 : 88) // room for centered macOS traffic lights when windowed
                 .padding(.trailing, 14)
                 .frame(height: 52)
                 .frame(maxWidth: .infinity)
@@ -111,8 +113,16 @@ struct DuckDevelopView: View {
             .animation(panelAnimation, value: model.showInspector)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .ignoresSafeArea(edges: .top)
+        .ignoresSafeArea(edges: isFullScreen ? [] : .top)
         .frame(minWidth: 1120, minHeight: 700)
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { _ in
+            isFullScreen = true
+            NSApp.keyWindow?.toolbar?.isVisible = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
+            isFullScreen = false
+            NSApp.keyWindow?.toolbar?.isVisible = true
+        }
         .onExitCommand {
             if model.isWBEyedropperActive {
                 model.isWBEyedropperActive = false
@@ -301,16 +311,18 @@ struct DuckDevelopView: View {
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
-                        Slider(
+                        NonMovableZoomSlider(
                             value: Binding(
                                 get: { log2(Double(model.zoomScale)) },
-                                set: { model.zoomScale = CGFloat(pow(2.0, $0)) }
+                                set: { nextLog in
+                                    let next = CGFloat(pow(2.0, nextLog))
+                                    model.zoomScale = next
+                                    if next <= 1.01 { model.panOffset = .zero }
+                                }
                             ),
-                            in: -1...4
+                            range: -1...4
                         )
-                        .frame(width: 88)
-                        .controlSize(.small)
-                        .background(NoWindowDragBackground())
+                        .frame(width: 96, height: 22)
                         .accessibilityLabel("Zoom")
                         .accessibilityValue("\(Int((model.zoomScale * 100).rounded())) percent")
                         Image(systemName: "plus")
@@ -566,7 +578,7 @@ struct DuckDevelopView: View {
             let bottomInset: CGFloat = model.filmstrip.count > 1 ? 96 : 16
             let availRect = CGRect(x: 0, y: 8, width: availWidth, height: max(1, geo.size.height - bottomInset))
 
-            ZStack {
+            ZStack(alignment: .topLeading) {
                 if let img = model.previewImage {
                     let imgRect = fittedRect(for: img.size, inside: availRect, zoom: model.zoomScale, pan: model.panOffset)
                     let canPan = model.zoomScale > 1.01
@@ -574,7 +586,7 @@ struct DuckDevelopView: View {
                         && !model.isPointColorPickerActive
                         && !model.isColorRangePickerActive
                         && !model.isMixerTATActive
-                        && !(model.showInspector && (model.activeTab == .crop || model.activeTab == .masks))
+                        && !(model.showInspector && (model.activeTab == .crop || model.activeTab == .masks || model.activeTab == .repair))
 
                     Group {
                         if let buf = model.previewBuffer {
@@ -595,7 +607,7 @@ struct DuckDevelopView: View {
                         && !model.isPointColorPickerActive
                         && !model.isColorRangePickerActive
                         && !model.isMixerTATActive
-                        && !(model.showInspector && (model.activeTab == .crop || model.activeTab == .masks))
+                        && !(model.showInspector && (model.activeTab == .crop || model.activeTab == .masks || model.activeTab == .repair))
                     if allowCanvasGestures {
                         Color.clear
                             .contentShape(Rectangle())
@@ -734,6 +746,12 @@ struct DuckDevelopView: View {
                         .onChange(of: model.panOffset) { _, _ in
                             model.updateViewportRegion(availRect: availRect, imgRect: imgRect)
                         }
+
+                    // Interactive Repair / Clone painting overlay when Repair tab is active
+                    // Strictly viewport-sized (geo.size) so hover, drag, cursor ring, and strokes share ONE exact coordinate space at any zoom!
+                    if model.showInspector && model.activeTab == .repair {
+                        RepairPaintingOverlay(model: model, viewportSize: geo.size, imageRect: imgRect)
+                    }
                 } else if model.isLoading {
                     VStack(spacing: 10) {
                         ProgressView().controlSize(.large)
@@ -741,11 +759,13 @@ struct DuckDevelopView: View {
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     }
+                    .frame(width: geo.size.width, height: geo.size.height)
                 } else {
                     emptyWelcomeView
+                        .frame(width: geo.size.width, height: geo.size.height)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
         }
     }
 
@@ -819,6 +839,8 @@ struct DuckDevelopView: View {
                         CropPanelView(model: model)
                     case .masks:
                         MaskingPanelView(model: model)
+                    case .repair:
+                        RepairPanelView(model: model)
                     case .history:
                         HistoryPanelView(model: model)
                     }
@@ -959,6 +981,7 @@ struct DuckDevelopView: View {
 
 struct ExportOptionsSheet: View {
     @ObservedObject var model: DuckDevelopModel
+    @ObservedObject private var aiModels = AIModelManager.shared
     @Environment(\.dismiss) private var dismiss
 
     private func subtitle(for fmt: ExportFormat) -> String {
@@ -1044,6 +1067,64 @@ struct ExportOptionsSheet: View {
                 .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
+            // AI Super Resolution (Real-ESRGAN x4, on-demand Core ML download)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("SUPER RESOLUTION")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if let info = model.photoInfo, info.width > 0, info.height > 0 {
+                        let out = DevelopMath.superResolutionSize(
+                            width: Int(info.width),
+                            height: Int(info.height),
+                            mode: model.exportSuperRes
+                        )
+                        let mp = Int((Double(out.width) * Double(out.height) / 1_000_000.0).rounded())
+                        Text(model.exportSuperRes == .off
+                             ? "\(info.width) × \(info.height)"
+                             : "\(info.width) × \(info.height) → \(out.width) × \(out.height) (\(mp) MP)")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(model.exportSuperRes == .off ? Color.secondary : Color.accentColor)
+                    }
+                }
+                Picker("Super Resolution", selection: $model.exportSuperRes) {
+                    ForEach(SuperResolutionMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                if model.exportSuperRes != .off && !aiModels.isInstalled(.superResolution) {
+                    AIModelDownloadRow(pack: .superResolution)
+                }
+            }
+            .padding(12)
+            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            // Native Debanding (zero download)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("DEBANDING")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("Native • Zero Download")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                Picker("Debanding", selection: $model.exportDeband) {
+                    ForEach(DebandLevel.allCases) { level in
+                        Text(level.rawValue).tag(level)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+            .padding(12)
+            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
             Divider().opacity(0.3)
 
             HStack(spacing: 10) {
@@ -1070,6 +1151,7 @@ struct ExportOptionsSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
+                .disabled(model.exportSuperRes != .off && !aiModels.isInstalled(.superResolution))
             }
         }
         .padding(20)
@@ -1124,7 +1206,267 @@ struct ControlSliderRow: View {
     }
 }
 
+// MARK: - Interactive Repair / Clone Painting Overlay
+
+private struct RepairPaintingOverlay: View {
+    @ObservedObject var model: DuckDevelopModel
+    let viewportSize: CGSize
+    let imageRect: CGRect
+    @State private var hoverPoint: CGPoint? = nil
+    @State private var isDraggingStroke = false
+
+    private func toNormalized(_ viewportPt: CGPoint) -> CGPoint {
+        CGPoint(
+            x: min(1, max(0, (viewportPt.x - imageRect.minX) / max(1, imageRect.width))),
+            y: min(1, max(0, (viewportPt.y - imageRect.minY) / max(1, imageRect.height)))
+        )
+    }
+
+    private func toViewport(_ normPt: CGPoint) -> CGPoint {
+        CGPoint(
+            x: imageRect.minX + normPt.x * imageRect.width,
+            y: imageRect.minY + normPt.y * imageRect.height
+        )
+    }
+
+    var body: some View {
+        let brushDiameter = max(2, model.repairBrushRadius * min(imageRect.width, imageRect.height) * 2)
+        let r = brushDiameter / 2
+        ZStack(alignment: .topLeading) {
+            // Smooth continuous rounded strokes in viewport space
+            Canvas { ctx, _ in
+                let tint = model.repairMode == .aiRemove ? Color.red.opacity(0.45) : Color.cyan.opacity(0.42)
+                let style = StrokeStyle(lineWidth: brushDiameter, lineCap: .round, lineJoin: .round)
+                for stroke in model.repairStrokes where !stroke.isEmpty {
+                    let mapped = stroke.map(toViewport)
+                    if mapped.count == 1 {
+                        let p = mapped[0]
+                        ctx.fill(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: brushDiameter, height: brushDiameter)), with: .color(tint))
+                    } else {
+                        var path = Path()
+                        path.move(to: mapped[0])
+                        for p in mapped.dropFirst() { path.addLine(to: p) }
+                        ctx.stroke(path, with: .color(tint), style: style)
+                    }
+                }
+            }
+            .frame(width: viewportSize.width, height: viewportSize.height)
+            .allowsHitTesting(false)
+
+            // Live brush size cursor ring (+ Photoshop/Photomator-style live sampled texture preview for Clone Stamp!)
+            if let hp = hoverPoint {
+                let vp = toViewport(hp)
+                ZStack {
+                    if model.repairMode == .clone,
+                       let src = model.cloneSourcePoint,
+                       let img = model.previewImage {
+                        let sampleNorm: CGPoint = {
+                            if isDraggingStroke,
+                               let first = model.repairStrokes.first(where: { !$0.isEmpty })?.first {
+                                return CGPoint(
+                                    x: min(1, max(0, hp.x + (src.x - first.x))),
+                                    y: min(1, max(0, hp.y + (src.y - first.y)))
+                                )
+                            }
+                            return src
+                        }()
+                        let sampleVP = toViewport(sampleNorm)
+                        Image(nsImage: img)
+                            .resizable()
+                            .frame(width: imageRect.width, height: imageRect.height)
+                            .offset(
+                                x: (imageRect.midX - sampleVP.x),
+                                y: (imageRect.midY - sampleVP.y)
+                            )
+                            .frame(width: brushDiameter, height: brushDiameter)
+                            .clipShape(Circle())
+                            .opacity(Double(model.repairOpacity) * 0.72)
+                    }
+
+                    Circle()
+                        .stroke(Color.black.opacity(0.6), lineWidth: 2.5)
+                        .frame(width: brushDiameter, height: brushDiameter)
+                    Circle()
+                        .stroke(model.repairMode == .clone ? Color.cyan.opacity(0.95) : Color.white.opacity(0.95), lineWidth: 1.25)
+                        .frame(width: brushDiameter, height: brushDiameter)
+                }
+                .position(x: vp.x, y: vp.y)
+                .allowsHitTesting(false)
+
+                if model.repairMode == .clone && model.cloneSourcePoint == nil {
+                    Text("⌥-click to set source")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.75), in: Capsule())
+                        .position(x: vp.x, y: max(18, vp.y - brushDiameter / 2 - 16))
+                        .allowsHitTesting(false)
+                }
+            }
+
+            // Clone Stamp source crosshair ring (moves live with your stroke using aligned offset!)
+            if model.repairMode == .clone, let src = model.cloneSourcePoint {
+                let displaySrc: CGPoint = {
+                    if isDraggingStroke,
+                       let first = model.repairStrokes.first(where: { !$0.isEmpty })?.first,
+                       let cur = hoverPoint {
+                        return CGPoint(
+                            x: min(1, max(0, cur.x + (src.x - first.x))),
+                            y: min(1, max(0, cur.y + (src.y - first.y)))
+                        )
+                    }
+                    return src
+                }()
+                let sp = toViewport(displaySrc)
+                ZStack {
+                    Circle().stroke(Color.cyan, lineWidth: 2).frame(width: 24, height: 24)
+                    Rectangle().fill(Color.cyan).frame(width: 10, height: 1.5)
+                    Rectangle().fill(Color.cyan).frame(width: 1.5, height: 10)
+                }
+                .position(x: sp.x, y: sp.y)
+                .allowsHitTesting(false)
+            }
+
+            // Single viewport-sized hit layer — NEVER expands ZStack when zoomed in!
+            Color.clear
+                .contentShape(Rectangle())
+                .frame(width: viewportSize.width, height: viewportSize.height)
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let loc):
+                        guard imageRect.contains(loc) else {
+                            hoverPoint = nil
+                            return
+                        }
+                        hoverPoint = toNormalized(loc)
+                    case .ended:
+                        hoverPoint = nil
+                    }
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                        .onChanged { val in
+                            let pt = toNormalized(val.location)
+                            hoverPoint = pt
+                            if model.repairMode == .clone && NSEvent.modifierFlags.contains(.option) {
+                                model.cloneSourcePoint = pt
+                                return
+                            }
+                            // In Clone mode, require a source point before painting
+                            if model.repairMode == .clone && model.cloneSourcePoint == nil {
+                                return
+                            }
+                            if !isDraggingStroke {
+                                isDraggingStroke = true
+                                model.repairStrokes.append([pt])
+                            } else if !model.repairStrokes.isEmpty {
+                                let lastIdx = model.repairStrokes.count - 1
+                                if let last = model.repairStrokes[lastIdx].last, hypot(pt.x - last.x, pt.y - last.y) < 0.0005 {
+                                    return
+                                }
+                                model.repairStrokes[lastIdx].append(pt)
+                            }
+                        }
+                        .onEnded { _ in
+                            let wasDragging = isDraggingStroke
+                            isDraggingStroke = false
+                            // Live instant Clone Stamp preview on mouse-up!
+                            if wasDragging && model.repairMode == .clone && model.cloneSourcePoint != nil && model.hasRepairStrokes {
+                                model.applyRepairStroke()
+                            }
+                        }
+                )
+        }
+        .frame(width: viewportSize.width, height: viewportSize.height)
+        .clipped()
+    }
+}
+
 // MARK: - Block macOS Titlebar Window Dragging Under Interactive Toolbar Controls
+
+private struct NonMovableZoomSlider: NSViewRepresentable {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSSlider {
+        let slider = NonMovableSlider(
+            value: value,
+            minValue: range.lowerBound,
+            maxValue: range.upperBound,
+            target: context.coordinator,
+            action: #selector(Coordinator.valueChanged(_:))
+        )
+        slider.controlSize = .small
+        slider.isContinuous = true
+        slider.allowsTickMarkValuesOnly = false
+        return slider
+    }
+
+    func updateNSView(_ nsView: NSSlider, context: Context) {
+        context.coordinator.parent = self
+        if abs(nsView.doubleValue - value) > 0.001 {
+            nsView.doubleValue = value
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var parent: NonMovableZoomSlider
+        init(_ parent: NonMovableZoomSlider) { self.parent = parent }
+
+        @MainActor
+        @objc func valueChanged(_ sender: NSSlider) {
+            parent.value = sender.doubleValue
+        }
+    }
+
+    private final class NonMovableSlider: NSSlider {
+        private var hoverTrackingArea: NSTrackingArea?
+
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let existing = hoverTrackingArea {
+                removeTrackingArea(existing)
+            }
+            let area = NSTrackingArea(
+                rect: bounds.insetBy(dx: -8, dy: -6),
+                options: [.mouseEnteredAndExited, .activeAlways],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            hoverTrackingArea = area
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            super.mouseEntered(with: event)
+            window?.isMovable = false
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            super.mouseExited(with: event)
+            window?.isMovable = true
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            let win = self.window
+            win?.isMovable = false
+            super.mouseDown(with: event)
+            // Restore movability once drag ends (if cursor already left slider)
+            let pt = convert(win?.mouseLocationOutsideOfEventStream ?? .zero, from: nil)
+            if !bounds.insetBy(dx: -8, dy: -6).contains(pt) {
+                win?.isMovable = true
+            }
+        }
+    }
+}
 
 private struct NoWindowDragBackground: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {

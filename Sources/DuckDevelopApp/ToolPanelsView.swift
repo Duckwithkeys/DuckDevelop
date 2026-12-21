@@ -11,6 +11,7 @@
 //
 
 import DuckDevelopBinding
+import DuckDevelopCore
 import SwiftUI
 
 // MARK: - Crop Tab
@@ -562,6 +563,167 @@ struct MaskingPanelView: View {
         onChange: @escaping (Float, Bool) -> Void
     ) -> some View {
         FloatSliderRow(label: label, value: value, range: range, defaultValue: 0, format: fmt, onChange: onChange)
+    }
+}
+
+// MARK: - AI Repair & Clone Tab
+
+struct RepairPanelView: View {
+    @ObservedObject var model: DuckDevelopModel
+    @ObservedObject private var aiModels = AIModelManager.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            section("Repair Tool") {
+                Picker("Repair Mode", selection: $model.repairMode) {
+                    ForEach(RepairMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                if model.repairMode == .aiRemove {
+                    AIModelDownloadRow(pack: .lamaRepair)
+                    Text("Paint over any object, wire, or blemish on the photo, then click Apply AI Remove.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("⌥-click on the photo to set the source point (blue ring), then paint over the spot to clone.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    if let src = model.cloneSourcePoint {
+                        HStack {
+                            Image(systemName: "scope")
+                                .foregroundStyle(Color.cyan)
+                                .font(.system(size: 11))
+                            Text("Source: \(Int(src.x * 100))%, \(Int(src.y * 100))%")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Clear") {
+                                model.cloneSourcePoint = nil
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Brush Size").font(.system(size: 11))
+                        Spacer()
+                        let minDim = Double(min(model.photoInfo?.width ?? 1000, model.photoInfo?.height ?? 1000))
+                        let px = max(1, Int((Double(model.repairBrushRadius) * minDim * 2).rounded()))
+                        Text("\(px) px")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $model.repairBrushRadius, in: 0.001...0.10)
+                        .controlSize(.small)
+                }
+
+                if model.repairMode == .clone {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Feather").font(.system(size: 11))
+                            Spacer()
+                            Text("\(Int((model.repairFeather * 100).rounded()))%")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $model.repairFeather, in: 0...1)
+                            .controlSize(.small)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Opacity").font(.system(size: 11))
+                            Spacer()
+                            Text("\(Int((model.repairOpacity * 100).rounded()))%")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $model.repairOpacity, in: 0.1...1)
+                            .controlSize(.small)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    if model.canUndoRepair {
+                        Button("Undo") {
+                            model.undoLastRepair()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(model.isApplyingRepair)
+                    }
+
+                    Button("Clear") {
+                        model.clearRepairStroke()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!model.hasRepairStrokes || model.isApplyingRepair)
+
+                    Spacer()
+
+                    Button {
+                        model.applyRepairStroke()
+                    } label: {
+                        if model.isApplyingRepair {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text(model.repairMode == .aiRemove ? "Apply AI Remove" : "Apply Clone")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(
+                        !model.hasRepairStrokes
+                        || model.isApplyingRepair
+                        || (model.repairMode == .aiRemove && !aiModels.isInstalled(.lamaRepair))
+                        || (model.repairMode == .clone && model.cloneSourcePoint == nil)
+                    )
+                }
+            }
+
+            section("Super Resolution (Export)") {
+                AIModelDownloadRow(pack: .superResolution)
+                Picker("Scale", selection: $model.exportSuperRes) {
+                    ForEach(SuperResolutionMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                if let info = model.photoInfo, info.width > 0, info.height > 0 {
+                    let out = DevelopMath.superResolutionSize(
+                        width: Int(info.width),
+                        height: Int(info.height),
+                        mode: model.exportSuperRes
+                    )
+                    Text(model.exportSuperRes == .off
+                         ? "Original: \(info.width) × \(info.height)"
+                         : "Export size: \(info.width) × \(info.height) → \(out.width) × \(out.height)")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(model.exportSuperRes == .off ? Color.secondary : Color.accentColor)
+                }
+            }
+
+            section("Debanding (Export)") {
+                Picker("Deband Level", selection: $model.exportDeband) {
+                    ForEach(DebandLevel.allCases) { level in
+                        Text(level.rawValue).tag(level)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                Text("Zero-download edge-preserving smooth + 4×4 Bayer dither for sky & backdrop gradients.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }
 

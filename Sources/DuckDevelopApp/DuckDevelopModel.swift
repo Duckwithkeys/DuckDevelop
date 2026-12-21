@@ -23,6 +23,7 @@ enum DevelopInspectorTab: String, CaseIterable, Identifiable {
     case edits = "Edits"
     case crop = "Crop"
     case masks = "Masks"
+    case repair = "Repair"
     case history = "History"
 
     var id: String { rawValue }
@@ -32,6 +33,7 @@ enum DevelopInspectorTab: String, CaseIterable, Identifiable {
         case .edits: return "slider.horizontal.3"
         case .crop: return "crop"
         case .masks: return "circle.lefthalf.filled"
+        case .repair: return "bandage"
         case .history: return "clock.arrow.circlepath"
         }
     }
@@ -318,6 +320,131 @@ final class DuckDevelopModel: ObservableObject {
     @Published var showExportSheet = false
     @Published var exportFormat: ExportFormat = .jpeg
     @Published var exportQuality: Double = 92
+    @Published var exportSuperRes: SuperResolutionMode = .off
+    @Published var exportDeband: DebandLevel = .off
+    @Published var repairMode: RepairMode = .aiRemove
+    @Published var repairBrushRadius: CGFloat = 0.012
+    @Published var repairFeather: CGFloat = 0.45
+    @Published var repairOpacity: CGFloat = 1.0
+    @Published var repairStrokes: [[CGPoint]] = []
+    struct AppliedRepairOp: Sendable {
+        let mode: RepairMode
+        let strokes: [[CGPoint]]
+        let radiusFraction: CGFloat
+        let feather: CGFloat
+        let opacity: CGFloat
+        let cloneSource: CGPoint?
+    }
+
+    @Published var cloneSourcePoint: CGPoint? = nil
+    @Published var isApplyingRepair = false
+    @Published var canUndoRepair = false
+    private var repairUndoStack: [NSImage] = []
+    private var appliedRepairOps: [AppliedRepairOp] = []
+
+    var hasRepairStrokes: Bool {
+        repairStrokes.contains { !$0.isEmpty }
+    }
+
+    func clearRepairStroke() {
+        repairStrokes.removeAll()
+    }
+
+    func undoLastRepair() {
+        guard let prev = repairUndoStack.popLast() else { return }
+        if !appliedRepairOps.isEmpty { appliedRepairOps.removeLast() }
+        canUndoRepair = !repairUndoStack.isEmpty
+        previewImage = prev
+        previewBuffer = nil
+        regionImage = nil
+        regionRectNormalized = nil
+        statusBanner = "Undid last repair"
+    }
+
+    func applyRepairStroke() {
+        guard let img = previewImage,
+              let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              hasRepairStrokes else { return }
+
+        let beforeImage = img
+        let mode = repairMode
+        let strokes = repairStrokes.filter { !$0.isEmpty }
+        let radius = repairBrushRadius
+        let feather = repairFeather
+        let opacity = repairOpacity
+        let srcPt = cloneSourcePoint
+
+        isApplyingRepair = true
+        if mode == .aiRemove {
+            statusBanner = "Running LaMa AI Object Removal..."
+        }
+
+        Task.detached(priority: .userInitiated) {
+            do {
+                let resultCG: CGImage
+                switch mode {
+                case .aiRemove:
+                    resultCG = try await RepairService.applyLaMa(
+                        to: cg,
+                        strokes: strokes,
+                        radiusFraction: radius
+                    )
+                case .clone:
+                    guard let src = srcPt else {
+                        await MainActor.run { [weak self] in
+                            self?.isApplyingRepair = false
+                            self?.statusBanner = "⌥-click on the photo first to set a Clone source point."
+                        }
+                        return
+                    }
+                    resultCG = RepairService.applyCloneStamp(
+                        to: cg,
+                        sourceNormalized: src,
+                        strokes: strokes,
+                        radiusFraction: radius,
+                        feather: feather,
+                        opacity: opacity
+                    )
+                }
+                let op = AppliedRepairOp(
+                    mode: mode,
+                    strokes: strokes,
+                    radiusFraction: radius,
+                    feather: feather,
+                    opacity: opacity,
+                    cloneSource: srcPt
+                )
+                let outImage = NSImage(cgImage: resultCG, size: NSSize(width: resultCG.width, height: resultCG.height))
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.repairUndoStack.append(beforeImage)
+                    if self.repairUndoStack.count > 12 { self.repairUndoStack.removeFirst() }
+                    self.appliedRepairOps.append(op)
+                    self.canUndoRepair = true
+                    self.previewImage = outImage
+                    self.previewBuffer = nil
+                    // Exit zoomed-in region tile mode so future Edits (Exposure, Color, etc.) render full-frame with repairs preserved!
+                    self.regionImage = nil
+                    self.regionRectNormalized = nil
+                    if self.isInRegionView {
+                        self.isInRegionView = false
+                        self.editor?.setView(maxEdge: 2048)
+                    }
+                    self.repairStrokes.removeAll()
+                    self.isApplyingRepair = false
+                    self.recordHistory(mode == .aiRemove ? "AI Remove (LaMa)" : "Clone Stamp")
+                    if mode == .aiRemove {
+                        self.statusBanner = "AI Remove applied"
+                    }
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.isApplyingRepair = false
+                    self?.statusBanner = "Repair failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
 
     // Mask overlay & brush state
     @Published var showMaskOverlay = true
@@ -436,6 +563,7 @@ final class DuckDevelopModel: ObservableObject {
     private var autoSaveTask: Task<Void, Never>?
     private var pendingResetSidecarDeletion = false
     private var viewportRegionTask: Task<Void, Never>?
+    private var repairReplayTask: Task<Void, Never>?
     private var isInRegionView = false
 
     init() {
@@ -568,6 +696,18 @@ final class DuckDevelopModel: ObservableObject {
                 self.renderMs = ms
                 if let reg = region, reg.count == 4,
                    let info = self.photoInfo, info.width > 0, info.height > 0 {
+                    // Never stomp over active Clone Stamp / LaMa repairs with an un-repaired RAWmakase region tile!
+                    // Also switch RAWmakase back to full-frame view so subsequent slider edits render immediately.
+                    guard self.appliedRepairOps.isEmpty else {
+                        self.regionImage = nil
+                        self.regionRectNormalized = nil
+                        if self.isInRegionView {
+                            self.isInRegionView = false
+                            self.editor?.setView(maxEdge: 2048)
+                        }
+                        self.isLoading = false
+                        return
+                    }
                     let fw = CGFloat(info.width)
                     let fh = CGFloat(info.height)
                     self.regionImage = image
@@ -578,8 +718,6 @@ final class DuckDevelopModel: ObservableObject {
                         height: CGFloat(reg[3]) / fh
                     )
                 } else {
-                    self.previewImage = image
-                    self.previewBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: rev)
                     if let scope { self.scopeData = scope }
                     self.latestFrameRGBA = rgba
                     self.latestFrameWidth = w
@@ -587,6 +725,58 @@ final class DuckDevelopModel: ObservableObject {
                     if self.zoomScale <= 1.05 {
                         self.regionImage = nil
                         self.regionRectNormalized = nil
+                    }
+                    if !self.appliedRepairOps.isEmpty,
+                       let baseCG = image?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                        let ops = self.appliedRepairOps
+                        let hasAI = ops.contains { $0.mode == .aiRemove }
+                        // Show the updated edit frame immediately when LaMa is in the stack so dragging sliders stays 60fps!
+                        if hasAI {
+                            self.previewImage = image
+                            self.previewBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: rev)
+                        }
+                        self.repairReplayTask?.cancel()
+                        self.repairReplayTask = Task.detached(priority: .userInitiated) {
+                            if hasAI {
+                                // Debounce Core ML LaMa replay until slider drag settles (~180ms)
+                                try? await Task.sleep(nanoseconds: 180_000_000)
+                                guard !Task.isCancelled else { return }
+                            }
+                            var cg = baseCG
+                            for op in ops {
+                                guard !Task.isCancelled else { return }
+                                switch op.mode {
+                                case .aiRemove:
+                                    if let healed = try? await RepairService.applyLaMa(
+                                        to: cg, strokes: op.strokes, radiusFraction: op.radiusFraction
+                                    ) {
+                                        cg = healed
+                                    }
+                                case .clone:
+                                    if let src = op.cloneSource {
+                                        cg = RepairService.applyCloneStamp(
+                                            to: cg,
+                                            sourceNormalized: src,
+                                            strokes: op.strokes,
+                                            radiusFraction: op.radiusFraction,
+                                            feather: op.feather,
+                                            opacity: op.opacity
+                                        )
+                                    }
+                                }
+                            }
+                            guard !Task.isCancelled else { return }
+                            let repaired = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                            await MainActor.run { [weak self] in
+                                guard let self, rev >= self.shownRevision, !self.appliedRepairOps.isEmpty else { return }
+                                self.previewImage = repaired
+                                self.previewBuffer = nil
+                            }
+                        }
+                    } else {
+                        self.repairReplayTask?.cancel()
+                        self.previewImage = image
+                        self.previewBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: rev)
                     }
                 }
                 self.isLoading = false
@@ -1017,6 +1207,11 @@ final class DuckDevelopModel: ObservableObject {
         guard idx >= 0, idx < filmstrip.count else { return }
         let source = filmstrip[idx].source
         pairedSource = source
+        repairStrokes.removeAll()
+        repairUndoStack.removeAll()
+        appliedRepairOps.removeAll()
+        canUndoRepair = false
+        cloneSourcePoint = nil
         let key = source.recipeSidecarURL?.path ?? source.activeURL?.path
         isAutoToneApplied = key.map { autoToneAppliedKeys.contains($0) } ?? false
         loadFlagsAndRating()
@@ -1073,12 +1268,31 @@ final class DuckDevelopModel: ObservableObject {
 
         Task.detached(priority: .userInitiated) {
             do {
-                let opened = try editor.open(key: key, path: activeURL.path, recipePath: recipePath)
+                let opened: Opened
+                var proxyNotice: String? = nil
+                do {
+                    opened = try editor.open(key: key, path: activeURL.path, recipePath: recipePath)
+                } catch let err as EditorError where Self.friendlyMessage(err).localizedCaseInsensitiveContains("too large") {
+                    await MainActor.run { [weak self] in
+                        guard let self, self.currentKey == key else { return }
+                        self.statusBanner = "Preparing high-res preview for oversized photo..."
+                    }
+                    guard let proxy = Self.makeOversizeProxy(for: activeURL) else {
+                        throw err
+                    }
+                    opened = try editor.open(key: key, path: proxy.url.path, recipePath: recipePath)
+                    let mp = Int((Double(proxy.origW) * Double(proxy.origH) / 1_000_000.0).rounded())
+                    proxyNotice = "Opened \(proxy.origW)×\(proxy.origH) (\(mp) MP) as \(proxy.proxyW)×\(proxy.proxyH) preview"
+                }
                 let ext = try? editor.extendedState(key: key)
+                let notice = proxyNotice
                 await MainActor.run { [weak self] in
                     guard let self, self.currentKey == key else { return }
                     self.apply(state: opened.state)
                     self.extended = ext
+                    if let notice {
+                        self.statusBanner = notice
+                    }
                     if self.beforeAfterMode != .off {
                         self.refreshBeforeImage()
                     }
@@ -1108,17 +1322,68 @@ final class DuckDevelopModel: ObservableObject {
         }
     }
 
+    /// Generates (and caches in tmp) a high-resolution subsampled proxy for >150 MP raster photos
+    /// (such as 4× Super-Resolution exports or giant panoramas) using ImageIO's low-memory decoder.
+    private nonisolated static func makeOversizeProxy(for url: URL) -> (url: URL, origW: Int, origH: Int, proxyW: Int, proxyH: Int)? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        let origW = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        let origH = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
+        guard origW > 0, origH > 0 else { return nil }
+
+        let targetMaxPixel = DevelopMath.oversizeProxyMaxEdge(width: origW, height: origH)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = Int64(((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0).rounded())
+
+        let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("DuckDevelop-OversizeProxy", isDirectory: true)
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+
+        var hash: UInt64 = 14695981039346656037
+        for byte in "\(url.path)|\(size)|\(mtime)|\(targetMaxPixel)".utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        let proxyURL = cacheDir.appendingPathComponent("proxy-\(String(hash, radix: 16)).jpg")
+
+        if FileManager.default.fileExists(atPath: proxyURL.path),
+           let cachedSrc = CGImageSourceCreateWithURL(proxyURL as CFURL, nil),
+           let cachedProps = CGImageSourceCopyPropertiesAtIndex(cachedSrc, 0, nil) as? [CFString: Any],
+           let cw = cachedProps[kCGImagePropertyPixelWidth] as? Int,
+           let ch = cachedProps[kCGImagePropertyPixelHeight] as? Int,
+           cw > 0, ch > 0 {
+            return (proxyURL, origW, origH, cw, ch)
+        }
+
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: targetMaxPixel,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: false,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        guard let dest = CGImageDestinationCreateWithURL(proxyURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let destOpts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.96]
+        CGImageDestinationAddImage(dest, cg, destOpts as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return (proxyURL, origW, origH, cg.width, cg.height)
+    }
+
     // MARK: - Full-Resolution 1:1 Pixel Viewport Zoom (RAWmakase View::Region)
 
     func updateViewportRegion(availRect: CGRect, imgRect: CGRect) {
         viewportRegionTask?.cancel()
         guard let editor, let info = photoInfo, info.width > 0, info.height > 0 else { return }
-        if zoomScale <= 1.05 {
+        if zoomScale <= 1.05 || !appliedRepairOps.isEmpty {
             if isInRegionView {
                 isInRegionView = false
                 regionImage = nil
                 regionRectNormalized = nil
-                editor.setView(maxEdge: 2048)
+                if appliedRepairOps.isEmpty {
+                    editor.setView(maxEdge: 2048)
+                }
             }
             return
         }
@@ -1292,12 +1557,20 @@ final class DuckDevelopModel: ObservableObject {
 
     func resetAll() {
         guard let editor, let key = currentKey else { return }
+        repairStrokes.removeAll()
+        repairUndoStack.removeAll()
+        appliedRepairOps.removeAll()
+        canUndoRepair = false
+        cloneSourcePoint = nil
+        regionImage = nil
+        regionRectNormalized = nil
         if let st = try? editor.resetAll(key: key) {
             apply(state: st)
             refreshExtended()
             isAutoToneApplied = false
             if let k = currentAutoToneKey { autoToneAppliedKeys.remove(k) }
             pendingResetSidecarDeletion = true
+            editor.setView(maxEdge: 2048)
             recordHistory("Reset All Edits")
         }
     }
@@ -2284,15 +2557,93 @@ final class DuckDevelopModel: ObservableObject {
         panel.message = "Export developed photo as \(format.rawValue)"
         guard panel.runModal() == .OK, let dest = panel.url else { return }
 
+        let superRes = exportSuperRes
+        let deband = exportDeband
+        let repairOps = appliedRepairOps
         isExporting = true
         statusBanner = "Exporting \(dest.lastPathComponent)..."
         Task.detached(priority: .userInitiated) {
             do {
                 let snap = try editor.snapshot(key: key)
                 let notice = try snap.exportWithQuality(path: dest.path, quality: quality)
+
+                var finalDest = dest
+                var outFormat = format
+                var finalW = 0
+                var finalH = 0
+                var jxlFallbackNote: String? = nil
+
+                if !repairOps.isEmpty || deband != .off || superRes != .off {
+                    guard let srcImg = CGImageSourceCreateWithURL(dest as CFURL, nil),
+                          var cg = CGImageSourceCreateImageAtIndex(srcImg, 0, nil) else {
+                        throw NSError(domain: "DuckDevelopExport", code: -1, userInfo: [
+                            NSLocalizedDescriptionKey: "Could not read exported image for AI post-processing."
+                        ])
+                    }
+                    if !repairOps.isEmpty {
+                        await MainActor.run { [weak self] in
+                            self?.statusBanner = "Applying \(repairOps.count) repair(s) at full resolution..."
+                        }
+                        for op in repairOps {
+                            switch op.mode {
+                            case .aiRemove:
+                                cg = try await RepairService.applyLaMa(
+                                    to: cg,
+                                    strokes: op.strokes,
+                                    radiusFraction: op.radiusFraction
+                                )
+                            case .clone:
+                                if let src = op.cloneSource {
+                                    cg = RepairService.applyCloneStamp(
+                                        to: cg,
+                                        sourceNormalized: src,
+                                        strokes: op.strokes,
+                                        radiusFraction: op.radiusFraction,
+                                        feather: op.feather,
+                                        opacity: op.opacity
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if deband != .off {
+                        await MainActor.run { [weak self] in
+                            self?.statusBanner = "Debanding (\(deband.rawValue))..."
+                        }
+                        cg = DebandFilter.apply(to: cg, level: deband)
+                    }
+                    if superRes != .off {
+                        await MainActor.run { [weak self] in
+                            self?.statusBanner = "Upscaling \(superRes.rawValue) with Real-ESRGAN..."
+                        }
+                        cg = try await SuperResolutionService.upscale(image: cg, mode: superRes) { done, total in
+                            Task { @MainActor [weak self] in
+                                self?.statusBanner = "Upscaling \(superRes.rawValue) with Real-ESRGAN (\(done)/\(total) tiles)..."
+                            }
+                        }
+                    }
+                    finalW = cg.width
+                    finalH = cg.height
+                    // macOS ImageIO can read JXL but cannot encode JXL — write lossless 16-bit TIFF cleanly
+                    if format == .jxl {
+                        let tiffURL = dest.deletingPathExtension().appendingPathExtension("tiff")
+                        try? FileManager.default.removeItem(at: dest)
+                        finalDest = tiffURL
+                        outFormat = .tiff
+                        jxlFallbackNote = " (saved as TIFF — macOS ImageIO cannot encode JXL)"
+                    }
+                    try Self.writeCGImage(cg, to: finalDest, format: outFormat, quality: quality)
+                }
+
                 await MainActor.run { [weak self] in
                     self?.isExporting = false
-                    self?.statusBanner = notice?.isEmpty == false ? notice : "Exported \(dest.lastPathComponent)"
+                    var tags: [String] = []
+                    if finalW > 0 && finalH > 0 { tags.append("\(finalW)×\(finalH)") }
+                    if deband != .off { tags.append("Deband \(deband.rawValue)") }
+                    if superRes != .off { tags.append("SR \(superRes.rawValue)") }
+                    let suffix = tags.isEmpty ? "" : " (\(tags.joined(separator: ", ")))"
+                    self?.statusBanner = "Exported \(finalDest.lastPathComponent)\(suffix)\(jxlFallbackNote ?? "")"
+                    _ = notice
                 }
             } catch {
                 await MainActor.run { [weak self] in
@@ -2300,6 +2651,31 @@ final class DuckDevelopModel: ObservableObject {
                     self?.statusBanner = "Export failed: \(Self.friendlyMessage(error))"
                 }
             }
+        }
+    }
+
+    nonisolated private static func writeCGImage(_ image: CGImage, to url: URL, format: ExportFormat, quality: UInt8) throws {
+        let utType: UTType = {
+            switch format {
+            case .jpeg: return .jpeg
+            case .tiff: return .tiff
+            case .png: return .png
+            case .jxl: return UTType("public.jpeg-xl") ?? .tiff
+            }
+        }()
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, utType.identifier as CFString, 1, nil) else {
+            throw NSError(domain: "DuckDevelopExport", code: -2, userInfo: [
+                NSLocalizedDescriptionKey: "Could not create image destination for \(format.rawValue)."
+            ])
+        }
+        let opts: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: Double(quality) / 100.0
+        ]
+        CGImageDestinationAddImage(dest, image, opts as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            throw NSError(domain: "DuckDevelopExport", code: -3, userInfo: [
+                NSLocalizedDescriptionKey: "Failed to write processed \(format.rawValue) file."
+            ])
         }
     }
 
@@ -2350,7 +2726,7 @@ final class DuckDevelopModel: ObservableObject {
 
     // MARK: - Helpers
 
-    static func friendlyMessage(_ error: Error) -> String {
+    nonisolated static func friendlyMessage(_ error: Error) -> String {
         if let err = error as? EditorError {
             switch err {
             case .Library(_, let message): return message
