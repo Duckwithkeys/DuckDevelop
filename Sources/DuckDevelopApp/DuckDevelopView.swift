@@ -397,10 +397,12 @@ struct DuckDevelopView: View {
                         } label: {
                             Image(systemName: "wand.and.stars")
                                 .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(model.isAutoToneApplied ? DuckTheme.editedBadgeFill : .primary)
                         }
-                        .buttonStyle(ToolbarHoverButtonStyle())
+                        .buttonStyle(ToolbarHoverButtonStyle(isSelected: model.isAutoToneApplied, selectedTint: DuckTheme.editedBadgeFill))
                         .help("Auto Enhance Tone")
                         .accessibilityLabel("Auto Enhance")
+                        .accessibilityAddTraits(model.isAutoToneApplied ? .isSelected : [])
 
                         Divider()
                             .frame(height: 16)
@@ -1132,6 +1134,7 @@ private struct NoWindowDragBackground: NSViewRepresentable {
 
 struct ToolbarHoverButtonStyle: ButtonStyle {
     var isSelected: Bool = false
+    var selectedTint: Color = .accentColor
     @State private var isHovered = false
 
     func makeBody(configuration: Configuration) -> some View {
@@ -1141,7 +1144,7 @@ struct ToolbarHoverButtonStyle: ButtonStyle {
                 Capsule().fill(
                     configuration.isPressed
                         ? Color.white.opacity(0.22)
-                        : (isHovered ? Color.white.opacity(0.14) : (isSelected ? Color.accentColor.opacity(0.22) : Color.clear))
+                        : (isHovered ? Color.white.opacity(0.14) : (isSelected ? selectedTint.opacity(0.22) : Color.clear))
                 )
             )
             .contentShape(Capsule())

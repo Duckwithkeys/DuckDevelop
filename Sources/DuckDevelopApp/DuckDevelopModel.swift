@@ -358,6 +358,7 @@ final class DuckDevelopModel: ObservableObject {
     private var preCropSnapshot: (l: Float, t: Float, r: Float, b: Float)?
     @Published var showInspector = true
     @Published var showScopeHUD = true
+    @Published var isAutoToneApplied = false
     @Published var zoomScale: CGFloat = 1.0
     @Published var panOffset: CGSize = .zero
 
@@ -1000,6 +1001,7 @@ final class DuckDevelopModel: ObservableObject {
         guard idx >= 0, idx < filmstrip.count else { return }
         let source = filmstrip[idx].source
         pairedSource = source
+        isAutoToneApplied = false
         loadFlagsAndRating()
         historyEntries = [HistoryEntry(title: "Opened \(source.baseName)", timestamp: Date())]
         loadActiveSource()
@@ -1183,6 +1185,7 @@ final class DuckDevelopModel: ObservableObject {
         guard let editor, let key = currentKey else { return }
         if let st = try? editor.autoTone(key: key) {
             apply(state: st)
+            isAutoToneApplied = true
             recordHistory("Auto Tone")
         }
     }
@@ -1274,6 +1277,7 @@ final class DuckDevelopModel: ObservableObject {
         if let st = try? editor.resetAll(key: key) {
             apply(state: st)
             refreshExtended()
+            isAutoToneApplied = false
             pendingResetSidecarDeletion = true
             recordHistory("Reset All Edits")
         }
