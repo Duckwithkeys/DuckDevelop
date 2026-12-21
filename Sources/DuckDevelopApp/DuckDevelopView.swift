@@ -43,6 +43,7 @@ struct DuckDevelopView: View {
                         .frame(height: 1),
                     alignment: .bottom
                 )
+                .zIndex(10)
 
             // Main Content: Photo Canvas + Optional Right Inspector Sidebar
             HStack(spacing: 0) {
@@ -51,6 +52,7 @@ struct DuckDevelopView: View {
 
                     photoCanvas
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
 
                     // Floating Liquid Glass Filmstrip (centered inside canvas pane)
                     if model.filmstrip.count > 1 {
