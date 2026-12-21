@@ -21,60 +21,63 @@ struct DuckDevelopView: View {
     @State private var scrollMonitor: Any?
 
     var body: some View {
-        ZStack {
-            // Photomator-style refined dark charcoal canvas (not harsh black)
-            Color(red: 0.145, green: 0.145, blue: 0.152)
-                .ignoresSafeArea()
+        HStack(spacing: 0) {
+            // Left: Photo Canvas + Floating Liquid Glass Filmstrip & Toast
+            ZStack {
+                Color(red: 0.145, green: 0.145, blue: 0.152)
+                    .ignoresSafeArea()
 
-            // Main Canvas + Interactive Overlays
-            photoCanvas
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                photoCanvas
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            // Floating Inspector Panel
-            if model.showInspector && model.pairedSource != nil {
-                HStack {
-                    Spacer()
-                    inspectorPanel
-                        .frame(width: 340)
-                        .padding(.top, 10)
-                        .padding(.trailing, 10)
-                        .padding(.bottom, model.filmstrip.count > 1 ? 92 : 10)
-                }
-            }
-
-            // Bottom Liquid Glass Filmstrip (when multiple photos are loaded)
-            if model.filmstrip.count > 1 {
-                VStack {
-                    Spacer()
-                    filmstripBar
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 10)
-                }
-            }
-
-            // Transient Status Toast (top-center below toolbar — never covers filmstrip!)
-            if let msg = model.statusBanner {
-                VStack {
-                    HStack(spacing: 8) {
-                        Text(msg)
-                            .font(.system(size: 11, weight: .medium))
-                            .lineLimit(2)
-                        Button {
-                            model.statusBanner = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
+                // Floating Liquid Glass Filmstrip (centered inside canvas pane, never under sidebar!)
+                if model.filmstrip.count > 1 {
+                    VStack {
+                        Spacer()
+                        filmstripBar
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 12)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .duckGlassCapsule()
-                    .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
-                    .padding(.top, 12)
-                    Spacer()
                 }
+
+                // Transient Status Toast (top-center below toolbar — never covers filmstrip!)
+                if let msg = model.statusBanner {
+                    VStack {
+                        HStack(spacing: 8) {
+                            Text(msg)
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(2)
+                            Button {
+                                model.statusBanner = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .duckGlassCapsule()
+                        .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+                        .padding(.top, 12)
+                        Spacer()
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            // Right: Continuous Edge-to-Edge Full-Height Liquid Glass Sidebar (matches DuckSort)
+            if model.showInspector && model.pairedSource != nil {
+                Rectangle()
+                    .fill(Color.white.opacity(0.10))
+                    .frame(width: 1)
+                    .ignoresSafeArea(edges: .vertical)
+
+                inspectorPanel
+                    .frame(width: 340)
+                    .frame(maxHeight: .infinity)
+                    .ignoresSafeArea(edges: .bottom)
             }
         }
         .frame(minWidth: 1120, minHeight: 700)
@@ -379,7 +382,7 @@ struct DuckDevelopView: View {
 
     private var photoCanvas: some View {
         GeometryReader { geo in
-            let availWidth = max(1, geo.size.width - (model.showInspector && model.pairedSource != nil ? 360 : 0))
+            let availWidth = max(1, geo.size.width)
             let bottomInset: CGFloat = model.filmstrip.count > 1 ? 96 : 16
             let availRect = CGRect(x: 0, y: 8, width: availWidth, height: max(1, geo.size.height - bottomInset))
 
@@ -621,7 +624,7 @@ struct DuckDevelopView: View {
 
     private var inspectorPanel: some View {
         VStack(spacing: 0) {
-            // Pinned Inspector Section Header (prevents scroll content from bleeding through top)
+            // Pinned Inspector Section Header (exact match to DuckSort continuous sidebar)
             HStack(spacing: 6) {
                 Image(systemName: model.activeTab.icon)
                     .font(.system(size: 11, weight: .semibold))
@@ -637,7 +640,7 @@ struct DuckDevelopView: View {
 
             Divider().opacity(0.25)
 
-            // Scrollable Tab Content (strictly clipped inside the glass card)
+            // Scrollable Tab Content (strictly clipped inside the sidebar)
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if model.showScopeHUD {
@@ -661,16 +664,20 @@ struct DuckDevelopView: View {
 
             Divider().opacity(0.25)
 
-            // Sleek bottom Reset bar
+            // Bottom Reset bar
             HStack(spacing: 8) {
                 Button {
                     model.resetAll()
                 } label: {
-                    Text("Reset")
+                    Text("Reset All Edits")
                         .font(.system(size: 11, weight: .medium))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
-                        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .padding(.vertical, 6)
+                        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(.white.opacity(0.09), lineWidth: 0.6)
+                        )
                 }
                 .buttonStyle(.plain)
                 .help("Reset All Edits")
@@ -678,8 +685,7 @@ struct DuckDevelopView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .duckGlassPanel(cornerRadius: 16)
+        .background(.regularMaterial)
     }
 
     // MARK: - Bottom Liquid Glass Filmstrip
