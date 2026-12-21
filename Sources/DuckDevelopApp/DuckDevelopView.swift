@@ -21,6 +21,7 @@ struct DuckDevelopView: View {
     @State private var scrollMonitor: Any?
     @State private var keyMonitor: Any?
     @State private var magnifyMonitor: Any?
+    @State private var isFullScreen = false
     @State private var hoveredStar: Int? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -33,7 +34,7 @@ struct DuckDevelopView: View {
             // Full-width Top Toolbar Backing with Floating Liquid Glass Capsules
             // (icons stay stationary above the sidebar when toggling the inspector!)
             liquidGlassToolbar
-                .padding(.leading, 88) // room for centered macOS traffic lights
+                .padding(.leading, isFullScreen ? 14 : 88) // room for centered macOS traffic lights when windowed
                 .padding(.trailing, 14)
                 .frame(height: 52)
                 .frame(maxWidth: .infinity)
@@ -112,8 +113,16 @@ struct DuckDevelopView: View {
             .animation(panelAnimation, value: model.showInspector)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .ignoresSafeArea(edges: .top)
+        .ignoresSafeArea(edges: isFullScreen ? [] : .top)
         .frame(minWidth: 1120, minHeight: 700)
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { _ in
+            isFullScreen = true
+            NSApp.keyWindow?.toolbar?.isVisible = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
+            isFullScreen = false
+            NSApp.keyWindow?.toolbar?.isVisible = true
+        }
         .onExitCommand {
             if model.isWBEyedropperActive {
                 model.isWBEyedropperActive = false
@@ -575,7 +584,7 @@ struct DuckDevelopView: View {
                         && !model.isPointColorPickerActive
                         && !model.isColorRangePickerActive
                         && !model.isMixerTATActive
-                        && !(model.showInspector && (model.activeTab == .crop || model.activeTab == .masks))
+                        && !(model.showInspector && (model.activeTab == .crop || model.activeTab == .masks || model.activeTab == .repair))
 
                     Group {
                         if let buf = model.previewBuffer {
@@ -596,7 +605,7 @@ struct DuckDevelopView: View {
                         && !model.isPointColorPickerActive
                         && !model.isColorRangePickerActive
                         && !model.isMixerTATActive
-                        && !(model.showInspector && (model.activeTab == .crop || model.activeTab == .masks))
+                        && !(model.showInspector && (model.activeTab == .crop || model.activeTab == .masks || model.activeTab == .repair))
                     if allowCanvasGestures {
                         Color.clear
                             .contentShape(Rectangle())
@@ -735,6 +744,11 @@ struct DuckDevelopView: View {
                         .onChange(of: model.panOffset) { _, _ in
                             model.updateViewportRegion(availRect: availRect, imgRect: imgRect)
                         }
+
+                    // Interactive Repair / Clone painting overlay when Repair tab is active
+                    if model.showInspector && model.activeTab == .repair {
+                        RepairPaintingOverlay(model: model, imageRect: imgRect)
+                    }
                 } else if model.isLoading {
                     VStack(spacing: 10) {
                         ProgressView().controlSize(.large)
@@ -820,6 +834,8 @@ struct DuckDevelopView: View {
                         CropPanelView(model: model)
                     case .masks:
                         MaskingPanelView(model: model)
+                    case .repair:
+                        RepairPanelView(model: model)
                     case .history:
                         HistoryPanelView(model: model)
                     }
@@ -1180,6 +1196,66 @@ struct ControlSliderRow: View {
                 }
             )
             .controlSize(.mini)
+        }
+    }
+}
+
+// MARK: - Interactive Repair / Clone Painting Overlay
+
+private struct RepairPaintingOverlay: View {
+    @ObservedObject var model: DuckDevelopModel
+    let imageRect: CGRect
+
+    var body: some View {
+        let brushDiameter = max(12, model.repairBrushRadius * min(imageRect.width, imageRect.height) * 2)
+        ZStack {
+            // Paint strokes (translucent red for AI Remove, cyan for Clone)
+            Canvas { ctx, _ in
+                let tint = model.repairMode == .aiRemove ? Color.red.opacity(0.45) : Color.cyan.opacity(0.40)
+                let r = brushDiameter / 2
+                for pt in model.repairStrokePoints {
+                    let cx = imageRect.minX + pt.x * imageRect.width
+                    let cy = imageRect.minY + pt.y * imageRect.height
+                    ctx.fill(Path(ellipseIn: CGRect(x: cx - r, y: cy - r, width: brushDiameter, height: brushDiameter)), with: .color(tint))
+                }
+            }
+            .allowsHitTesting(false)
+
+            // Clone Stamp source crosshair ring
+            if model.repairMode == .clone, let src = model.cloneSourcePoint {
+                let sx = imageRect.minX + src.x * imageRect.width
+                let sy = imageRect.minY + src.y * imageRect.height
+                ZStack {
+                    Circle().stroke(Color.cyan, lineWidth: 2).frame(width: 24, height: 24)
+                    Rectangle().fill(Color.cyan).frame(width: 10, height: 1.5)
+                    Rectangle().fill(Color.cyan).frame(width: 1.5, height: 10)
+                }
+                .position(x: sx, y: sy)
+                .allowsHitTesting(false)
+            }
+
+            // Capture drags to paint directly onto the photo (⌥-click sets Clone source)
+            Color.clear
+                .contentShape(Rectangle())
+                .frame(width: imageRect.width, height: imageRect.height)
+                .position(x: imageRect.midX, y: imageRect.midY)
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { val in
+                            let nx = min(1, max(0, (val.location.x - imageRect.minX) / max(1, imageRect.width)))
+                            let ny = min(1, max(0, (val.location.y - imageRect.minY) / max(1, imageRect.height)))
+                            let pt = CGPoint(x: nx, y: ny)
+                            if model.repairMode == .clone && NSEvent.modifierFlags.contains(.option) {
+                                model.cloneSourcePoint = pt
+                            } else {
+                                if let last = model.repairStrokePoints.last {
+                                    let d = hypot(pt.x - last.x, pt.y - last.y)
+                                    if d < 0.004 { return }
+                                }
+                                model.repairStrokePoints.append(pt)
+                            }
+                        }
+                )
         }
     }
 }

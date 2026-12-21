@@ -23,6 +23,7 @@ enum DevelopInspectorTab: String, CaseIterable, Identifiable {
     case edits = "Edits"
     case crop = "Crop"
     case masks = "Masks"
+    case repair = "Repair"
     case history = "History"
 
     var id: String { rawValue }
@@ -32,6 +33,7 @@ enum DevelopInspectorTab: String, CaseIterable, Identifiable {
         case .edits: return "slider.horizontal.3"
         case .crop: return "crop"
         case .masks: return "circle.lefthalf.filled"
+        case .repair: return "bandage"
         case .history: return "clock.arrow.circlepath"
         }
     }
@@ -324,6 +326,73 @@ final class DuckDevelopModel: ObservableObject {
     @Published var repairBrushRadius: CGFloat = 0.035
     @Published var repairFeather: CGFloat = 0.45
     @Published var repairOpacity: CGFloat = 1.0
+    @Published var repairStrokePoints: [CGPoint] = []
+    @Published var cloneSourcePoint: CGPoint? = nil
+    @Published var isApplyingRepair = false
+
+    func clearRepairStroke() {
+        repairStrokePoints.removeAll()
+    }
+
+    func applyRepairStroke() {
+        guard let img = previewImage,
+              let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              !repairStrokePoints.isEmpty else { return }
+
+        let mode = repairMode
+        let points = repairStrokePoints
+        let radius = repairBrushRadius
+        let feather = repairFeather
+        let opacity = repairOpacity
+        let srcPt = cloneSourcePoint
+
+        isApplyingRepair = true
+        statusBanner = mode == .aiRemove ? "Running LaMa AI Object Removal..." : "Applying Clone Stamp..."
+
+        Task.detached(priority: .userInitiated) {
+            do {
+                let resultCG: CGImage
+                switch mode {
+                case .aiRemove:
+                    resultCG = try await RepairService.applyLaMa(
+                        to: cg,
+                        strokePoints: points,
+                        radiusFraction: radius
+                    )
+                case .clone:
+                    guard let src = srcPt else {
+                        await MainActor.run { [weak self] in
+                            self?.isApplyingRepair = false
+                            self?.statusBanner = "⌥-click on the photo first to set a Clone source point."
+                        }
+                        return
+                    }
+                    resultCG = RepairService.applyCloneStamp(
+                        to: cg,
+                        sourceNormalized: src,
+                        targetsNormalized: points,
+                        radiusFraction: radius,
+                        feather: feather,
+                        opacity: opacity
+                    )
+                }
+                let outImage = NSImage(cgImage: resultCG, size: NSSize(width: resultCG.width, height: resultCG.height))
+                await MainActor.run { [weak self] in
+                    self?.previewImage = outImage
+                    self?.previewBuffer = nil
+                    self?.repairStrokePoints.removeAll()
+                    self?.isApplyingRepair = false
+                    self?.recordHistory(mode == .aiRemove ? "AI Remove (LaMa)" : "Clone Stamp")
+                    self?.statusBanner = mode == .aiRemove ? "AI Remove applied" : "Clone Stamp applied"
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.isApplyingRepair = false
+                    self?.statusBanner = "Repair failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
 
     // Mask overlay & brush state
     @Published var showMaskOverlay = true
