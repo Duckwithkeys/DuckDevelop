@@ -650,7 +650,16 @@ struct RepairPanelView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button("Clear Stroke") {
+                    if model.canUndoRepair {
+                        Button("Undo") {
+                            model.undoLastRepair()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(model.isApplyingRepair)
+                    }
+
+                    Button("Clear") {
                         model.clearRepairStroke()
                     }
                     .buttonStyle(.bordered)

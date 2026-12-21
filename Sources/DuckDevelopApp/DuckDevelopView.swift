@@ -1245,10 +1245,21 @@ private struct RepairPaintingOverlay: View {
                     .allowsHitTesting(false)
             }
 
-            // Clone Stamp source crosshair ring
+            // Clone Stamp source crosshair ring (moves live with your stroke using aligned offset!)
             if model.repairMode == .clone, let src = model.cloneSourcePoint {
-                let sx = imageRect.minX + src.x * imageRect.width
-                let sy = imageRect.minY + src.y * imageRect.height
+                let displaySrc: CGPoint = {
+                    if isDraggingStroke,
+                       let first = model.repairStrokes.first(where: { !$0.isEmpty })?.first,
+                       let cur = hoverPoint {
+                        return CGPoint(
+                            x: min(1, max(0, cur.x + (src.x - first.x))),
+                            y: min(1, max(0, cur.y + (src.y - first.y)))
+                        )
+                    }
+                    return src
+                }()
+                let sx = imageRect.minX + displaySrc.x * imageRect.width
+                let sy = imageRect.minY + displaySrc.y * imageRect.height
                 ZStack {
                     Circle().stroke(Color.cyan, lineWidth: 2).frame(width: 24, height: 24)
                     Rectangle().fill(Color.cyan).frame(width: 10, height: 1.5)
@@ -1298,7 +1309,12 @@ private struct RepairPaintingOverlay: View {
                             }
                         }
                         .onEnded { _ in
+                            let wasDragging = isDraggingStroke
                             isDraggingStroke = false
+                            // Live instant Clone Stamp preview on mouse-up!
+                            if wasDragging && model.repairMode == .clone && model.cloneSourcePoint != nil && model.hasRepairStrokes {
+                                model.applyRepairStroke()
+                            }
                         }
                 )
         }
@@ -1340,6 +1356,7 @@ private struct NonMovableZoomSlider: NSViewRepresentable {
         var parent: NonMovableZoomSlider
         init(_ parent: NonMovableZoomSlider) { self.parent = parent }
 
+        @MainActor
         @objc func valueChanged(_ sender: NSSlider) {
             parent.value = sender.doubleValue
         }

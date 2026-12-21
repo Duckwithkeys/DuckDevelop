@@ -329,6 +329,8 @@ final class DuckDevelopModel: ObservableObject {
     @Published var repairStrokes: [[CGPoint]] = []
     @Published var cloneSourcePoint: CGPoint? = nil
     @Published var isApplyingRepair = false
+    @Published var canUndoRepair = false
+    private var repairUndoStack: [NSImage] = []
 
     var hasRepairStrokes: Bool {
         repairStrokes.contains { !$0.isEmpty }
@@ -338,11 +340,22 @@ final class DuckDevelopModel: ObservableObject {
         repairStrokes.removeAll()
     }
 
+    func undoLastRepair() {
+        guard let prev = repairUndoStack.popLast() else { return }
+        canUndoRepair = !repairUndoStack.isEmpty
+        previewImage = prev
+        previewBuffer = nil
+        regionImage = nil
+        regionRectNormalized = nil
+        statusBanner = "Undid last repair"
+    }
+
     func applyRepairStroke() {
         guard let img = previewImage,
               let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil),
               hasRepairStrokes else { return }
 
+        let beforeImage = img
         let mode = repairMode
         let strokes = repairStrokes.filter { !$0.isEmpty }
         let radius = repairBrushRadius
@@ -351,7 +364,9 @@ final class DuckDevelopModel: ObservableObject {
         let srcPt = cloneSourcePoint
 
         isApplyingRepair = true
-        statusBanner = mode == .aiRemove ? "Running LaMa AI Object Removal..." : "Applying Clone Stamp..."
+        if mode == .aiRemove {
+            statusBanner = "Running LaMa AI Object Removal..."
+        }
 
         Task.detached(priority: .userInitiated) {
             do {
@@ -382,12 +397,21 @@ final class DuckDevelopModel: ObservableObject {
                 }
                 let outImage = NSImage(cgImage: resultCG, size: NSSize(width: resultCG.width, height: resultCG.height))
                 await MainActor.run { [weak self] in
-                    self?.previewImage = outImage
-                    self?.previewBuffer = nil
-                    self?.repairStrokes.removeAll()
-                    self?.isApplyingRepair = false
-                    self?.recordHistory(mode == .aiRemove ? "AI Remove (LaMa)" : "Clone Stamp")
-                    self?.statusBanner = mode == .aiRemove ? "AI Remove applied" : "Clone Stamp applied"
+                    guard let self else { return }
+                    self.repairUndoStack.append(beforeImage)
+                    if self.repairUndoStack.count > 12 { self.repairUndoStack.removeFirst() }
+                    self.canUndoRepair = true
+                    self.previewImage = outImage
+                    self.previewBuffer = nil
+                    // Clear zoomed-in region tile so the repair appears IMMEDIATELY at every zoom level!
+                    self.regionImage = nil
+                    self.regionRectNormalized = nil
+                    self.repairStrokes.removeAll()
+                    self.isApplyingRepair = false
+                    self.recordHistory(mode == .aiRemove ? "AI Remove (LaMa)" : "Clone Stamp")
+                    if mode == .aiRemove {
+                        self.statusBanner = "AI Remove applied"
+                    }
                 }
             } catch {
                 await MainActor.run { [weak self] in
@@ -1096,6 +1120,10 @@ final class DuckDevelopModel: ObservableObject {
         guard idx >= 0, idx < filmstrip.count else { return }
         let source = filmstrip[idx].source
         pairedSource = source
+        repairStrokes.removeAll()
+        repairUndoStack.removeAll()
+        canUndoRepair = false
+        cloneSourcePoint = nil
         let key = source.recipeSidecarURL?.path ?? source.activeURL?.path
         isAutoToneApplied = key.map { autoToneAppliedKeys.contains($0) } ?? false
         loadFlagsAndRating()

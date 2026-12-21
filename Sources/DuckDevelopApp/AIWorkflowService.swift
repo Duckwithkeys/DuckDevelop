@@ -488,13 +488,17 @@ enum RepairService {
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
         var dst = src
 
-        let sx0 = Int(sourceNormalized.x * CGFloat(w))
-        let sy0 = Int(sourceNormalized.y * CGFloat(h))
+        guard let firstPt = strokes.first(where: { !$0.isEmpty })?.first else { return image }
+        // True aligned Clone Stamp offset: as you paint at `t`, sample from `t + offset`
+        let offX = Int(((sourceNormalized.x - firstPt.x) * CGFloat(w)).rounded())
+        let offY = Int(((sourceNormalized.y - firstPt.y) * CGFloat(h)).rounded())
         let innerR = CGFloat(radius) * (1.0 - min(0.95, max(0.0, feather)))
 
         for t in targetsNormalized {
-            let tx0 = Int(t.x * CGFloat(w))
-            let ty0 = Int(t.y * CGFloat(h))
+            let tx0 = Int((t.x * CGFloat(w)).rounded())
+            let ty0 = Int((t.y * CGFloat(h)).rounded())
+            let sx0 = tx0 + offX
+            let sy0 = ty0 + offY
             for dy in -radius...radius {
                 let py = ty0 + dy
                 let sy = sy0 + dy
