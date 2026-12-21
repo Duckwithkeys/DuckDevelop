@@ -1422,8 +1422,46 @@ private struct NonMovableZoomSlider: NSViewRepresentable {
     }
 
     private final class NonMovableSlider: NSSlider {
+        private var hoverTrackingArea: NSTrackingArea?
+
         override var mouseDownCanMoveWindow: Bool { false }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let existing = hoverTrackingArea {
+                removeTrackingArea(existing)
+            }
+            let area = NSTrackingArea(
+                rect: bounds.insetBy(dx: -8, dy: -6),
+                options: [.mouseEnteredAndExited, .activeAlways],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            hoverTrackingArea = area
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            super.mouseEntered(with: event)
+            window?.isMovable = false
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            super.mouseExited(with: event)
+            window?.isMovable = true
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            let win = self.window
+            win?.isMovable = false
+            super.mouseDown(with: event)
+            // Restore movability once drag ends (if cursor already left slider)
+            let pt = convert(win?.mouseLocationOutsideOfEventStream ?? .zero, from: nil)
+            if !bounds.insetBy(dx: -8, dy: -6).contains(pt) {
+                win?.isMovable = true
+            }
+        }
     }
 }
 
