@@ -145,7 +145,6 @@ struct DuckDevelopView: View {
                     win.titleVisibility = .hidden
                     if win.toolbar == nil {
                         let tb = NSToolbar(identifier: "DuckDevelopTitlebar")
-                        tb.showsBaselineSeparator = false
                         win.toolbar = tb
                     }
                     win.toolbarStyle = .unified
@@ -325,50 +324,50 @@ struct DuckDevelopView: View {
                     }
                     .padding(.leading, 4)
 
-                    // Stacked Photomator-style Title + RAW/JPEG + Dimensions
+                    // Stacked Photomator-style Title + Dimensions, with centered RAW/JPEG pill beside it
                     if let src = model.pairedSource {
-                        VStack(alignment: .leading, spacing: 1) {
-                            HStack(spacing: 6) {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1) {
                                 Text(src.baseName)
                                     .font(.system(size: 13, weight: .semibold))
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                     .frame(maxWidth: 160, alignment: .leading)
 
-                                if src.hasBoth {
-                                    HStack(spacing: 2) {
-                                        sourcePill("RAW", isActive: src.active == .raw, color: DuckTheme.rawBadgeFill) {
-                                            model.switchSourceKind(.raw)
-                                        }
-                                        sourcePill(src.renderedLabel, isActive: src.active == .jpeg, color: DuckTheme.renderedBadgeFill) {
-                                            model.switchSourceKind(.jpeg)
-                                        }
-                                    }
-                                    .padding(2)
-                                    .background(.black.opacity(0.28), in: Capsule())
-                                } else if src.rawURL != nil {
-                                    Text("RAW")
-                                        .font(.caption2.weight(.bold))
-                                        .fixedSize()
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1)
-                                        .background(DuckTheme.rawBadgeFill, in: Capsule())
-                                        .foregroundStyle(.white)
-                                } else if src.jpegURL != nil {
-                                    Text(src.renderedLabel)
-                                        .font(.caption2.weight(.bold))
-                                        .fixedSize()
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1)
-                                        .background(DuckTheme.renderedBadgeFill, in: Capsule())
-                                        .foregroundStyle(.white)
+                                if let info = model.photoInfo, info.width > 0, info.height > 0 {
+                                    Text("\(info.width) × \(info.height)")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.secondary)
                                 }
                             }
 
-                            if let info = model.photoInfo, info.width > 0, info.height > 0 {
-                                Text("\(info.width) × \(info.height)")
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(.secondary)
+                            if src.hasBoth {
+                                HStack(spacing: 2) {
+                                    sourcePill("RAW", isActive: src.active == .raw, color: DuckTheme.rawBadgeFill) {
+                                        model.switchSourceKind(.raw)
+                                    }
+                                    sourcePill(src.renderedLabel, isActive: src.active == .jpeg, color: DuckTheme.renderedBadgeFill) {
+                                        model.switchSourceKind(.jpeg)
+                                    }
+                                }
+                                .padding(2)
+                                .background(.black.opacity(0.28), in: Capsule())
+                            } else if src.rawURL != nil {
+                                Text("RAW")
+                                    .font(.caption2.weight(.bold))
+                                    .fixedSize()
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(DuckTheme.rawBadgeFill, in: Capsule())
+                                    .foregroundStyle(.white)
+                            } else if src.jpegURL != nil {
+                                Text(src.renderedLabel)
+                                    .font(.caption2.weight(.bold))
+                                    .fixedSize()
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(DuckTheme.renderedBadgeFill, in: Capsule())
+                                    .foregroundStyle(.white)
                             }
                         }
                         .padding(.leading, 10)
