@@ -337,7 +337,9 @@ impl Editor {
 
     pub fn open(&self, key: u64, path: String, recipe_path: Option<String>) -> Result<Opened> {
         let loaded_recipe = match recipe_path {
-            Some(ref p) if std::path::Path::new(p).exists() => Recipe::load_from(p).ok(),
+            Some(ref p) if std::path::Path::new(p).exists() => Recipe::load_from(p)
+                .ok()
+                .map(prune_missing_bitmap_masks),
             _ => None,
         };
         let opened = self.editor.open(
@@ -1716,6 +1718,32 @@ fn parameter(name: String) -> Result<Parameter> {
     Parameter::named(&name).ok_or(EditorError::UnknownControl { name })
 }
 
+/// Drops any AI bitmap mask component whose cached coverage blob is missing on disk
+/// so opening a sidecar never fails with "A mask's data (sha256:...) is missing".
+fn prune_missing_bitmap_masks(recipe: Recipe) -> Recipe {
+    use rawmakase_model::model::masks::MaskShape;
+    use rawmakase_model::storage::mask_assets;
+    let Ok(mut full) = extended::decode_full(&recipe) else {
+        return recipe;
+    };
+    let mut changed = false;
+    full.masks.retain_mut(|group| {
+        let before = group.components.len();
+        group.components.retain(|comp| match &comp.shape {
+            MaskShape::Bitmap(bm) => mask_assets::resolve_coverage(&bm.id).is_ok(),
+            _ => true,
+        });
+        if group.components.len() != before {
+            changed = true;
+        }
+        !group.components.is_empty()
+    });
+    if !changed {
+        return recipe;
+    }
+    extended::encode_full(&full).unwrap_or(recipe)
+}
+
 fn state(current: &Current<'_>) -> EditorState {
     let photo = current.photo();
     let recipe = current.session().recipe();
@@ -1797,6 +1825,54 @@ mod tests {
     fn sample_rgb_slice_handles_empty_and_short_buffers() {
         assert_eq!(sample_rgb_slice(&[], 0, 0, 0.5, 0.5, 1), None);
         assert_eq!(sample_rgb_slice(&[0; 8], 2, 2, 0.5, 0.5, 1), None);
+    }
+
+    #[test]
+    fn prune_missing_bitmap_masks_drops_dangling_blobs_and_keeps_others() {
+        use rawmakase_model::model::masks::{
+            BITMAP_SAMPLING, BitmapMask, LocalAdjust, MaskComponent, MaskGroup, MaskShape,
+        };
+        let mut full = rawmakase_model::model::recipe::Recipe::default();
+        full.exposure = 0.75;
+        let missing = MaskComponent::new(MaskShape::Bitmap(BitmapMask {
+            id: "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+            width: 16,
+            height: 16,
+            sampling: BITMAP_SAMPLING,
+            source: None,
+        }));
+        let linear = MaskComponent::new(MaskShape::Linear {
+            from: [0.0, 0.0],
+            to: [1.0, 1.0],
+        });
+        full.masks = vec![
+            MaskGroup {
+                id: None,
+                name: "Missing Only".into(),
+                components: vec![missing.clone()],
+                invert: false,
+                amount: 1.0,
+                adjust: LocalAdjust::default(),
+                hidden: false,
+                filters: Vec::new(),
+            },
+            MaskGroup {
+                id: None,
+                name: "Mixed".into(),
+                components: vec![missing, linear],
+                invert: false,
+                amount: 1.0,
+                adjust: LocalAdjust::default(),
+                hidden: false,
+                filters: Vec::new(),
+            },
+        ];
+        let encoded = extended::encode_full(&full).unwrap();
+        let pruned = prune_missing_bitmap_masks(encoded);
+        let decoded = extended::decode_full(&pruned).unwrap();
+        assert!((decoded.exposure - 0.75).abs() < 1e-6);
+        assert_eq!(decoded.masks.len(), 1);
+        assert_eq!(decoded.masks[0].components.len(), 1);
     }
 
     #[test]
