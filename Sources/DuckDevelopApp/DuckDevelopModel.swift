@@ -425,9 +425,17 @@ final class DuckDevelopModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 NSApp.unhide(nil)
-                for win in NSApp.windows {
+                let mainWindows = NSApp.windows.filter { $0.canBecomeMain }
+                var showedWindow = false
+                for win in mainWindows {
                     if win.isMiniaturized { win.deminiaturize(nil) }
                     win.makeKeyAndOrderFront(nil)
+                    showedWindow = true
+                }
+                if !showedWindow, Bundle.main.bundleURL.pathExtension == "app" {
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = true
+                    NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config)
                 }
                 NSApp.activate(ignoringOtherApps: true)
                 if !urls.isEmpty {
