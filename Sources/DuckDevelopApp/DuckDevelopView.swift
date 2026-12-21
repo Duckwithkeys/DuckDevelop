@@ -1207,21 +1207,43 @@ struct ControlSliderRow: View {
 private struct RepairPaintingOverlay: View {
     @ObservedObject var model: DuckDevelopModel
     let imageRect: CGRect
+    @State private var hoverPoint: CGPoint? = nil
+    @State private var isDraggingStroke = false
 
     var body: some View {
-        let brushDiameter = max(12, model.repairBrushRadius * min(imageRect.width, imageRect.height) * 2)
+        let brushDiameter = max(2, model.repairBrushRadius * min(imageRect.width, imageRect.height) * 2)
+        let r = brushDiameter / 2
         ZStack {
-            // Paint strokes (translucent red for AI Remove, cyan for Clone)
+            // Smooth continuous rounded strokes (no blotchy circles!)
             Canvas { ctx, _ in
-                let tint = model.repairMode == .aiRemove ? Color.red.opacity(0.45) : Color.cyan.opacity(0.40)
-                let r = brushDiameter / 2
-                for pt in model.repairStrokePoints {
-                    let cx = imageRect.minX + pt.x * imageRect.width
-                    let cy = imageRect.minY + pt.y * imageRect.height
-                    ctx.fill(Path(ellipseIn: CGRect(x: cx - r, y: cy - r, width: brushDiameter, height: brushDiameter)), with: .color(tint))
+                let tint = model.repairMode == .aiRemove ? Color.red.opacity(0.45) : Color.cyan.opacity(0.42)
+                let style = StrokeStyle(lineWidth: brushDiameter, lineCap: .round, lineJoin: .round)
+                for stroke in model.repairStrokes where !stroke.isEmpty {
+                    let mapped = stroke.map { pt in
+                        CGPoint(x: imageRect.minX + pt.x * imageRect.width, y: imageRect.minY + pt.y * imageRect.height)
+                    }
+                    if mapped.count == 1 {
+                        let p = mapped[0]
+                        ctx.fill(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: brushDiameter, height: brushDiameter)), with: .color(tint))
+                    } else {
+                        var path = Path()
+                        path.move(to: mapped[0])
+                        for p in mapped.dropFirst() { path.addLine(to: p) }
+                        ctx.stroke(path, with: .color(tint), style: style)
+                    }
                 }
             }
             .allowsHitTesting(false)
+
+            // Live brush size cursor ring
+            if let hp = hoverPoint {
+                Circle()
+                    .stroke(Color.white.opacity(0.9), lineWidth: 1.25)
+                    .background(Circle().stroke(Color.black.opacity(0.55), lineWidth: 2.5))
+                    .frame(width: brushDiameter, height: brushDiameter)
+                    .position(x: imageRect.minX + hp.x * imageRect.width, y: imageRect.minY + hp.y * imageRect.height)
+                    .allowsHitTesting(false)
+            }
 
             // Clone Stamp source crosshair ring
             if model.repairMode == .clone, let src = model.cloneSourcePoint {
@@ -1236,26 +1258,46 @@ private struct RepairPaintingOverlay: View {
                 .allowsHitTesting(false)
             }
 
-            // Capture drags to paint directly onto the photo (⌥-click sets Clone source)
+            // Capture drags as separate continuous strokes (⌥-click sets Clone source)
             Color.clear
                 .contentShape(Rectangle())
                 .frame(width: imageRect.width, height: imageRect.height)
                 .position(x: imageRect.midX, y: imageRect.midY)
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let loc):
+                        hoverPoint = CGPoint(
+                            x: min(1, max(0, loc.x / max(1, imageRect.width))),
+                            y: min(1, max(0, loc.y / max(1, imageRect.height)))
+                        )
+                    case .ended:
+                        hoverPoint = nil
+                    }
+                }
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { val in
                             let nx = min(1, max(0, (val.location.x - imageRect.minX) / max(1, imageRect.width)))
                             let ny = min(1, max(0, (val.location.y - imageRect.minY) / max(1, imageRect.height)))
                             let pt = CGPoint(x: nx, y: ny)
+                            hoverPoint = pt
                             if model.repairMode == .clone && NSEvent.modifierFlags.contains(.option) {
                                 model.cloneSourcePoint = pt
-                            } else {
-                                if let last = model.repairStrokePoints.last {
-                                    let d = hypot(pt.x - last.x, pt.y - last.y)
-                                    if d < 0.004 { return }
-                                }
-                                model.repairStrokePoints.append(pt)
+                                return
                             }
+                            if !isDraggingStroke {
+                                isDraggingStroke = true
+                                model.repairStrokes.append([pt])
+                            } else if !model.repairStrokes.isEmpty {
+                                let lastIdx = model.repairStrokes.count - 1
+                                if let last = model.repairStrokes[lastIdx].last, hypot(pt.x - last.x, pt.y - last.y) < 0.0005 {
+                                    return
+                                }
+                                model.repairStrokes[lastIdx].append(pt)
+                            }
+                        }
+                        .onEnded { _ in
+                            isDraggingStroke = false
                         }
                 )
         }

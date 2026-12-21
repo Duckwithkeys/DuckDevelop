@@ -1013,7 +1013,7 @@ struct EditsPanelView: View {
                     Spacer()
                     Text("\(Int((model.repairBrushRadius * 1000).rounded())) px").font(.system(size: 10, design: .monospaced))
                 }
-                Slider(value: $model.repairBrushRadius, in: 0.008...0.12).controlSize(.mini)
+                Slider(value: $model.repairBrushRadius, in: 0.001...0.10).controlSize(.mini)
             }
 
             Divider().opacity(0.25)

@@ -614,11 +614,13 @@ struct RepairPanelView: View {
                     HStack {
                         Text("Brush Size").font(.system(size: 11))
                         Spacer()
-                        Text("\(Int((model.repairBrushRadius * 1000).rounded())) px")
+                        let minDim = Double(min(model.photoInfo?.width ?? 1000, model.photoInfo?.height ?? 1000))
+                        let px = max(1, Int((Double(model.repairBrushRadius) * minDim * 2).rounded()))
+                        Text("\(px) px")
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
-                    Slider(value: $model.repairBrushRadius, in: 0.008...0.12)
+                    Slider(value: $model.repairBrushRadius, in: 0.001...0.10)
                         .controlSize(.small)
                 }
 
@@ -653,7 +655,7 @@ struct RepairPanelView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(model.repairStrokePoints.isEmpty || model.isApplyingRepair)
+                    .disabled(!model.hasRepairStrokes || model.isApplyingRepair)
 
                     Spacer()
 
@@ -669,7 +671,7 @@ struct RepairPanelView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(
-                        model.repairStrokePoints.isEmpty
+                        !model.hasRepairStrokes
                         || model.isApplyingRepair
                         || (model.repairMode == .aiRemove && !aiModels.isInstalled(.lamaRepair))
                         || (model.repairMode == .clone && model.cloneSourcePoint == nil)

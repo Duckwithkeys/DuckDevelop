@@ -463,19 +463,20 @@ enum SuperResolutionService {
 // MARK: - Local Repair Service (LaMa AI Object Removal + Instant Clone Stamp)
 
 enum RepairService {
-    /// Classic soft-brush Clone Stamp copying from `sourcePoint` to each `targetPoint` (normalized `0...1`).
+    /// Classic soft-brush Clone Stamp copying from `sourcePoint` along smooth `strokes` (normalized `0...1`).
     static func applyCloneStamp(
         to image: CGImage,
         sourceNormalized: CGPoint,
-        targetsNormalized: [CGPoint],
+        strokes: [[CGPoint]],
         radiusFraction: CGFloat,
         feather: CGFloat,
         opacity: CGFloat
     ) -> CGImage {
         let w = image.width
         let h = image.height
+        let targetsNormalized = interpolateStrokes(strokes, imageWidth: w, imageHeight: h, radiusFraction: radiusFraction)
         guard w > 0, h > 0, !targetsNormalized.isEmpty else { return image }
-        let radius = max(4, Int(radiusFraction * CGFloat(min(w, h))))
+        let radius = max(1, Int((radiusFraction * CGFloat(min(w, h))).rounded()))
         let bytesPerRow = w * 4
         var src = [UInt8](repeating: 0, count: h * bytesPerRow)
         guard let ctx = CGContext(
@@ -525,21 +526,22 @@ enum RepairService {
         return outImg
     }
 
-    /// Runs local LaMa Core ML inpainting on a cropped context patch around `strokePoints` (normalized `0...1`).
+    /// Runs local LaMa Core ML inpainting on a cropped context patch around continuous `strokes` (normalized `0...1`).
     static func applyLaMa(
         to image: CGImage,
-        strokePoints: [CGPoint],
+        strokes: [[CGPoint]],
         radiusFraction: CGFloat
     ) async throws -> CGImage {
-        guard !strokePoints.isEmpty else { return image }
+        let allPoints = strokes.flatMap { $0 }
+        guard !allPoints.isEmpty else { return image }
         let compiledURL = try await AIModelManager.ensureCompiled(.lamaRepair)
 
         return try await Task.detached(priority: .userInitiated) {
             let w = image.width
             let h = image.height
-            let radius = max(8, Int(radiusFraction * CGFloat(min(w, h))))
-            let xs = strokePoints.map { Int($0.x * CGFloat(w)) }
-            let ys = strokePoints.map { Int($0.y * CGFloat(h)) }
+            let radius = max(2, Int((radiusFraction * CGFloat(min(w, h))).rounded()))
+            let xs = allPoints.map { Int($0.x * CGFloat(w)) }
+            let ys = allPoints.map { Int($0.y * CGFloat(h)) }
             let box = DevelopMath.repairCropBox(
                 maskMinX: (xs.min() ?? 0) - radius,
                 maskMinY: (ys.min() ?? 0) - radius,
@@ -570,7 +572,7 @@ enum RepairService {
             guard let cropped = image.cropping(to: cropRect),
                   let imgBuf = makePixelBuffer(from: cropped, width: mW, height: mH),
                   let maskBuf = makeMaskPixelBuffer(
-                    points: strokePoints, cropBox: box,
+                    strokes: strokes, cropBox: box,
                     imageWidth: w, imageHeight: h,
                     radius: radius, outWidth: mW, outHeight: mH
                   ) else {
@@ -627,8 +629,27 @@ private func makePixelBuffer(from image: CGImage, width: Int, height: Int) -> CV
     return pb
 }
 
+private func interpolateStrokes(_ strokes: [[CGPoint]], imageWidth: Int, imageHeight: Int, radiusFraction: CGFloat) -> [CGPoint] {
+    let step = max(0.0005, radiusFraction * 0.25)
+    var out: [CGPoint] = []
+    for stroke in strokes where !stroke.isEmpty {
+        out.append(stroke[0])
+        for i in 1..<stroke.count {
+            let a = stroke[i - 1]
+            let b = stroke[i]
+            let dist = hypot(b.x - a.x, b.y - a.y)
+            let n = max(1, Int(ceil(dist / step)))
+            for s in 1...n {
+                let t = CGFloat(s) / CGFloat(n)
+                out.append(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
+            }
+        }
+    }
+    return out
+}
+
 private func makeMaskPixelBuffer(
-    points: [CGPoint],
+    strokes: [[CGPoint]],
     cropBox: (x: Int, y: Int, width: Int, height: Int),
     imageWidth: Int, imageHeight: Int,
     radius: Int, outWidth: Int, outHeight: Int
@@ -644,20 +665,36 @@ private func makeMaskPixelBuffer(
     guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
     let bpr = CVPixelBufferGetBytesPerRow(pb)
     memset(base, 0, bpr * outHeight)
-    let ctx = CGContext(
+    guard let ctx = CGContext(
         data: base, width: outWidth, height: outHeight,
         bitsPerComponent: 8, bytesPerRow: bpr,
         space: CGColorSpaceCreateDeviceGray(),
         bitmapInfo: CGImageAlphaInfo.none.rawValue
-    )
-    ctx?.setFillColor(gray: 1.0, alpha: 1.0)
+    ) else { return nil }
+    ctx.setStrokeColor(gray: 1.0, alpha: 1.0)
+    ctx.setFillColor(gray: 1.0, alpha: 1.0)
     let sx = CGFloat(outWidth) / max(1, CGFloat(cropBox.width))
     let sy = CGFloat(outHeight) / max(1, CGFloat(cropBox.height))
-    let r = CGFloat(radius) * min(sx, sy)
-    for pt in points {
-        let px = (pt.x * CGFloat(imageWidth) - CGFloat(cropBox.x)) * sx
-        let py = (CGFloat(cropBox.height) - (pt.y * CGFloat(imageHeight) - CGFloat(cropBox.y))) * sy
-        ctx?.fillEllipse(in: CGRect(x: px - r, y: py - r, width: r * 2, height: r * 2))
+    let r = max(1.0, CGFloat(radius) * min(sx, sy))
+    ctx.setLineWidth(r * 2)
+    ctx.setLineCap(.round)
+    ctx.setLineJoin(.round)
+
+    for stroke in strokes where !stroke.isEmpty {
+        let mapped = stroke.map { pt -> CGPoint in
+            CGPoint(
+                x: (pt.x * CGFloat(imageWidth) - CGFloat(cropBox.x)) * sx,
+                y: (CGFloat(cropBox.height) - (pt.y * CGFloat(imageHeight) - CGFloat(cropBox.y))) * sy
+            )
+        }
+        if mapped.count == 1 {
+            let p = mapped[0]
+            ctx.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
+        } else {
+            ctx.move(to: mapped[0])
+            for p in mapped.dropFirst() { ctx.addLine(to: p) }
+            ctx.strokePath()
+        }
     }
     return pb
 }

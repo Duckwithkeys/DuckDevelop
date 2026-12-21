@@ -323,24 +323,28 @@ final class DuckDevelopModel: ObservableObject {
     @Published var exportSuperRes: SuperResolutionMode = .off
     @Published var exportDeband: DebandLevel = .off
     @Published var repairMode: RepairMode = .aiRemove
-    @Published var repairBrushRadius: CGFloat = 0.035
+    @Published var repairBrushRadius: CGFloat = 0.012
     @Published var repairFeather: CGFloat = 0.45
     @Published var repairOpacity: CGFloat = 1.0
-    @Published var repairStrokePoints: [CGPoint] = []
+    @Published var repairStrokes: [[CGPoint]] = []
     @Published var cloneSourcePoint: CGPoint? = nil
     @Published var isApplyingRepair = false
 
+    var hasRepairStrokes: Bool {
+        repairStrokes.contains { !$0.isEmpty }
+    }
+
     func clearRepairStroke() {
-        repairStrokePoints.removeAll()
+        repairStrokes.removeAll()
     }
 
     func applyRepairStroke() {
         guard let img = previewImage,
               let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              !repairStrokePoints.isEmpty else { return }
+              hasRepairStrokes else { return }
 
         let mode = repairMode
-        let points = repairStrokePoints
+        let strokes = repairStrokes.filter { !$0.isEmpty }
         let radius = repairBrushRadius
         let feather = repairFeather
         let opacity = repairOpacity
@@ -356,7 +360,7 @@ final class DuckDevelopModel: ObservableObject {
                 case .aiRemove:
                     resultCG = try await RepairService.applyLaMa(
                         to: cg,
-                        strokePoints: points,
+                        strokes: strokes,
                         radiusFraction: radius
                     )
                 case .clone:
@@ -370,7 +374,7 @@ final class DuckDevelopModel: ObservableObject {
                     resultCG = RepairService.applyCloneStamp(
                         to: cg,
                         sourceNormalized: src,
-                        targetsNormalized: points,
+                        strokes: strokes,
                         radiusFraction: radius,
                         feather: feather,
                         opacity: opacity
@@ -380,7 +384,7 @@ final class DuckDevelopModel: ObservableObject {
                 await MainActor.run { [weak self] in
                     self?.previewImage = outImage
                     self?.previewBuffer = nil
-                    self?.repairStrokePoints.removeAll()
+                    self?.repairStrokes.removeAll()
                     self?.isApplyingRepair = false
                     self?.recordHistory(mode == .aiRemove ? "AI Remove (LaMa)" : "Clone Stamp")
                     self?.statusBanner = mode == .aiRemove ? "AI Remove applied" : "Clone Stamp applied"
