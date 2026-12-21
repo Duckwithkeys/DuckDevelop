@@ -759,8 +759,10 @@ struct DuckDevelopView: View {
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     }
+                    .frame(width: geo.size.width, height: geo.size.height)
                 } else {
                     emptyWelcomeView
+                        .frame(width: geo.size.width, height: geo.size.height)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
