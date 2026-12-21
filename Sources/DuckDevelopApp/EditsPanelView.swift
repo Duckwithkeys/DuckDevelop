@@ -1006,28 +1006,61 @@ struct EditsPanelView: View {
 
     private func panel<Content: View>(_ id: String, title: String, @ViewBuilder content: () -> Content) -> some View {
         let isOpen = expanded.contains(id)
+        let isEnabled = model.isPanelEnabled(id)
         return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    if isOpen { expanded.remove(id) } else { expanded.insert(id) }
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        if isOpen { expanded.remove(id) } else { expanded.insert(id) }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(title)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(isEnabled ? .secondary : .tertiary)
+                            .textCase(.uppercase)
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
                 }
-            } label: {
-                HStack {
-                    Text(title)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .textCase(.uppercase)
-                    Spacer()
+                .buttonStyle(.plain)
+
+                Toggle("", isOn: Binding(
+                    get: { model.isPanelEnabled(id) },
+                    set: { model.setPanelEnabled(id, enabled: $0) }
+                ))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .controlSize(.mini)
+                .help(isEnabled ? "Bypass \(title)" : "Enable \(title)")
+
+                Button {
+                    model.resetPanel(id)
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .help("Reset \(title)")
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        if isOpen { expanded.remove(id) } else { expanded.insert(id) }
+                    }
+                } label: {
                     Image(systemName: isOpen ? "chevron.down" : "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.tertiary)
+                        .frame(width: 12)
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
 
             if isOpen {
                 content()
+                    .opacity(isEnabled ? 1.0 : 0.45)
+                    .disabled(!isEnabled)
             }
         }
         .padding(10)

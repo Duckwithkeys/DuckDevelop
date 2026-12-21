@@ -376,6 +376,9 @@ final class DuckDevelopModel: ObservableObject {
     @Published var mixerTATComponent: UInt8 = 0 // 0=Hue, 1=Sat, 2=Lum
     @Published var isPointColorPickerActive = false
     @Published var detectedLensName: String = ""
+    @Published var disabledPanels: Set<String> = []
+    private var panelControlSnapshots: [String: [String: Float]] = [:]
+    private var panelExtSnapshots: [String: ExtendedState] = [:]
     @Published var cropAspectRatio: CropAspectRatio = .free
     @Published var cropOverlay: CropOverlayType = .ruleOfThirds
     @Published var spotModeIsClone = false
@@ -584,6 +587,175 @@ final class DuckDevelopModel: ObservableObject {
         }
     }
 
+    // MARK: - Per-Panel On/Off Switches & Resets
+
+    static func controlIDs(forPanel id: String) -> [String] {
+        switch id {
+        case "wb":
+            return ["temperature", "tint", "incremental_temperature", "incremental_tint"]
+        case "tone":
+            return ["exposure", "contrast", "highlights", "shadows", "whites", "blacks"]
+        case "presence":
+            return ["texture", "clarity", "dehaze", "vibrance", "saturation"]
+        case "levels":
+            return ["black_point", "midtone", "white_point"]
+        case "detail":
+            return ["sharpening_amount", "sharpening_radius", "sharpening_detail", "sharpening_masking"]
+        case "noise":
+            return ["luminance_noise", "luminance_detail", "luminance_contrast", "color_noise", "color_noise_detail", "color_noise_smoothness"]
+        case "ai_denoise":
+            return ["ai_denoise_amount"]
+        case "transform":
+            return ["transform_vertical", "transform_horizontal", "transform_rotate", "transform_aspect", "transform_scale", "transform_offset_x", "transform_offset_y"]
+        case "effects":
+            return ["vignette_amount", "vignette_midpoint", "vignette_feather", "grain_amount", "grain_size", "grain_roughness"]
+        case "calibration":
+            return ["shadow_tint", "red_primary_hue", "red_primary_saturation", "green_primary_hue", "green_primary_saturation", "blue_primary_hue", "blue_primary_saturation"]
+        default:
+            return []
+        }
+    }
+
+    func isPanelEnabled(_ id: String) -> Bool {
+        !disabledPanels.contains(id)
+    }
+
+    func setPanelEnabled(_ id: String, enabled: Bool) {
+        if enabled {
+            guard disabledPanels.remove(id) != nil else { return }
+            if let snap = panelControlSnapshots.removeValue(forKey: id) {
+                for (cid, val) in snap {
+                    setControl(id: cid, value: val, held: false)
+                }
+            }
+            if let extSnap = panelExtSnapshots.removeValue(forKey: id) {
+                restoreExtended(forPanel: id, from: extSnap)
+            }
+            refreshHistoryAndState(label: "Enable \(id.capitalized)")
+        } else {
+            guard disabledPanels.insert(id).inserted else { return }
+            var snap: [String: Float] = [:]
+            for cid in Self.controlIDs(forPanel: id) {
+                if let c = controls[cid] { snap[cid] = c.value }
+            }
+            if !snap.isEmpty { panelControlSnapshots[id] = snap }
+            if let ext = extended { panelExtSnapshots[id] = ext }
+            resetPanelValuesOnly(id)
+            refreshHistoryAndState(label: "Bypass \(id.capitalized)")
+        }
+    }
+
+    func resetPanel(_ id: String) {
+        disabledPanels.remove(id)
+        panelControlSnapshots.removeValue(forKey: id)
+        panelExtSnapshots.removeValue(forKey: id)
+        resetPanelValuesOnly(id)
+        refreshHistoryAndState(label: "Reset \(id.capitalized)")
+    }
+
+    private func resetPanelValuesOnly(_ id: String) {
+        guard let editor, let key = currentKey else { return }
+        for cid in Self.controlIDs(forPanel: id) {
+            if let updated = try? editor.resetParameter(key: key, name: cid) {
+                controls[updated.id] = updated
+            }
+        }
+        switch id {
+        case "curve":
+            if let c = try? editor.curveReset(key: key) {
+                curveState = c
+            }
+        case "mixer":
+            if let ext = extended {
+                for ch in ext.hsl {
+                    _ = try? editor.setHsl(key: key, channel: ch.index, component: 0, value: 0, held: false)
+                    _ = try? editor.setHsl(key: key, channel: ch.index, component: 1, value: 0, held: false)
+                    _ = try? editor.setHsl(key: key, channel: ch.index, component: 2, value: 0, held: false)
+                }
+                if ext.monochrome {
+                    _ = try? editor.setMonochrome(key: key, on: false)
+                }
+                for ch in 0..<8 {
+                    _ = try? editor.setGrayMix(key: key, channel: UInt8(ch), value: 0, held: false)
+                }
+                extended = try? editor.extendedState(key: key)
+            }
+        case "grading":
+            for r in 0..<4 {
+                _ = try? editor.setGradingWheel(key: key, region: UInt8(r), hue: 0, saturation: 0, luminance: 0, held: false)
+            }
+            _ = try? editor.setGradingBlendBalance(key: key, blending: 0.5, balance: 0, held: false)
+            extended = try? editor.extendedState(key: key)
+        case "ai_denoise":
+            setAIDenoise(false)
+        case "lens":
+            _ = try? editor.setLensFlag(key: key, flag: "builtin", on: false)
+            _ = try? editor.setLensFlag(key: key, flag: "profile", on: false)
+            _ = try? editor.setLensFlag(key: key, flag: "ca", on: false)
+            extended = try? editor.extendedState(key: key)
+        case "distortion":
+            _ = try? editor.setLensSlider(key: key, name: "distortion", value: 1.0, held: false)
+            _ = try? editor.setLensSlider(key: key, name: "manual_distortion", value: 0.0, held: false)
+            extended = try? editor.extendedState(key: key)
+        case "defringe":
+            _ = try? editor.setLensSlider(key: key, name: "defringe_purple", value: 0.0, held: false)
+            _ = try? editor.setLensSlider(key: key, name: "defringe_green", value: 0.0, held: false)
+            extended = try? editor.extendedState(key: key)
+        case "vignetting":
+            _ = try? editor.setLensSlider(key: key, name: "vignetting", value: 1.0, held: false)
+            _ = try? editor.setLensSlider(key: key, name: "lens_vignette", value: 0.0, held: false)
+            _ = try? editor.setLensSlider(key: key, name: "lens_vignette_midpoint", value: 0.5, held: false)
+            extended = try? editor.extendedState(key: key)
+        case "effects":
+            _ = try? editor.setEffectExtra(key: key, name: "vignette_roundness", value: 0.0, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "vignette_highlights", value: 0.0, held: false)
+            extended = try? editor.extendedState(key: key)
+        default:
+            break
+        }
+    }
+
+    private func restoreExtended(forPanel id: String, from snap: ExtendedState) {
+        guard let editor, let key = currentKey else { return }
+        switch id {
+        case "mixer":
+            for ch in snap.hsl {
+                _ = try? editor.setHsl(key: key, channel: ch.index, component: 0, value: ch.hue, held: false)
+                _ = try? editor.setHsl(key: key, channel: ch.index, component: 1, value: ch.saturation, held: false)
+                _ = try? editor.setHsl(key: key, channel: ch.index, component: 2, value: ch.luminance, held: false)
+            }
+            _ = try? editor.setMonochrome(key: key, on: snap.monochrome)
+            for (i, v) in snap.grayMix.enumerated() {
+                _ = try? editor.setGrayMix(key: key, channel: UInt8(i), value: v, held: false)
+            }
+        case "grading":
+            for w in snap.grading {
+                _ = try? editor.setGradingWheel(key: key, region: w.index, hue: w.hue, saturation: w.saturation, luminance: w.luminance, held: false)
+            }
+            _ = try? editor.setGradingBlendBalance(key: key, blending: snap.gradingBlending, balance: snap.gradingBalance, held: false)
+        case "lens":
+            _ = try? editor.setLensFlag(key: key, flag: "builtin", on: snap.lens.builtin)
+            _ = try? editor.setLensFlag(key: key, flag: "profile", on: snap.lens.profile)
+            _ = try? editor.setLensFlag(key: key, flag: "ca", on: snap.lens.ca)
+        case "distortion":
+            _ = try? editor.setLensSlider(key: key, name: "distortion", value: snap.lens.distortion, held: false)
+            _ = try? editor.setLensSlider(key: key, name: "manual_distortion", value: snap.lens.manualDistortion, held: false)
+        case "defringe":
+            _ = try? editor.setLensSlider(key: key, name: "defringe_purple", value: snap.lens.defringePurple, held: false)
+            _ = try? editor.setLensSlider(key: key, name: "defringe_green", value: snap.lens.defringeGreen, held: false)
+        case "vignetting":
+            _ = try? editor.setLensSlider(key: key, name: "vignetting", value: snap.lens.vignetting, held: false)
+            _ = try? editor.setLensSlider(key: key, name: "lens_vignette", value: snap.lens.lensVignette, held: false)
+            _ = try? editor.setLensSlider(key: key, name: "lens_vignette_midpoint", value: snap.lens.lensVignetteMidpoint, held: false)
+        case "effects":
+            _ = try? editor.setEffectExtra(key: key, name: "vignette_roundness", value: snap.vignetteRoundness, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "vignette_highlights", value: snap.vignetteHighlights, held: false)
+        default:
+            break
+        }
+        extended = try? editor.extendedState(key: key)
+    }
+
     // MARK: - Point Color, Mixer TAT, Effects Extras & Monochrome
 
     func sampleRGBAtNormalizedPoint(_ nx: CGFloat, _ ny: CGFloat) -> (r: Float, g: Float, b: Float)? {
@@ -789,6 +961,9 @@ final class DuckDevelopModel: ObservableObject {
         panOffset = .zero
         scopeData = nil
         history = nil
+        disabledPanels = []
+        panelControlSnapshots = [:]
+        panelExtSnapshots = [:]
         activeTab = .edits
         statusBanner = nil
         showExportSheet = false
