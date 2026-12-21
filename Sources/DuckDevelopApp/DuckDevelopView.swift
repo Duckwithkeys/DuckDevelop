@@ -21,66 +21,56 @@ struct DuckDevelopView: View {
     @State private var scrollMonitor: Any?
 
     var body: some View {
-        HStack(spacing: 0) {
-            // Left: Photo Canvas + Floating Liquid Glass Filmstrip & Toast
-            ZStack {
-                Color(red: 0.145, green: 0.145, blue: 0.152)
-                    .ignoresSafeArea()
+        ZStack {
+            Color(red: 0.145, green: 0.145, blue: 0.152)
+                .ignoresSafeArea()
 
-                photoCanvas
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            photoCanvas
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // Floating Liquid Glass Filmstrip (centered inside canvas pane, never under sidebar!)
-                if model.filmstrip.count > 1 {
-                    VStack {
-                        Spacer()
-                        filmstripBar
-                            .padding(.horizontal, 14)
-                            .padding(.bottom, 12)
-                    }
-                }
-
-                // Transient Status Toast (top-center below toolbar — never covers filmstrip!)
-                if let msg = model.statusBanner {
-                    VStack {
-                        HStack(spacing: 8) {
-                            Text(msg)
-                                .font(.system(size: 11, weight: .medium))
-                                .lineLimit(2)
-                            Button {
-                                model.statusBanner = nil
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
+            // Floating Liquid Glass Filmstrip (centered inside canvas pane, never under inspector!)
+            if model.filmstrip.count > 1 {
+                VStack {
+                    Spacer()
+                    filmstripBar
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .duckGlassCapsule()
-                        .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
-                        .padding(.top, 12)
-                        Spacer()
-                    }
+                        .padding(.bottom, 12)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            // Right: Continuous Edge-to-Edge Full-Height Liquid Glass Sidebar (matches DuckSort)
-            if model.showInspector && model.pairedSource != nil {
-                Rectangle()
-                    .fill(Color.white.opacity(0.10))
-                    .frame(width: 1)
-                    .ignoresSafeArea(edges: .vertical)
-
-                inspectorPanel
-                    .frame(width: 340)
-                    .frame(maxHeight: .infinity)
-                    .ignoresSafeArea(edges: .bottom)
+            // Transient Status Toast (top-center below toolbar — never covers filmstrip!)
+            if let msg = model.statusBanner {
+                VStack {
+                    HStack(spacing: 8) {
+                        Text(msg)
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(2)
+                        Button {
+                            model.statusBanner = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .duckGlassCapsule()
+                    .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+                    .padding(.top, 12)
+                    Spacer()
+                }
             }
         }
         .frame(minWidth: 1120, minHeight: 700)
+        .inspector(isPresented: Binding(
+            get: { model.showInspector && model.pairedSource != nil },
+            set: { model.showInspector = $0 }
+        )) {
+            inspectorPanel
+                .inspectorColumnWidth(min: 310, ideal: 340, max: 420)
+        }
         .toolbar { nativeToolbar }
         .focusable()
         .focusEffectDisabled()
@@ -246,6 +236,9 @@ struct DuckDevelopView: View {
                     }
                     .buttonStyle(.plain)
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .duckGlassCapsule()
             }
         }
 
@@ -411,49 +404,70 @@ struct DuckDevelopView: View {
                     .frame(width: imgRect.width, height: imgRect.height)
                     .position(x: imgRect.midX, y: imgRect.midY)
 
-                    // Transparent SwiftUI gesture layer ABOVE MTKView so drag-to-pan & pinch work reliably!
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .frame(width: availRect.width, height: availRect.height)
-                        .position(x: availRect.midX, y: availRect.midY)
-                        .onTapGesture(count: 2) {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                if abs(model.zoomScale - 1.0) > 0.05 {
+                    // Transparent SwiftUI gesture layer ABOVE MTKView (only intercepts when panning is allowed, never blocks Crop or Masks!)
+                    if canPan {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .frame(width: availRect.width, height: availRect.height)
+                            .position(x: availRect.midX, y: availRect.midY)
+                            .onTapGesture(count: 2) {
+                                withAnimation(.easeInOut(duration: 0.18)) {
                                     model.zoomScale = 1.0
                                     model.panOffset = .zero
-                                } else {
-                                    model.zoomScale = 2.5
                                 }
                             }
-                        }
-                        .gesture(
-                            DragGesture(minimumDistance: 2)
-                                .onChanged { val in
-                                    guard canPan else { return }
-                                    if panStartOffset == nil { panStartOffset = model.panOffset }
-                                    let base = panStartOffset ?? .zero
-                                    model.panOffset = CGSize(
-                                        width: base.width + val.translation.width,
-                                        height: base.height + val.translation.height
-                                    )
+                            .gesture(
+                                DragGesture(minimumDistance: 2)
+                                    .onChanged { val in
+                                        if panStartOffset == nil { panStartOffset = model.panOffset }
+                                        let base = panStartOffset ?? .zero
+                                        model.panOffset = CGSize(
+                                            width: base.width + val.translation.width,
+                                            height: base.height + val.translation.height
+                                        )
+                                    }
+                                    .onEnded { _ in
+                                        panStartOffset = nil
+                                    }
+                            )
+                            .simultaneousGesture(
+                                MagnificationGesture()
+                                    .onChanged { val in
+                                        if pinchStartZoom == nil { pinchStartZoom = model.zoomScale }
+                                        let base = pinchStartZoom ?? 1.0
+                                        let next = min(16.0, max(0.5, base * val))
+                                        model.zoomScale = next
+                                        if next <= 1.01 { model.panOffset = .zero }
+                                    }
+                                    .onEnded { _ in
+                                        pinchStartZoom = nil
+                                    }
+                            )
+                    } else if model.activeTab != .crop && model.activeTab != .masks {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .frame(width: availRect.width, height: availRect.height)
+                            .position(x: availRect.midX, y: availRect.midY)
+                            .onTapGesture(count: 2) {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    model.zoomScale = abs(model.zoomScale - 1.0) > 0.05 ? 1.0 : 2.5
+                                    model.panOffset = .zero
                                 }
-                                .onEnded { _ in
-                                    panStartOffset = nil
-                                }
-                        )
-                        .simultaneousGesture(
-                            MagnificationGesture()
-                                .onChanged { val in
-                                    if pinchStartZoom == nil { pinchStartZoom = model.zoomScale }
-                                    let base = pinchStartZoom ?? 1.0
-                                    let next = min(16.0, max(0.5, base * val))
-                                    model.zoomScale = next
-                                    if next <= 1.01 { model.panOffset = .zero }
-                                }
-                                .onEnded { _ in
-                                    pinchStartZoom = nil
-                                }
-                        )
+                            }
+                            .simultaneousGesture(
+                                MagnificationGesture()
+                                    .onChanged { val in
+                                        if pinchStartZoom == nil { pinchStartZoom = model.zoomScale }
+                                        let base = pinchStartZoom ?? 1.0
+                                        let next = min(16.0, max(0.5, base * val))
+                                        model.zoomScale = next
+                                        if next <= 1.01 { model.panOffset = .zero }
+                                    }
+                                    .onEnded { _ in
+                                        pinchStartZoom = nil
+                                    }
+                            )
+                    }
 
                     // Razor-sharp 100% native-pixel Metal tile overlay when zoomed in!
                     if model.zoomScale > 1.05,
