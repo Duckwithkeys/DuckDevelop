@@ -932,6 +932,15 @@ final class DuckDevelopModel: ObservableObject {
             statusBanner = "No supported RAW or JPEG photos found."
             return
         }
+        // Automatically clean up any empty/unedited .duckdevelop sidecars on open
+        for item in items {
+            if let sidecar = item.source.recipeSidecarURL,
+               FileManager.default.fileExists(atPath: sidecar.path),
+               Self.isRecipeFileUnedited(sidecar) {
+                try? FileManager.default.removeItem(at: sidecar)
+                notifyDuckSortEdited(sidecarURL: sidecar, removed: true)
+            }
+        }
         filmstrip = items
         currentFilmstripIndex = 0
         loadFilmstripItem(at: 0)
@@ -948,7 +957,7 @@ final class DuckDevelopModel: ObservableObject {
         beforeImage = nil
         customBeforeRecipeJSON = nil
         autoSaveTask?.cancel()
-        if currentKey != nil, pairedSource != nil {
+        if currentKey != nil, pairedSource != nil, (history?.unsaved == true || pendingResetSidecarDeletion) {
             saveRecipe(silent: true)
         }
         currentKey = nil
@@ -2129,8 +2138,20 @@ final class DuckDevelopModel: ObservableObject {
             }
             return
         }
+        if silent && history?.unsaved != true {
+            return
+        }
         do {
             try editor.saveEdit(key: key, path: dest.path)
+            if Self.isRecipeFileUnedited(dest) {
+                try? FileManager.default.removeItem(at: dest)
+                notifyDuckSortEdited(sidecarURL: dest, removed: true)
+                history = editor.history()
+                if !silent {
+                    statusBanner = "No edits to save"
+                }
+                return
+            }
             history = editor.history()
             notifyDuckSortEdited(sidecarURL: dest, removed: false)
             if !silent {
@@ -2141,6 +2162,80 @@ final class DuckDevelopModel: ObservableObject {
                 statusBanner = "Save failed: \(error.localizedDescription)"
             }
         }
+    }
+
+    /// Returns `true` when a `.duckdevelop` JSON sidecar contains only default/neutral values
+    /// (nothing actually modifying the image).
+    static func isRecipeFileUnedited(_ url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let recipe = root["recipe"] as? [String: Any] else {
+            return false
+        }
+        func isZero(_ v: Any?) -> Bool {
+            guard let n = v as? NSNumber else { return true }
+            return abs(n.doubleValue) < 1e-4
+        }
+        func isVal(_ v: Any?, _ target: Double) -> Bool {
+            guard let n = v as? NSNumber else { return true }
+            return abs(n.doubleValue - target) < 1e-4
+        }
+        func allZero(_ arr: [[Double]]) -> Bool {
+            arr.allSatisfy { $0.allSatisfy { abs($0) < 1e-4 } }
+        }
+        func isDefaultCurve(_ curve: [String: Any]?) -> Bool {
+            guard let pts = curve?["points"] as? [[Double]] else { return true }
+            return pts.count == 2
+                && pts[0].count == 2 && abs(pts[0][0]) < 1e-4 && abs(pts[0][1]) < 1e-4
+                && pts[1].count == 2 && abs(pts[1][0] - 1.0) < 1e-4 && abs(pts[1][1] - 1.0) < 1e-4
+        }
+
+        // Core scalar sliders
+        let zeroKeys = [
+            "exposure", "tint", "contrast", "highlights", "shadows", "whites", "blacks",
+            "black_point", "saturation", "vibrance", "noise_luma", "noise_chroma",
+            "sharpening", "straighten", "rotation"
+        ]
+        for k in zeroKeys where !isZero(recipe[k]) { return false }
+        if !isVal(recipe["white_point"], 1.0) { return false }
+        if !isVal(recipe["midtone"], 1.0) { return false }
+        if (recipe["flip_x"] as? Bool) == true || (recipe["flip_y"] as? Bool) == true { return false }
+        if let preset = recipe["preset_name"] as? String, !preset.isEmpty { return false }
+        if let masks = recipe["masks"] as? [Any], !masks.isEmpty { return false }
+        if let spots = recipe["spots"] as? [Any], !spots.isEmpty { return false }
+        if let redeye = recipe["red_eyes"] as? [Any], !redeye.isEmpty { return false }
+
+        // Crop
+        if let crop = recipe["crop"] as? [Double], crop.count == 4 {
+            if abs(crop[0]) > 1e-4 || abs(crop[1]) > 1e-4 || abs(crop[2] - 1.0) > 1e-4 || abs(crop[3] - 1.0) > 1e-4 {
+                return false
+            }
+        }
+        // Tone curve
+        if !isDefaultCurve(recipe["curve"] as? [String: Any]) { return false }
+        // HSL & Color Grading
+        if let hsl = recipe["hsl"] as? [[Double]], !allZero(hsl) { return false }
+        if let grading = recipe["grading"] as? [[Double]], !allZero(grading) { return false }
+        // Transform
+        if let t = recipe["transform"] as? [String: Any] {
+            for k in ["vertical", "horizontal", "rotate", "aspect", "offset_x", "offset_y"] where !isZero(t[k]) { return false }
+            if !isVal(t["scale"], 1.0) { return false }
+        }
+        // Effects
+        if let fx = recipe["effects"] as? [String: Any] {
+            for k in ["clarity", "texture", "dehaze", "grain", "vignette", "lens_vignette", "shadow_tint", "balance"] where !isZero(fx[k]) {
+                return false
+            }
+            if (fx["monochrome"] as? Bool) == true { return false }
+            if let param = fx["parametric"] as? [Double], param.contains(where: { abs($0) > 1e-4 }) { return false }
+            if let defringe = fx["defringe"] as? [Double], defringe.contains(where: { abs($0) > 1e-4 }) { return false }
+            if let g = fx["global_grade"] as? [Double], g.contains(where: { abs($0) > 1e-4 }) { return false }
+            if let cal = fx["calibration"] as? [[Double]], !allZero(cal) { return false }
+            if let chs = fx["channels"] as? [[String: Any]] {
+                for ch in chs where !isDefaultCurve(ch) { return false }
+            }
+        }
+        return true
     }
 
     private func scheduleAutoSave() {
