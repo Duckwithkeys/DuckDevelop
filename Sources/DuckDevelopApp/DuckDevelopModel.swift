@@ -1243,12 +1243,31 @@ final class DuckDevelopModel: ObservableObject {
 
         Task.detached(priority: .userInitiated) {
             do {
-                let opened = try editor.open(key: key, path: activeURL.path, recipePath: recipePath)
+                let opened: Opened
+                var proxyNotice: String? = nil
+                do {
+                    opened = try editor.open(key: key, path: activeURL.path, recipePath: recipePath)
+                } catch let err as EditorError where Self.friendlyMessage(err).localizedCaseInsensitiveContains("too large") {
+                    await MainActor.run { [weak self] in
+                        guard let self, self.currentKey == key else { return }
+                        self.statusBanner = "Preparing high-res preview for oversized photo..."
+                    }
+                    guard let proxy = Self.makeOversizeProxy(for: activeURL) else {
+                        throw err
+                    }
+                    opened = try editor.open(key: key, path: proxy.url.path, recipePath: recipePath)
+                    let mp = Int((Double(proxy.origW) * Double(proxy.origH) / 1_000_000.0).rounded())
+                    proxyNotice = "Opened \(proxy.origW)×\(proxy.origH) (\(mp) MP) as \(proxy.proxyW)×\(proxy.proxyH) preview"
+                }
                 let ext = try? editor.extendedState(key: key)
+                let notice = proxyNotice
                 await MainActor.run { [weak self] in
                     guard let self, self.currentKey == key else { return }
                     self.apply(state: opened.state)
                     self.extended = ext
+                    if let notice {
+                        self.statusBanner = notice
+                    }
                     if self.beforeAfterMode != .off {
                         self.refreshBeforeImage()
                     }
@@ -1276,6 +1295,55 @@ final class DuckDevelopModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Generates (and caches in tmp) a high-resolution subsampled proxy for >150 MP raster photos
+    /// (such as 4× Super-Resolution exports or giant panoramas) using ImageIO's low-memory decoder.
+    private nonisolated static func makeOversizeProxy(for url: URL) -> (url: URL, origW: Int, origH: Int, proxyW: Int, proxyH: Int)? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        let origW = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        let origH = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
+        guard origW > 0, origH > 0 else { return nil }
+
+        let targetMaxPixel = DevelopMath.oversizeProxyMaxEdge(width: origW, height: origH)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = Int64(((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0).rounded())
+
+        let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("DuckDevelop-OversizeProxy", isDirectory: true)
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+
+        var hash: UInt64 = 14695981039346656037
+        for byte in "\(url.path)|\(size)|\(mtime)|\(targetMaxPixel)".utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        let proxyURL = cacheDir.appendingPathComponent("proxy-\(String(hash, radix: 16)).jpg")
+
+        if FileManager.default.fileExists(atPath: proxyURL.path),
+           let cachedSrc = CGImageSourceCreateWithURL(proxyURL as CFURL, nil),
+           let cachedProps = CGImageSourceCopyPropertiesAtIndex(cachedSrc, 0, nil) as? [CFString: Any],
+           let cw = cachedProps[kCGImagePropertyPixelWidth] as? Int,
+           let ch = cachedProps[kCGImagePropertyPixelHeight] as? Int,
+           cw > 0, ch > 0 {
+            return (proxyURL, origW, origH, cw, ch)
+        }
+
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: targetMaxPixel,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: false,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        guard let dest = CGImageDestinationCreateWithURL(proxyURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let destOpts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.96]
+        CGImageDestinationAddImage(dest, cg, destOpts as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return (proxyURL, origW, origH, cg.width, cg.height)
     }
 
     // MARK: - Full-Resolution 1:1 Pixel Viewport Zoom (RAWmakase View::Region)

@@ -204,4 +204,21 @@ public extension DevelopMath {
         let idx = ((y & 3) << 2) | (x & 3)
         return (matrix[idx] + 0.5) / 16.0 - 0.5
     }
+
+    /// Computes a safe max-edge pixel size for previewing oversized (>150 MP) raster photos
+    /// so they stay comfortably under RAWmakase's 150 MP decode cap and Metal's 16,384 px texture limit.
+    static func oversizeProxyMaxEdge(
+        width: Int,
+        height: Int,
+        maxPixels: Int = 120_000_000,
+        maxEdge: Int = 12_000
+    ) -> Int {
+        guard width > 0, height > 0 else { return maxEdge }
+        let origMax = Double(max(width, height))
+        let totalPx = Double(width) * Double(height)
+        let pixelScale = sqrt(Double(maxPixels) / max(1.0, totalPx))
+        let edgeScale = Double(maxEdge) / max(1.0, origMax)
+        let scale = min(1.0, min(pixelScale, edgeScale))
+        return max(2048, Int((origMax * scale).rounded(.down)))
+    }
 }

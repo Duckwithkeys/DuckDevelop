@@ -115,4 +115,23 @@ struct DuckDevelopCoreTests {
         }
         #expect(abs(sum) < 1e-4)
     }
+
+    @Test("Oversize proxy max edge keeps huge 4x Super-Res images under 120 MP and 12000 px")
+    func oversizeProxySizing() {
+        // 4x Super-Res of a 26 MP Fujifilm RAF (24960 x 16640 = 415 MP)
+        let edge4x = DevelopMath.oversizeProxyMaxEdge(width: 24960, height: 16640)
+        #expect(edge4x <= 12_000)
+        #expect(edge4x >= 2048)
+        let scale4x = Double(edge4x) / 24960.0
+        let px4x = (24960.0 * scale4x) * (16640.0 * scale4x)
+        #expect(px4x <= 120_000_000.0)
+
+        // Wide panorama (40000 x 6000 = 240 MP)
+        let edgePano = DevelopMath.oversizeProxyMaxEdge(width: 40000, height: 6000)
+        #expect(edgePano == 12_000)
+
+        // Normal 26 MP image stays unscaled
+        let edgeNormal = DevelopMath.oversizeProxyMaxEdge(width: 6240, height: 4160)
+        #expect(edgeNormal == 6240)
+    }
 }

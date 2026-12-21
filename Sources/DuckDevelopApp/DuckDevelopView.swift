@@ -1080,9 +1080,10 @@ struct ExportOptionsSheet: View {
                             height: Int(info.height),
                             mode: model.exportSuperRes
                         )
+                        let mp = Int((Double(out.width) * Double(out.height) / 1_000_000.0).rounded())
                         Text(model.exportSuperRes == .off
                              ? "\(info.width) × \(info.height)"
-                             : "\(info.width) × \(info.height) → \(out.width) × \(out.height)")
+                             : "\(info.width) × \(info.height) → \(out.width) × \(out.height) (\(mp) MP)")
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .foregroundStyle(model.exportSuperRes == .off ? Color.secondary : Color.accentColor)
                     }
