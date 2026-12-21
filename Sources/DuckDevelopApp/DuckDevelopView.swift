@@ -113,6 +113,9 @@ struct DuckDevelopView: View {
         .sheet(isPresented: $model.showMergeSheet) {
             MergeSheetView(model: model)
         }
+        .sheet(isPresented: $model.showExtensionsSheet) {
+            ExtensionsSheetView()
+        }
     }
 
     // MARK: - Native macOS Unified Top Toolbar (Matches DuckSort)
@@ -263,6 +266,9 @@ struct DuckDevelopView: View {
                         model.showMergeSheet = true
                     }
                     .disabled(model.filmstrip.compactMap(\.source.rawURL).count < 2)
+                    Button("Plugins…") {
+                        model.showExtensionsSheet = true
+                    }
                     Divider()
                     Button("Save Recipe (⌘S)") { model.saveRecipe() }
                     Button("Revert to Original", role: .destructive) { model.resetAll() }

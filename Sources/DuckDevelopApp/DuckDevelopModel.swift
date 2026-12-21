@@ -391,6 +391,7 @@ final class DuckDevelopModel: ObservableObject {
     @Published var beforeAfterSplit: CGFloat = 0.5
     @Published var customBeforeRecipeJSON: String?
     @Published var showMergeSheet = false
+    @Published var showExtensionsSheet = false
     @Published var mergeMode: Int = 0
     @Published var isMerging = false
     @Published var mergeStageText: String = ""
