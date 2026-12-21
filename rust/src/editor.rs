@@ -537,7 +537,23 @@ impl Editor {
     // MARK: - Extended Develop State (Crop, HSL, Grading, Lens, Retouch, Red-Eye, Masks)
 
     pub fn extended_state(&self, key: u64) -> Result<ExtendedState> {
-        self.read(key, |c| extract_extended(c.session().recipe()))?
+        self.read(key, |c| {
+            let recipe = c.session().recipe();
+            let mut ext = extract_extended(recipe)?;
+            if !ext.masks.is_empty() {
+                let image = c.image();
+                for m in &mut ext.masks {
+                    if let Some((pw, ph, alpha)) =
+                        image.mask_overlay_weights(recipe, m.index as usize, 480)
+                    {
+                        m.preview_w = pw;
+                        m.preview_h = ph;
+                        m.preview_alpha = alpha;
+                    }
+                }
+            }
+            Ok(ext)
+        })?
     }
 
     pub fn apply_wb_preset(&self, key: u64, preset: String) -> Result<EditorState> {
