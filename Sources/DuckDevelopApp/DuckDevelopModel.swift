@@ -423,9 +423,13 @@ final class DuckDevelopModel: ObservableObject {
                     self.canUndoRepair = true
                     self.previewImage = outImage
                     self.previewBuffer = nil
-                    // Clear zoomed-in region tile so the repair appears IMMEDIATELY at every zoom level!
+                    // Exit zoomed-in region tile mode so future Edits (Exposure, Color, etc.) render full-frame with repairs preserved!
                     self.regionImage = nil
                     self.regionRectNormalized = nil
+                    if self.isInRegionView {
+                        self.isInRegionView = false
+                        self.editor?.setView(maxEdge: 2048)
+                    }
                     self.repairStrokes.removeAll()
                     self.isApplyingRepair = false
                     self.recordHistory(mode == .aiRemove ? "AI Remove (LaMa)" : "Clone Stamp")
@@ -559,6 +563,7 @@ final class DuckDevelopModel: ObservableObject {
     private var autoSaveTask: Task<Void, Never>?
     private var pendingResetSidecarDeletion = false
     private var viewportRegionTask: Task<Void, Never>?
+    private var repairReplayTask: Task<Void, Never>?
     private var isInRegionView = false
 
     init() {
@@ -692,9 +697,14 @@ final class DuckDevelopModel: ObservableObject {
                 if let reg = region, reg.count == 4,
                    let info = self.photoInfo, info.width > 0, info.height > 0 {
                     // Never stomp over active Clone Stamp / LaMa repairs with an un-repaired RAWmakase region tile!
+                    // Also switch RAWmakase back to full-frame view so subsequent slider edits render immediately.
                     guard self.appliedRepairOps.isEmpty else {
                         self.regionImage = nil
                         self.regionRectNormalized = nil
+                        if self.isInRegionView {
+                            self.isInRegionView = false
+                            self.editor?.setView(maxEdge: 2048)
+                        }
                         self.isLoading = false
                         return
                     }
@@ -719,9 +729,22 @@ final class DuckDevelopModel: ObservableObject {
                     if !self.appliedRepairOps.isEmpty,
                        let baseCG = image?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
                         let ops = self.appliedRepairOps
-                        Task.detached(priority: .userInitiated) {
+                        let hasAI = ops.contains { $0.mode == .aiRemove }
+                        // Show the updated edit frame immediately when LaMa is in the stack so dragging sliders stays 60fps!
+                        if hasAI {
+                            self.previewImage = image
+                            self.previewBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: rev)
+                        }
+                        self.repairReplayTask?.cancel()
+                        self.repairReplayTask = Task.detached(priority: .userInitiated) {
+                            if hasAI {
+                                // Debounce Core ML LaMa replay until slider drag settles (~180ms)
+                                try? await Task.sleep(nanoseconds: 180_000_000)
+                                guard !Task.isCancelled else { return }
+                            }
                             var cg = baseCG
                             for op in ops {
+                                guard !Task.isCancelled else { return }
                                 switch op.mode {
                                 case .aiRemove:
                                     if let healed = try? await RepairService.applyLaMa(
@@ -742,14 +765,16 @@ final class DuckDevelopModel: ObservableObject {
                                     }
                                 }
                             }
+                            guard !Task.isCancelled else { return }
                             let repaired = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
                             await MainActor.run { [weak self] in
-                                guard let self, rev >= self.shownRevision else { return }
+                                guard let self, rev >= self.shownRevision, !self.appliedRepairOps.isEmpty else { return }
                                 self.previewImage = repaired
                                 self.previewBuffer = nil
                             }
                         }
                     } else {
+                        self.repairReplayTask?.cancel()
                         self.previewImage = image
                         self.previewBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: rev)
                     }
