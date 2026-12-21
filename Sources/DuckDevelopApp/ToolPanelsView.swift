@@ -262,12 +262,13 @@ struct MaskingPanelView: View {
                                         .foregroundStyle(m.hidden ? .secondary : .primary)
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel(m.hidden ? "Show mask \(m.name)" : "Hide mask \(m.name)")
 
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(m.name)
                                         .font(.system(size: 11, weight: .semibold))
                                     Text("\(m.components.count) component\(m.components.count == 1 ? "" : "s")\(m.invert ? " • Inverted" : "")")
-                                        .font(.system(size: 9))
+                                        .font(.system(size: 10))
                                         .foregroundStyle(.secondary)
                                 }
 
@@ -282,6 +283,8 @@ struct MaskingPanelView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .help("Invert Mask")
+                                .accessibilityLabel("Invert mask \(m.name)")
+                                .accessibilityAddTraits(m.invert ? .isSelected : [])
 
                                 Button {
                                     model.removeMask(index: m.index)
@@ -291,6 +294,7 @@ struct MaskingPanelView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel("Delete mask \(m.name)")
                             }
                             .contentShape(Rectangle())
                             .onTapGesture {
@@ -316,10 +320,13 @@ struct MaskingPanelView: View {
                                                 model.removeMaskComponent(maskIndex: m.index, compIndex: comp.index)
                                             } label: {
                                                 Image(systemName: "xmark")
-                                                    .font(.system(size: 9))
+                                                    .font(.system(size: 10))
                                                     .foregroundStyle(.secondary)
+                                                    .frame(width: 20, height: 20)
+                                                    .contentShape(Rectangle())
                                             }
                                             .buttonStyle(.plain)
+                                            .accessibilityLabel("Remove component")
                                         }
                                     }
                                     .padding(.horizontal, 6)
@@ -517,7 +524,7 @@ struct MaskingPanelView: View {
                         .font(.system(size: 14))
                     if !installed {
                         Image(systemName: "arrow.down.circle.fill")
-                            .font(.system(size: 8))
+                            .font(.system(size: 10))
                             .foregroundStyle(.blue)
                             .offset(x: 6, y: -4)
                     }
@@ -605,7 +612,7 @@ struct HistoryPanelView: View {
                                 .lineLimit(1)
                             Spacer()
                             Text(entry.timestamp, style: .time)
-                                .font(.system(size: 9, design: .monospaced))
+                                .font(.system(size: 10, design: .monospaced))
                                 .foregroundStyle(.tertiary)
                         }
                         .padding(.vertical, 2)

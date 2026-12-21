@@ -428,6 +428,7 @@ final class DuckDevelopModel: ObservableObject {
     private var latestFrameHeight: UInt32 = 0
     private var downloadPollTimer: Timer?
     private var autoSaveTask: Task<Void, Never>?
+    private var pendingResetSidecarDeletion = false
     private var viewportRegionTask: Task<Void, Never>?
     private var isInRegionView = false
 
@@ -1273,10 +1274,7 @@ final class DuckDevelopModel: ObservableObject {
         if let st = try? editor.resetAll(key: key) {
             apply(state: st)
             refreshExtended()
-            if let sidecar = pairedSource?.recipeSidecarURL {
-                try? FileManager.default.removeItem(at: sidecar)
-                notifyDuckSortEdited(sidecarURL: sidecar, removed: true)
-            }
+            pendingResetSidecarDeletion = true
             recordHistory("Reset All Edits")
         }
     }
@@ -2097,6 +2095,7 @@ final class DuckDevelopModel: ObservableObject {
     func undo() {
         guard let editor, let key = currentKey else { return }
         if let st = try? editor.undo(key: key) {
+            pendingResetSidecarDeletion = false
             apply(state: st)
             refreshExtended()
             recordHistory("Undo")
@@ -2114,6 +2113,18 @@ final class DuckDevelopModel: ObservableObject {
 
     func saveRecipe(silent: Bool = false) {
         guard let editor, let key = currentKey, let dest = pairedSource?.recipeSidecarURL else { return }
+        if pendingResetSidecarDeletion {
+            pendingResetSidecarDeletion = false
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try? FileManager.default.removeItem(at: dest)
+                notifyDuckSortEdited(sidecarURL: dest, removed: true)
+            }
+            history = editor.history()
+            if !silent {
+                statusBanner = "Reverted to original"
+            }
+            return
+        }
         do {
             try editor.saveEdit(key: key, path: dest.path)
             history = editor.history()
@@ -2245,6 +2256,9 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     private func recordHistory(_ title: String) {
+        if title != "Reset All Edits" && title != "Undo" && title != "Redo" {
+            pendingResetSidecarDeletion = false
+        }
         historyEntries.append(HistoryEntry(title: title, timestamp: Date()))
         if historyEntries.count > 100 {
             historyEntries.removeFirst(historyEntries.count - 100)

@@ -238,12 +238,12 @@ struct InteractiveToneCurveView: View {
                     Spacer()
                 } else {
                     Text("Blacks • Shadows • Midtones • Highlights • Whites")
-                        .font(.system(size: 9.5))
+                        .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer()
                     Text("⌥-click to delete")
-                        .font(.system(size: 9.5))
+                        .font(.system(size: 10))
                         .foregroundStyle(.secondary.opacity(0.8))
                 }
             }

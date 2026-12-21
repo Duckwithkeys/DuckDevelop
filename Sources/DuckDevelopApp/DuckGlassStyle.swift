@@ -9,36 +9,76 @@
 
 import SwiftUI
 
-extension View {
-    @ViewBuilder
-    func duckGlassCapsule(interactive: Bool = false) -> some View {
+enum DuckTheme {
+    static let canvasBackground = Color(red: 0.145, green: 0.145, blue: 0.152)
+    static let editedBadgeFill = Color(red: 1.0, green: 0.72, blue: 0.22)     // #FFB838 — use black glyph (12.17:1)
+    static let rawBadgeFill = Color(red: 0.0, green: 0.376, blue: 0.875)      // #0060DF — use white text (~5.6:1)
+    static let renderedBadgeFill = Color(red: 0.106, green: 0.490, blue: 0.216) // #1B7D37 — use white text (~5.2:1)
+}
+
+private struct DuckGlassCapsuleModifier: ViewModifier {
+    let interactive: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    func body(content: Content) -> some View {
         if #available(macOS 26.0, *) {
             if interactive {
-                self.glassEffect(.regular.interactive(), in: .capsule)
+                content.glassEffect(.regular.interactive(), in: .capsule)
             } else {
-                self.glassEffect(.regular, in: .capsule)
+                content.glassEffect(.regular, in: .capsule)
             }
         } else {
-            self
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+            let strokeOpacity: Double = colorSchemeContrast == .increased ? 0.55 : 0.22
+            let strokeWidth: CGFloat = colorSchemeContrast == .increased ? 1.25 : 0.75
+            if reduceTransparency {
+                content
+                    .background(Color(nsColor: .windowBackgroundColor), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color(nsColor: .separatorColor).opacity(strokeOpacity + 0.3), lineWidth: strokeWidth))
+            } else {
+                content
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(strokeOpacity), lineWidth: strokeWidth))
+            }
         }
     }
+}
 
-    @ViewBuilder
-    func duckGlassPanel(cornerRadius: CGFloat = 18) -> some View {
+private struct DuckGlassPanelModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    func body(content: Content) -> some View {
         if #available(macOS 26.0, *) {
-            self
+            content
                 .glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
                 .shadow(color: .black.opacity(0.28), radius: 16, y: 6)
         } else {
-            self
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(.white.opacity(0.18), lineWidth: 0.75)
-                )
-                .shadow(color: .black.opacity(0.32), radius: 16, y: 6)
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            let strokeOpacity: Double = colorSchemeContrast == .increased ? 0.55 : 0.18
+            let strokeWidth: CGFloat = colorSchemeContrast == .increased ? 1.25 : 0.75
+            if reduceTransparency {
+                content
+                    .background(Color(nsColor: .windowBackgroundColor), in: shape)
+                    .overlay(shape.strokeBorder(Color(nsColor: .separatorColor).opacity(strokeOpacity + 0.3), lineWidth: strokeWidth))
+                    .shadow(color: .black.opacity(0.32), radius: 16, y: 6)
+            } else {
+                content
+                    .background(.regularMaterial, in: shape)
+                    .overlay(shape.strokeBorder(.white.opacity(strokeOpacity), lineWidth: strokeWidth))
+                    .shadow(color: .black.opacity(0.32), radius: 16, y: 6)
+            }
         }
+    }
+}
+
+extension View {
+    func duckGlassCapsule(interactive: Bool = false) -> some View {
+        modifier(DuckGlassCapsuleModifier(interactive: interactive))
+    }
+
+    func duckGlassPanel(cornerRadius: CGFloat = 18) -> some View {
+        modifier(DuckGlassPanelModifier(cornerRadius: cornerRadius))
     }
 }

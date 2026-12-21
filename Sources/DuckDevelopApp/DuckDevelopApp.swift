@@ -42,47 +42,26 @@ struct DuckDevelopApp: App {
                 }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
 
+                Divider()
+
                 Button("Save Recipe") {
                     model.saveRecipe()
                 }
                 .keyboardShortcut("s", modifiers: .command)
+                .disabled(model.pairedSource == nil)
 
                 Button("Export…") {
                     model.exportPhotoPanel()
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(model.pairedSource == nil)
 
                 Divider()
 
-                Button("Previous Photo") {
-                    model.selectPreviousPhoto()
+                Button("Revert to Original") {
+                    model.resetAll()
                 }
-                .keyboardShortcut(.leftArrow, modifiers: [])
-
-                Button("Next Photo") {
-                    model.selectNextPhoto()
-                }
-                .keyboardShortcut(.rightArrow, modifiers: [])
-
-                Divider()
-
-                Button("Zoom In") {
-                    model.zoomScale = min(16.0, model.zoomScale * 1.35)
-                }
-                .keyboardShortcut("=", modifiers: .command)
-
-                Button("Zoom Out") {
-                    let next = max(0.5, model.zoomScale / 1.35)
-                    model.zoomScale = next
-                    if next <= 1.01 { model.panOffset = .zero }
-                }
-                .keyboardShortcut("-", modifiers: .command)
-
-                Button("Zoom to Fit") {
-                    model.zoomScale = 1.0
-                    model.panOffset = .zero
-                }
-                .keyboardShortcut("0", modifiers: .command)
+                .disabled(model.pairedSource == nil)
             }
             CommandGroup(replacing: .undoRedo) {
                 Button("Undo") { model.undo() }
@@ -92,6 +71,97 @@ struct DuckDevelopApp: App {
                 Button("Redo") { model.redo() }
                     .keyboardShortcut("z", modifiers: [.command, .shift])
                     .disabled(model.pairedSource == nil)
+            }
+            CommandGroup(after: .toolbar) {
+                Button("Zoom In") {
+                    model.zoomScale = min(16.0, model.zoomScale * 1.35)
+                }
+                .keyboardShortcut("=", modifiers: .command)
+                .disabled(model.pairedSource == nil)
+
+                Button("Zoom Out") {
+                    let next = max(0.5, model.zoomScale / 1.35)
+                    model.zoomScale = next
+                    if next <= 1.01 { model.panOffset = .zero }
+                }
+                .keyboardShortcut("-", modifiers: .command)
+                .disabled(model.pairedSource == nil)
+
+                Button("Zoom to Fit") {
+                    model.zoomScale = 1.0
+                    model.panOffset = .zero
+                }
+                .keyboardShortcut("0", modifiers: .command)
+                .disabled(model.pairedSource == nil)
+
+                Divider()
+
+                Button(model.showInspector ? "Hide Inspector" : "Show Inspector") {
+                    model.showInspector.toggle()
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
+                .disabled(model.pairedSource == nil)
+
+                Button("Cycle Before / After") {
+                    model.cycleBeforeAfter()
+                }
+                .keyboardShortcut("\\", modifiers: [])
+                .disabled(model.pairedSource == nil)
+
+                Toggle("Show Scope HUD", isOn: $model.showScopeHUD)
+                    .disabled(model.pairedSource == nil)
+            }
+            CommandMenu("Photo") {
+                Button("Previous Photo") {
+                    model.selectPreviousPhoto()
+                }
+                .keyboardShortcut(.leftArrow, modifiers: .command)
+                .disabled(model.filmstrip.count <= 1)
+
+                Button("Next Photo") {
+                    model.selectNextPhoto()
+                }
+                .keyboardShortcut(.rightArrow, modifiers: .command)
+                .disabled(model.filmstrip.count <= 1)
+
+                Divider()
+
+                Button("Toggle Pick Flag") {
+                    model.setFlag(.picked)
+                }
+                .disabled(model.pairedSource == nil)
+
+                Button("Toggle Reject Flag") {
+                    model.setFlag(.rejected)
+                }
+                .disabled(model.pairedSource == nil)
+
+                Menu("Rating") {
+                    ForEach(0...5, id: \.self) { stars in
+                        Button(stars == 0 ? "No Rating" : "\(stars) \(stars == 1 ? "Star" : "Stars")") {
+                            model.setRating(stars)
+                        }
+                    }
+                }
+                .disabled(model.pairedSource == nil)
+
+                Divider()
+
+                Button("Merge to HDR…") {
+                    model.mergeMode = 0
+                    model.showMergeSheet = true
+                }
+                .disabled(model.filmstrip.compactMap(\.source.rawURL).count < 2)
+
+                Button("Merge to Panorama…") {
+                    model.mergeMode = 1
+                    model.showMergeSheet = true
+                }
+                .disabled(model.filmstrip.compactMap(\.source.rawURL).count < 2)
+
+                Button("Plugins…") {
+                    model.showExtensionsSheet = true
+                }
             }
         }
     }

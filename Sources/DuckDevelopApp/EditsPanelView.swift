@@ -386,7 +386,7 @@ struct EditsPanelView: View {
                         .lineLimit(1)
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 9))
+                        .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 8)
@@ -441,7 +441,7 @@ struct EditsPanelView: View {
                         Text("WB Preset")
                             .font(.system(size: 11, weight: .medium))
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 9))
+                            .font(.system(size: 10))
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
@@ -775,7 +775,7 @@ struct EditsPanelView: View {
                         let mid = ext.grading[1]
                         VStack(spacing: 2) {
                             Text("Midtones")
-                                .font(.system(size: 9, weight: .semibold))
+                                .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(.secondary)
                             ColorWheelView(
                                 hue: mid.hue,
@@ -805,7 +805,7 @@ struct EditsPanelView: View {
                                 let label = idx == 0 ? "Shadows" : "Highlights"
                                 VStack(spacing: 2) {
                                     Text(label)
-                                        .font(.system(size: 9, weight: .semibold))
+                                        .font(.system(size: 10, weight: .semibold))
                                         .foregroundStyle(.secondary)
                                     ColorWheelView(
                                         hue: w.hue,
