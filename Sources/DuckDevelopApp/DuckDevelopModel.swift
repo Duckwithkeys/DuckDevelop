@@ -691,6 +691,13 @@ final class DuckDevelopModel: ObservableObject {
                 self.renderMs = ms
                 if let reg = region, reg.count == 4,
                    let info = self.photoInfo, info.width > 0, info.height > 0 {
+                    // Never stomp over active Clone Stamp / LaMa repairs with an un-repaired RAWmakase region tile!
+                    guard self.appliedRepairOps.isEmpty else {
+                        self.regionImage = nil
+                        self.regionRectNormalized = nil
+                        self.isLoading = false
+                        return
+                    }
                     let fw = CGFloat(info.width)
                     let fh = CGFloat(info.height)
                     self.regionImage = image
@@ -701,8 +708,6 @@ final class DuckDevelopModel: ObservableObject {
                         height: CGFloat(reg[3]) / fh
                     )
                 } else {
-                    self.previewImage = image
-                    self.previewBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: rev)
                     if let scope { self.scopeData = scope }
                     self.latestFrameRGBA = rgba
                     self.latestFrameWidth = w
@@ -710,6 +715,43 @@ final class DuckDevelopModel: ObservableObject {
                     if self.zoomScale <= 1.05 {
                         self.regionImage = nil
                         self.regionRectNormalized = nil
+                    }
+                    if !self.appliedRepairOps.isEmpty,
+                       let baseCG = image?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                        let ops = self.appliedRepairOps
+                        Task.detached(priority: .userInitiated) {
+                            var cg = baseCG
+                            for op in ops {
+                                switch op.mode {
+                                case .aiRemove:
+                                    if let healed = try? await RepairService.applyLaMa(
+                                        to: cg, strokes: op.strokes, radiusFraction: op.radiusFraction
+                                    ) {
+                                        cg = healed
+                                    }
+                                case .clone:
+                                    if let src = op.cloneSource {
+                                        cg = RepairService.applyCloneStamp(
+                                            to: cg,
+                                            sourceNormalized: src,
+                                            strokes: op.strokes,
+                                            radiusFraction: op.radiusFraction,
+                                            feather: op.feather,
+                                            opacity: op.opacity
+                                        )
+                                    }
+                                }
+                            }
+                            let repaired = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                            await MainActor.run { [weak self] in
+                                guard let self, rev >= self.shownRevision else { return }
+                                self.previewImage = repaired
+                                self.previewBuffer = nil
+                            }
+                        }
+                    } else {
+                        self.previewImage = image
+                        self.previewBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: rev)
                     }
                 }
                 self.isLoading = false
@@ -1241,12 +1283,14 @@ final class DuckDevelopModel: ObservableObject {
     func updateViewportRegion(availRect: CGRect, imgRect: CGRect) {
         viewportRegionTask?.cancel()
         guard let editor, let info = photoInfo, info.width > 0, info.height > 0 else { return }
-        if zoomScale <= 1.05 {
+        if zoomScale <= 1.05 || !appliedRepairOps.isEmpty {
             if isInRegionView {
                 isInRegionView = false
                 regionImage = nil
                 regionRectNormalized = nil
-                editor.setView(maxEdge: 2048)
+                if appliedRepairOps.isEmpty {
+                    editor.setView(maxEdge: 2048)
+                }
             }
             return
         }
@@ -1420,12 +1464,20 @@ final class DuckDevelopModel: ObservableObject {
 
     func resetAll() {
         guard let editor, let key = currentKey else { return }
+        repairStrokes.removeAll()
+        repairUndoStack.removeAll()
+        appliedRepairOps.removeAll()
+        canUndoRepair = false
+        cloneSourcePoint = nil
+        regionImage = nil
+        regionRectNormalized = nil
         if let st = try? editor.resetAll(key: key) {
             apply(state: st)
             refreshExtended()
             isAutoToneApplied = false
             if let k = currentAutoToneKey { autoToneAppliedKeys.remove(k) }
             pendingResetSidecarDeletion = true
+            editor.setView(maxEdge: 2048)
             recordHistory("Reset All Edits")
         }
     }
