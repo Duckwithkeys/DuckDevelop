@@ -19,6 +19,7 @@ struct DuckDevelopView: View {
     @State private var pinchStartZoom: CGFloat?
     @State private var panStartOffset: CGSize?
     @State private var scrollMonitor: Any?
+    @State private var hoveredStar: Int? = nil
 
     var body: some View {
         HStack(spacing: 0) {
@@ -175,7 +176,7 @@ struct DuckDevelopView: View {
                     Image(systemName: "folder.badge.plus")
                         .font(.system(size: 14.5, weight: .medium))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ToolbarHoverButtonStyle())
                 .help("Open Photos or Folder (⌘O)")
 
                 if model.pairedSource != nil {
@@ -183,7 +184,7 @@ struct DuckDevelopView: View {
                         Image(systemName: "checkmark.circle")
                             .font(.system(size: 14.5, weight: .medium))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ToolbarHoverButtonStyle())
                     .help("Save edits, close all photos, and return to start")
 
                     if let src = model.pairedSource {
@@ -289,7 +290,7 @@ struct DuckDevelopView: View {
                                 .font(.system(size: 14.5, weight: .medium))
                                 .foregroundStyle(isSelected ? Color.accentColor : .primary)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(ToolbarHoverButtonStyle(isSelected: isSelected))
                         .help(tab.rawValue)
                     }
 
@@ -545,34 +546,41 @@ struct DuckDevelopView: View {
             // Exact match to DuckSort: Pick = flag.fill (red), Reject = flag.slash.fill (amber/warning)
             Button { model.setFlag(.picked) } label: {
                 Image(systemName: model.flag == .picked ? "flag.fill" : "flag")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(model.flag == .picked ? Color.red : .secondary)
-                    .frame(width: 22, height: 22)
-                    .background(Color.white.opacity(model.flag == .picked ? 0.14 : 0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(Color.white.opacity(0.10), lineWidth: 0.7))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(FlagHoverButtonStyle(isActive: model.flag == .picked, activeColor: .red))
             .help("Pick Flag")
 
             Button { model.setFlag(.rejected) } label: {
                 Image(systemName: model.flag == .rejected ? "flag.slash.fill" : "flag.slash")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(model.flag == .rejected ? Color.orange : .secondary)
-                    .frame(width: 22, height: 22)
-                    .background(Color.white.opacity(model.flag == .rejected ? 0.14 : 0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(Color.white.opacity(0.10), lineWidth: 0.7))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(FlagHoverButtonStyle(isActive: model.flag == .rejected, activeColor: .orange))
             .help("Reject Flag")
 
             HStack(spacing: 2) {
                 ForEach(1...5, id: \.self) { star in
+                    let effective = hoveredStar ?? model.rating
+                    let isFilled = star <= effective
+                    let isPreview = hoveredStar != nil && star <= (hoveredStar ?? 0)
                     Button { model.setRating(star) } label: {
-                        Image(systemName: star <= model.rating ? "star.fill" : "star")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(star <= model.rating ? .yellow : .secondary.opacity(0.6))
+                        Image(systemName: isFilled ? "star.fill" : "star")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(
+                                isPreview
+                                    ? Color.yellow.opacity(0.95)
+                                    : (star <= model.rating ? Color.yellow : .secondary.opacity(0.6))
+                            )
+                            .scaleEffect(isPreview ? 1.12 : 1.0)
+                            .animation(.easeOut(duration: 0.10), value: hoveredStar)
                     }
                     .buttonStyle(.plain)
+                    .onHover { hovering in
+                        hoveredStar = hovering ? star : (hoveredStar == star ? nil : hoveredStar)
+                    }
+                    .help("Rate \(star) star\(star == 1 ? "" : "s")")
                 }
             }
             .padding(.leading, 4)
@@ -1183,5 +1191,53 @@ struct ControlSliderRow: View {
             )
             .controlSize(.mini)
         }
+    }
+}
+
+// MARK: - DuckSort-style Hover & Press Highlight Button Styles
+
+struct ToolbarHoverButtonStyle: ButtonStyle {
+    var isSelected: Bool = false
+    @State private var isHovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .frame(width: 28, height: 28)
+            .background(
+                Circle().fill(
+                    configuration.isPressed
+                        ? Color.white.opacity(0.22)
+                        : (isHovered ? Color.white.opacity(0.13) : (isSelected ? Color.accentColor.opacity(0.16) : Color.clear))
+                )
+            )
+            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
+            .animation(.easeOut(duration: 0.10), value: isHovered)
+            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+            .onHover { isHovered = $0 }
+    }
+}
+
+struct FlagHoverButtonStyle: ButtonStyle {
+    let isActive: Bool
+    let activeColor: Color
+    @State private var isHovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .frame(width: 24, height: 24)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous).fill(
+                    configuration.isPressed
+                        ? Color.white.opacity(0.22)
+                        : (isHovered ? activeColor.opacity(0.18) : (isActive ? Color.white.opacity(0.14) : Color.white.opacity(0.06)))
+                )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(isHovered ? activeColor.opacity(0.55) : Color.white.opacity(0.10), lineWidth: 0.8)
+            )
+            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
+            .animation(.easeOut(duration: 0.10), value: isHovered)
+            .onHover { isHovered = $0 }
     }
 }
