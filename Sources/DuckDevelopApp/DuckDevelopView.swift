@@ -29,14 +29,14 @@ struct DuckDevelopView: View {
 
                 photoCanvas
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.top, 48)
+                    .padding(.top, 56)
 
                 // Floating Liquid Glass Top Toolbar (stops cleanly at the sidebar divider!)
                 VStack {
                     liquidGlassToolbar
-                        .padding(.leading, 78) // room for macOS traffic lights
-                        .padding(.trailing, 14)
-                        .padding(.top, 10)
+                        .padding(.leading, 82) // room for macOS traffic lights
+                        .padding(.trailing, 16)
+                        .padding(.top, 8)
                     Spacer()
                 }
                 .ignoresSafeArea(edges: .top)
@@ -173,7 +173,7 @@ struct DuckDevelopView: View {
             HStack(spacing: 8) {
                 Button { model.openPhotoPanel() } label: {
                     Image(systemName: "folder.badge.plus")
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(.system(size: 14.5, weight: .medium))
                 }
                 .buttonStyle(.plain)
                 .help("Open Photos or Folder (⌘O)")
@@ -181,17 +181,17 @@ struct DuckDevelopView: View {
                 if model.pairedSource != nil {
                     Button { model.closeAllPhotos() } label: {
                         Image(systemName: "checkmark.circle")
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.system(size: 14.5, weight: .medium))
                     }
                     .buttonStyle(.plain)
                     .help("Save edits, close all photos, and return to start")
 
                     if let src = model.pairedSource {
                         Text(src.baseName)
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 13, weight: .semibold))
                             .lineLimit(1)
                             .truncationMode(.middle)
-                            .frame(maxWidth: 130, alignment: .leading)
+                            .frame(maxWidth: 150, alignment: .leading)
 
                         if src.hasBoth {
                             HStack(spacing: 2) {
@@ -226,17 +226,17 @@ struct DuckDevelopView: View {
                     flagsAndStarsBar
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 16)
+            .frame(height: 38)
             .duckGlassCapsule(interactive: true)
 
             Spacer(minLength: 8)
 
             // Center Capsule: Logarithmic Zoom + Fit
             if model.pairedSource != nil {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Image(systemName: "minus")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Slider(
                         value: Binding(
@@ -245,10 +245,10 @@ struct DuckDevelopView: View {
                         ),
                         in: -1...4
                     )
-                    .frame(width: 80)
-                    .controlSize(.mini)
+                    .frame(width: 96)
+                    .controlSize(.small)
                     Image(systemName: "plus")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Button {
                         withAnimation(.easeOut(duration: 0.15)) {
@@ -257,14 +257,14 @@ struct DuckDevelopView: View {
                         }
                     } label: {
                         Text(abs(model.zoomScale - 1.0) <= 0.02 ? "Fit" : "\(Int((model.zoomScale * 100).rounded()))%")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .fixedSize()
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 16)
+                .frame(height: 38)
                 .duckGlassCapsule()
             }
 
@@ -272,7 +272,7 @@ struct DuckDevelopView: View {
 
             // Trailing Capsule: Inspector Tabs, Before/After, More Menu & Export
             if model.pairedSource != nil {
-                HStack(spacing: 10) {
+                HStack(spacing: 13) {
                     ForEach(DevelopInspectorTab.allCases) { tab in
                         let isSelected = model.activeTab == tab && model.showInspector
                         Button {
@@ -286,7 +286,7 @@ struct DuckDevelopView: View {
                             }
                         } label: {
                             Image(systemName: tab.icon)
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(.system(size: 14.5, weight: .medium))
                                 .foregroundStyle(isSelected ? Color.accentColor : .primary)
                         }
                         .buttonStyle(.plain)
@@ -303,7 +303,7 @@ struct DuckDevelopView: View {
                         Button("Reset Before to Original") { model.resetBeforeToOriginal() }
                     } label: {
                         Image(systemName: model.beforeAfterMode == .split ? "square.split.2x1.fill" : "square.split.2x1")
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.system(size: 14.5, weight: .medium))
                             .foregroundStyle(model.beforeAfterMode != .off ? Color.accentColor : .primary)
                     } primaryAction: {
                         model.cycleBeforeAfter()
@@ -336,7 +336,7 @@ struct DuckDevelopView: View {
                         Button("Revert to Original", role: .destructive) { model.resetAll() }
                     } label: {
                         Image(systemName: "ellipsis.circle")
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.system(size: 14.5, weight: .medium))
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
@@ -344,10 +344,10 @@ struct DuckDevelopView: View {
 
                     Button { model.exportPhotoPanel() } label: {
                         Text("Export")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                             .fixedSize()
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
                             .background(Color.accentColor, in: Capsule())
                             .foregroundStyle(.white)
                     }
@@ -355,8 +355,8 @@ struct DuckDevelopView: View {
                     .disabled(model.isExporting)
                     .help("Export Developed Photo (⇧⌘E)")
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
+                .padding(.horizontal, 14)
+                .frame(height: 38)
                 .duckGlassCapsule(interactive: true)
             }
         }
