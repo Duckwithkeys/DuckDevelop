@@ -1148,17 +1148,15 @@ impl Editor {
         width: u32,
         height: u32,
     ) -> Result<ExtendedState> {
-        let crop = self
-            .extended_state(key)
-            .map(|e| [e.crop.left, e.crop.top, e.crop.right, e.crop.bottom])
-            .unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        let (src_rgba, src_w, src_h) = self
+            .render_mask_input_frame(key)
+            .unwrap_or((rgba, width, height));
         let (bitmap_id, bw, bh) =
-            ai_models::generate_mask_bitmap(&kind, &rgba, width, height, crop).map_err(|message| {
-                EditorError::Library {
+            ai_models::generate_mask_bitmap(&kind, &src_rgba, src_w, src_h, [0.0, 0.0, 1.0, 1.0])
+                .map_err(|message| EditorError::Library {
                     kind: Kind::Other,
                     message,
-                }
-            })?;
+                })?;
         let name = match kind.as_str() {
             "subject" => "Subject",
             "background" => "Background",
@@ -1356,17 +1354,15 @@ impl Editor {
         width: u32,
         height: u32,
     ) -> Result<ExtendedState> {
-        let crop = self
-            .extended_state(key)
-            .map(|e| [e.crop.left, e.crop.top, e.crop.right, e.crop.bottom])
-            .unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        let (src_rgba, src_w, src_h) = self
+            .render_mask_input_frame(key)
+            .unwrap_or((rgba, width, height));
         let (bitmap_id, bw, bh) =
-            ai_models::generate_mask_bitmap(&kind, &rgba, width, height, crop).map_err(|message| {
-                EditorError::Library {
+            ai_models::generate_mask_bitmap(&kind, &src_rgba, src_w, src_h, [0.0, 0.0, 1.0, 1.0])
+                .map_err(|message| EditorError::Library {
                     kind: Kind::Other,
                     message,
-                }
-            })?;
+                })?;
         self.edit(key, false, |_photo, recipe| {
             mutate_full(recipe, |full| {
                 if let Some(m) = full.masks.get_mut(mask_index as usize) {
@@ -1467,6 +1463,21 @@ impl Snapshot {
 }
 
 impl Editor {
+    fn render_mask_input_frame(&self, key: u64) -> Result<(Vec<u8>, u32, u32)> {
+        let (image, full_recipe) = self.read(key, |c| {
+            let full = extended::decode_full(c.session().recipe())?;
+            Ok::<_, EditorError>((c.image().clone(), full))
+        })??;
+        let sel_full = rawmakase_engine::develop::masks::selection_input_recipe(&full_recipe);
+        let sel_recipe = extended::encode_full(&sel_full)?;
+        let frame = self
+            .ctx
+            .render(&image, &sel_recipe, View::Fit(1024), Cancel::NEVER)?;
+        let (w, h) = (frame.width(), frame.height());
+        let rgba = frame.into_rgba8();
+        Ok((rgba, w, h))
+    }
+
     fn edit<T>(
         &self,
         key: u64,
