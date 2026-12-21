@@ -13,17 +13,17 @@ struct ScopeHUDView: View {
     let scope: ScopeData?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             Text("HISTOGRAM")
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(.secondary)
             histogramCanvas
         }
-        .padding(10)
-        .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(12)
+        .background(Color.black.opacity(0.26), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.white.opacity(0.09), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.white.opacity(0.08), lineWidth: 0.75)
         )
     }
 
@@ -48,7 +48,7 @@ struct ScopeHUDView: View {
             draw(s.blueHist, color: .blue)
             draw(s.lumaHist, color: .white.opacity(0.5))
         }
-        .frame(height: 82)
+        .frame(height: 88)
     }
 }
 
@@ -61,21 +61,26 @@ struct InteractiveToneCurveView: View {
 
     @State private var draggingIndex: UInt32? = nil
 
-    var body: some View {
-        let pad: CGFloat = 6
+    private var activePoint: CurvePoint? {
+        guard let idx = draggingIndex.map(Int.init), curve.points.indices.contains(idx) else { return nil }
+        return curve.points[idx]
+    }
 
-        VStack(spacing: 6) {
+    var body: some View {
+        let pad: CGFloat = 12
+
+        VStack(spacing: 8) {
             HStack {
                 Text("Point Curve")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.88))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.90))
                 Spacer()
                 Button(action: onReset) {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.75))
-                        .frame(width: 20, height: 20)
-                        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .help("Reset Tone Curve (Option-click an interior point to delete)")
@@ -89,6 +94,17 @@ struct InteractiveToneCurveView: View {
                 }
 
                 ZStack {
+                    // Subtle vertical tonal background gradient
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.055), Color.black.opacity(0.32)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+
+                    // Crisp 4×4 Lightroom-style grid
                     Path { p in
                         for i in 0...4 {
                             let fx = pad + w * CGFloat(i) / 4
@@ -99,34 +115,78 @@ struct InteractiveToneCurveView: View {
                             p.addLine(to: CGPoint(x: pad + w, y: fy))
                         }
                     }
-                    .stroke(Color.white.opacity(0.10), lineWidth: 0.7)
+                    .stroke(Color.white.opacity(0.11), lineWidth: 0.75)
 
+                    // Reference diagonal line
                     Path { p in
                         p.move(to: CGPoint(x: pad, y: pad + h))
                         p.addLine(to: CGPoint(x: pad + w, y: pad))
                     }
-                    .stroke(Color.white.opacity(0.16), style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
+                    .stroke(Color.white.opacity(0.18), style: StrokeStyle(lineWidth: 0.9, dash: [4, 4]))
 
+                    // Subtle gradient area fill under the curve
+                    if let first = curve.samples.first, let last = curve.samples.last {
+                        Path { p in
+                            p.move(to: CGPoint(x: ptPos(first).x, y: pad + h))
+                            for sample in curve.samples {
+                                p.addLine(to: ptPos(sample))
+                            }
+                            p.addLine(to: CGPoint(x: ptPos(last).x, y: pad + h))
+                            p.closeSubpath()
+                        }
+                        .fill(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.13), Color.white.opacity(0.01)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    }
+
+                    // Crosshair guide while dragging a control point
+                    if let pt = activePoint {
+                        let pos = ptPos(pt)
+                        Path { p in
+                            p.move(to: CGPoint(x: pos.x, y: pad))
+                            p.addLine(to: CGPoint(x: pos.x, y: pad + h))
+                            p.move(to: CGPoint(x: pad, y: pos.y))
+                            p.addLine(to: CGPoint(x: pad + w, y: pos.y))
+                        }
+                        .stroke(Color.accentColor.opacity(0.45), style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
+                    }
+
+                    // Smooth main curve stroke
                     Path { p in
                         for (i, sample) in curve.samples.enumerated() {
                             let pos = ptPos(sample)
                             if i == 0 { p.move(to: pos) } else { p.addLine(to: pos) }
                         }
                     }
-                    .stroke(Color.white, lineWidth: 1.8)
+                    .stroke(
+                        Color.white,
+                        style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round)
+                    )
+                    .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
 
+                    // Larger Lightroom-style grab handles with active ring & shadow
                     ForEach(Array(curve.points.enumerated()), id: \.offset) { idx, pt in
                         let isActive = draggingIndex == UInt32(idx)
                         Circle()
                             .fill(isActive ? Color.accentColor : Color.white)
-                            .frame(width: isActive ? 11 : 9, height: isActive ? 11 : 9)
-                            .overlay(Circle().stroke(Color.black.opacity(0.45), lineWidth: 0.8))
+                            .frame(width: isActive ? 14 : 11, height: isActive ? 14 : 11)
+                            .overlay(
+                                Circle()
+                                    .stroke(isActive ? Color.white : Color.black.opacity(0.55), lineWidth: isActive ? 2.0 : 1.0)
+                            )
+                            .shadow(color: .black.opacity(0.55), radius: isActive ? 4 : 2, y: 1)
                             .position(ptPos(pt))
                             .allowsHitTesting(false)
                     }
                 }
-                .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.08), lineWidth: 0.7))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color.white.opacity(0.11), lineWidth: 0.8)
+                )
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
@@ -135,7 +195,7 @@ struct InteractiveToneCurveView: View {
                             let ny = Float(min(max(1.0 - (drag.location.y - pad) / h, 0), 1))
                             if draggingIndex == nil {
                                 var bestIdx: Int? = nil
-                                var bestDist: CGFloat = 16
+                                var bestDist: CGFloat = 18
                                 for (idx, pt) in curve.points.enumerated() {
                                     let d = hypot(drag.startLocation.x - ptPos(pt).x, drag.startLocation.y - ptPos(pt).y)
                                     if d < bestDist {
@@ -167,7 +227,27 @@ struct InteractiveToneCurveView: View {
                         }
                 )
             }
-            .frame(height: 152)
+            .frame(height: 224)
+
+            // Live coordinate readout (or tonal legend & hint when idle)
+            HStack(spacing: 6) {
+                if let pt = activePoint {
+                    Text("Input \(Int((pt.x * 100).rounded()))%  •  Output \(Int((pt.y * 100).rounded()))%")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.92))
+                    Spacer()
+                } else {
+                    Text("Blacks • Shadows • Midtones • Highlights • Whites")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Text("⌥-click to delete")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary.opacity(0.8))
+                }
+            }
+            .padding(.horizontal, 2)
         }
     }
 }

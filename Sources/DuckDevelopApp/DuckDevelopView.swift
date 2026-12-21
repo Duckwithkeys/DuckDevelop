@@ -34,7 +34,7 @@ struct DuckDevelopView: View {
                 HStack {
                     Spacer()
                     inspectorPanel
-                        .frame(width: 312)
+                        .frame(width: 340)
                         .padding(.top, 10)
                         .padding(.trailing, 10)
                         .padding(.bottom, model.filmstrip.count > 1 ? 92 : 10)
@@ -293,7 +293,7 @@ struct DuckDevelopView: View {
 
     private var photoCanvas: some View {
         GeometryReader { geo in
-            let availWidth = max(1, geo.size.width - (model.showInspector && model.pairedSource != nil ? 332 : 0))
+            let availWidth = max(1, geo.size.width - (model.showInspector && model.pairedSource != nil ? 360 : 0))
             let bottomInset: CGFloat = model.filmstrip.count > 1 ? 96 : 16
             let availRect = CGRect(x: 0, y: 8, width: availWidth, height: max(1, geo.size.height - bottomInset))
 
@@ -445,7 +445,7 @@ struct DuckDevelopView: View {
         VStack(spacing: 0) {
             // Scrollable Tab Content
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 14) {
                     if model.showScopeHUD {
                         ScopeHUDView(scope: model.scopeData)
                     }
@@ -461,7 +461,7 @@ struct DuckDevelopView: View {
                         HistoryPanelView(model: model)
                     }
                 }
-                .padding(10)
+                .padding(14)
             }
 
             Divider().opacity(0.25)
@@ -480,8 +480,8 @@ struct DuckDevelopView: View {
                 .buttonStyle(.plain)
                 .help("Reset All Edits")
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
         }
         .duckGlassPanel(cornerRadius: 16)
     }
@@ -620,7 +620,7 @@ struct ExportOptionsSheet: View {
                                     .font(.system(size: 10))
                                     .foregroundStyle(.secondary)
                             }
-                            .padding(10)
+                            .padding(14)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(
                                 selected ? Color.accentColor.opacity(0.18) : Color.white.opacity(0.06),
@@ -648,7 +648,7 @@ struct ExportOptionsSheet: View {
                     }
                     Slider(value: $model.exportQuality, in: 50...100, step: 1)
                 }
-                .padding(10)
+                .padding(14)
                 .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 

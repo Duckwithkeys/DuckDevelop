@@ -27,7 +27,7 @@ struct EditsPanelView: View {
     @State private var activeGradingWheel: Int = -1 // -1=3-Way, 0=Shadows, 1=Midtones, 2=Highlights, 3=Global
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 14) {
             profileAndPresetHeader
 
             if let ext = model.extended, model.activeProfile != nil {
@@ -1007,7 +1007,7 @@ struct EditsPanelView: View {
     private func panel<Content: View>(_ id: String, title: String, @ViewBuilder content: () -> Content) -> some View {
         let isOpen = expanded.contains(id)
         let isEnabled = model.isPanelEnabled(id)
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
@@ -1063,8 +1063,12 @@ struct EditsPanelView: View {
                     .disabled(!isEnabled)
             }
         }
-        .padding(10)
-        .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+        .padding(14)
+        .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(.white.opacity(0.07), lineWidth: 0.7)
+        )
     }
 }
 
