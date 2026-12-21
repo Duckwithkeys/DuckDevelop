@@ -15,18 +15,18 @@ private final class TestFrameSink: FrameSink, @unchecked Sendable {
 /// to RAWmakase's native `saved_format` recipe JSON envelope.
 ///
 /// Verified parity baseline:
-/// - **DuckDevelop version:** `0.1.2`
+/// - **DuckDevelop version:** `0.1.3`
 /// - **RAWmakase version:** `0.14.0` (commit `f3baa37fb`)
-/// - **DuckSort companion version:** `2.1.2`
+/// - **DuckSort companion version:** `2.1.3`
 /// - **Saved format:** `rawmakase_model::model::saved_format::to_text` / `from_text`
 /// - **Base schema version:** `11` (`SCHEMA = 11`, newest supported = `19`)
 /// - **Envelope keys:** `{"schema": <u32>, "pipeline": <u32>, "recipe": { ... }}`
 ///
 /// If a future RAWmakase or DuckDevelop upgrade changes the envelope keys or base schema version,
 /// this test will intentionally fail so we can inspect compatibility before upgrading.
-@Suite("RAWmakase ↔ DuckDevelop Recipe File Compatibility (DuckDevelop 0.1.2 ↔ RAWmakase 0.14.0 / schema 11)")
+@Suite("RAWmakase ↔ DuckDevelop Recipe File Compatibility (DuckDevelop 0.1.3 ↔ RAWmakase 0.14.0 / schema 11)")
 struct RawmakaseRecipeCompatibilityTests {
-    static let verifiedDuckDevelopVersion = "0.1.2"
+    static let verifiedDuckDevelopVersion = "0.1.3"
     static let verifiedRawmakaseVersion = "0.14.0"
     static let verifiedRawmakaseCommit = "f3baa37fb"
     static let verifiedBaseSchema = 11

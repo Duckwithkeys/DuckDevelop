@@ -168,6 +168,14 @@ struct DuckDevelopApp: App {
 
     @MainActor
     private static func applyDockIcon() {
+        // When running as a packaged .app with a compiled multi-appearance Assets.car (CFBundleIconName = AppIcon),
+        // leave applicationIconImage = nil so macOS switches Light / Dark / Clear / Tinted icons natively!
+        if Bundle.main.object(forInfoDictionaryKey: "CFBundleIconName") != nil,
+           Bundle.main.url(forResource: "Assets", withExtension: "car") != nil {
+            NSApp.applicationIconImage = nil
+            return
+        }
+        // Fallback when launched directly via `swift run` without an .app bundle:
         let isDark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
         let iconName = isDark ? "AppIcon-Dark" : "AppIcon-Light"
         if let url = Bundle.module.url(forResource: iconName, withExtension: "png", subdirectory: "Resources/AppIcons"),
