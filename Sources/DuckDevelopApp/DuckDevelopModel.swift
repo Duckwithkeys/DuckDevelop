@@ -424,6 +424,11 @@ final class DuckDevelopModel: ObservableObject {
             let outDirPath = info["outDir"] as? String
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                NSApp.unhide(nil)
+                for win in NSApp.windows {
+                    if win.isMiniaturized { win.deminiaturize(nil) }
+                    win.makeKeyAndOrderFront(nil)
+                }
                 NSApp.activate(ignoringOtherApps: true)
                 if !urls.isEmpty {
                     self.openPhotos(urls: urls)
