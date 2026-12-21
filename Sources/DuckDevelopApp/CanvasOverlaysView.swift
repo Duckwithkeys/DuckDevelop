@@ -25,9 +25,6 @@ struct CanvasInteractiveOverlay: View {
     @State private var tatAnchor: CGPoint?
     @State private var tatSampledColor: Color = .white
     @State private var tatDidChange = false
-    @State private var tatHoverLocation: CGPoint?
-    @State private var tatHoverColor: Color?
-    @State private var tatHoverChannelName: String?
 
     var body: some View {
         ZStack {
@@ -71,36 +68,13 @@ struct CanvasInteractiveOverlay: View {
                     }
             }
 
-            // 1c. Color Mixer Targeted Adjustment Tool (drag up/down on any color!)
+            // 1c. Color Mixer Targeted Adjustment Tool (lightweight drag up/down on any color)
             if model.isMixerTATActive {
                 let names = ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"]
                 let compName = model.mixerTATComponent == 0 ? "Hue" : (model.mixerTATComponent == 1 ? "Saturation" : "Luminance")
-                let isDragging = tatChannel != nil
                 ZStack {
                     Color.black.opacity(0.001)
                         .contentShape(Rectangle())
-                        .onContinuousHover { phase in
-                            switch phase {
-                            case .active(let loc):
-                                tatHoverLocation = loc
-                                let nx = (loc.x - imageRect.minX) / max(1, imageRect.width)
-                                let ny = (loc.y - imageRect.minY) / max(1, imageRect.height)
-                                if (0...1).contains(nx), (0...1).contains(ny),
-                                   let rgb = model.sampleRGBAtNormalizedPoint(nx, ny) {
-                                    tatHoverColor = Color(red: Double(rgb.r), green: Double(rgb.g), blue: Double(rgb.b))
-                                    let ch = DuckDevelopModel.hslChannelForRGB(r: rgb.r, g: rgb.g, b: rgb.b)
-                                    let sat = max(rgb.r, max(rgb.g, rgb.b)) - min(rgb.r, min(rgb.g, rgb.b))
-                                    tatHoverChannelName = sat > 0.03 ? names[Int(ch)] : "Neutral"
-                                } else {
-                                    tatHoverColor = nil
-                                    tatHoverChannelName = nil
-                                }
-                            case .ended:
-                                tatHoverLocation = nil
-                                tatHoverColor = nil
-                                tatHoverChannelName = nil
-                            }
-                        }
                         .gesture(
                             DragGesture(minimumDistance: 0)
                                 .onChanged { val in
@@ -120,25 +94,24 @@ struct CanvasInteractiveOverlay: View {
                                             tatStartValue = 0
                                         }
                                         tatLiveValue = tatStartValue
-                                        NSCursor.resizeUpDown.push()
                                     }
                                     guard let ch = tatChannel else { return }
-                                    // Smooth Lightroom-like sensitivity (300pt = full range; hold ⌥/⇧ for precision)
+                                    // Smooth sensitivity: 320pt = full range; hold ⌥/⇧ for fine control
                                     let fine = NSEvent.modifierFlags.contains(.option) || NSEvent.modifierFlags.contains(.shift)
-                                    let sensitivity: Double = fine ? 650.0 : 300.0
+                                    let sensitivity: Double = fine ? 640.0 : 320.0
                                     let delta = Float(-val.translation.height / sensitivity)
                                     let next = min(1, max(-1, tatStartValue + delta))
-                                    guard abs(next - tatLiveValue) >= 0.002 else { return }
-                                    tatLiveValue = next
+                                    // Step by whole percentage points to avoid flooding SwiftUI & Rust
+                                    let nextPct = Int((next * 100).rounded())
+                                    let livePct = Int((tatLiveValue * 100).rounded())
+                                    guard nextPct != livePct else { return }
+                                    tatLiveValue = Float(nextPct) / 100.0
                                     tatDidChange = true
-                                    model.setHSL(channel: ch, component: model.mixerTATComponent, value: next, held: true)
+                                    model.setHSL(channel: ch, component: model.mixerTATComponent, value: tatLiveValue, held: true)
                                 }
                                 .onEnded { _ in
-                                    if let ch = tatChannel {
-                                        if tatDidChange {
-                                            model.setHSL(channel: ch, component: model.mixerTATComponent, value: tatLiveValue, held: false)
-                                        }
-                                        NSCursor.pop()
+                                    if let ch = tatChannel, tatDidChange {
+                                        model.setHSL(channel: ch, component: model.mixerTATComponent, value: tatLiveValue, held: false)
                                     }
                                     tatChannel = nil
                                     tatAnchor = nil
@@ -146,80 +119,40 @@ struct CanvasInteractiveOverlay: View {
                                 }
                         )
 
-                    // Hover target ring + color badge (before dragging)
-                    if !isDragging, let loc = tatHoverLocation, let name = tatHoverChannelName, let swatch = tatHoverColor {
-                        ZStack {
-                            Circle()
-                                .stroke(Color.black.opacity(0.6), lineWidth: 3)
-                                .frame(width: 22, height: 22)
-                            Circle()
-                                .stroke(Color.white, lineWidth: 1.5)
-                                .frame(width: 22, height: 22)
-                            Circle()
-                                .fill(swatch)
-                                .frame(width: 8, height: 8)
-                        }
-                        .position(loc)
-                        .allowsHitTesting(false)
-
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(swatch)
-                                .frame(width: 8, height: 8)
-                                .overlay(Circle().stroke(Color.white.opacity(0.6), lineWidth: 0.7))
-                            Text(name)
-                                .font(.system(size: 10.5, weight: .semibold))
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
-                        .position(x: loc.x, y: max(imageRect.minY + 18, loc.y - 26))
-                        .allowsHitTesting(false)
-                    }
-
-                    // Active drag anchor ring + vertical gauge + live value pill
-                    if isDragging, let ch = tatChannel, let anchor = tatAnchor {
+                    // Minimal lightweight drag gauge & value pill (no heavy blur/shadow)
+                    if let ch = tatChannel, let anchor = tatAnchor {
                         let signed = Int((tatLiveValue * 100).rounded())
                         let valueText = signed > 0 ? "+\(signed)" : "\(signed)"
-                        let gaugeH: CGFloat = 84
-                        let thumbY = anchor.y - CGFloat(tatLiveValue) * (gaugeH / 2)
+                        let pillX = min(max(anchor.x + 84, imageRect.minX + 76), imageRect.maxX - 76)
 
-                        // Vertical guide track
                         Capsule()
-                            .fill(Color.black.opacity(0.45))
-                            .frame(width: 6, height: gaugeH)
-                            .overlay(Capsule().stroke(Color.white.opacity(0.35), lineWidth: 0.7))
+                            .fill(Color.black.opacity(0.55))
+                            .frame(width: 4, height: 76)
                             .position(anchor)
                             .allowsHitTesting(false)
 
-                        // Live thumb marker
                         Circle()
                             .fill(tatSampledColor)
-                            .frame(width: 12, height: 12)
-                            .overlay(Circle().stroke(Color.white, lineWidth: 1.8))
-                            .shadow(color: .black.opacity(0.5), radius: 2)
-                            .position(x: anchor.x, y: thumbY)
+                            .frame(width: 10, height: 10)
+                            .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                            .position(x: anchor.x, y: anchor.y - CGFloat(tatLiveValue) * 38)
                             .allowsHitTesting(false)
 
-                        // Live readout next to anchor
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Circle()
                                 .fill(tatSampledColor)
-                                .frame(width: 9, height: 9)
-                                .overlay(Circle().stroke(Color.white.opacity(0.7), lineWidth: 0.8))
+                                .frame(width: 8, height: 8)
                             Text("\(names[Int(ch)]) \(compName)")
                                 .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white)
                             Text(valueText)
                                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                                 .foregroundStyle(Color.accentColor)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.7))
-                        .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
-                        .position(x: anchor.x + 86, y: anchor.y)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.75), in: Capsule())
+                        .position(x: pillX, y: anchor.y)
                         .allowsHitTesting(false)
                     }
                 }
@@ -227,20 +160,14 @@ struct CanvasInteractiveOverlay: View {
                     let text = tatChannel.map { ch -> String in
                         let s = Int((tatLiveValue * 100).rounded())
                         return "\(names[Int(ch)]) \(compName): \(s > 0 ? "+\(s)" : "\(s)")"
-                    } ?? "Drag up/down on any color to adjust \(compName)  •  Hold ⌥/⇧ for fine control  •  Esc to exit"
+                    } ?? "Drag up/down on any color to adjust \(compName)  •  Esc to exit"
                     Label(text, systemImage: "arrow.up.and.down.circle")
                         .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .background(Color.black.opacity(0.68), in: Capsule())
                         .padding(.top, 64)
-                }
-                .onDisappear {
-                    if tatChannel != nil {
-                        NSCursor.pop()
-                        tatChannel = nil
-                        tatAnchor = nil
-                    }
                 }
             }
 
