@@ -311,16 +311,18 @@ struct DuckDevelopView: View {
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
-                        Slider(
+                        NonMovableZoomSlider(
                             value: Binding(
                                 get: { log2(Double(model.zoomScale)) },
-                                set: { model.zoomScale = CGFloat(pow(2.0, $0)) }
+                                set: { nextLog in
+                                    let next = CGFloat(pow(2.0, nextLog))
+                                    model.zoomScale = next
+                                    if next <= 1.01 { model.panOffset = .zero }
+                                }
                             ),
-                            in: -1...4
+                            range: -1...4
                         )
-                        .frame(width: 88)
-                        .controlSize(.small)
-                        .background(NoWindowDragBackground())
+                        .frame(width: 96, height: 22)
                         .accessibilityLabel("Zoom")
                         .accessibilityValue("\(Int((model.zoomScale * 100).rounded())) percent")
                         Image(systemName: "plus")
@@ -1261,6 +1263,50 @@ private struct RepairPaintingOverlay: View {
 }
 
 // MARK: - Block macOS Titlebar Window Dragging Under Interactive Toolbar Controls
+
+private struct NonMovableZoomSlider: NSViewRepresentable {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSSlider {
+        let slider = NonMovableSlider(
+            value: value,
+            minValue: range.lowerBound,
+            maxValue: range.upperBound,
+            target: context.coordinator,
+            action: #selector(Coordinator.valueChanged(_:))
+        )
+        slider.controlSize = .small
+        slider.isContinuous = true
+        slider.allowsTickMarkValuesOnly = false
+        return slider
+    }
+
+    func updateNSView(_ nsView: NSSlider, context: Context) {
+        context.coordinator.parent = self
+        if abs(nsView.doubleValue - value) > 0.001 {
+            nsView.doubleValue = value
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var parent: NonMovableZoomSlider
+        init(_ parent: NonMovableZoomSlider) { self.parent = parent }
+
+        @objc func valueChanged(_ sender: NSSlider) {
+            parent.value = sender.doubleValue
+        }
+    }
+
+    private final class NonMovableSlider: NSSlider {
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    }
+}
 
 private struct NoWindowDragBackground: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
