@@ -18,6 +18,7 @@ struct DuckDevelopView: View {
 
     @State private var pinchStartZoom: CGFloat?
     @State private var panStartOffset: CGSize?
+    @State private var scrollMonitor: Any?
 
     var body: some View {
         ZStack {
@@ -115,6 +116,34 @@ struct DuckDevelopView: View {
         }
         .sheet(isPresented: $model.showExtensionsSheet) {
             ExtensionsSheetView()
+        }
+        .onAppear {
+            guard scrollMonitor == nil else { return }
+            scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+                guard model.pairedSource != nil, model.zoomScale > 1.01 else { return event }
+                guard let win = event.window else { return event }
+                // Let the floating inspector panel scroll normally!
+                let inspectorWidth: CGFloat = model.showInspector ? 360 : 0
+                if event.locationInWindow.x >= win.contentLayoutRect.width - inspectorWidth {
+                    return event
+                }
+                // Let the bottom filmstrip scroll normally when open
+                if model.filmstrip.count > 1 && event.locationInWindow.y <= 96 {
+                    return event
+                }
+                let scale: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 12.0
+                model.panOffset = CGSize(
+                    width: model.panOffset.width + event.scrollingDeltaX * scale,
+                    height: model.panOffset.height + event.scrollingDeltaY * scale
+                )
+                return nil
+            }
+        }
+        .onDisappear {
+            if let monitor = scrollMonitor {
+                NSEvent.removeMonitor(monitor)
+                scrollMonitor = nil
+            }
         }
     }
 
