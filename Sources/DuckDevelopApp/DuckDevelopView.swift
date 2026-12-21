@@ -30,14 +30,22 @@ struct DuckDevelopView: View {
 
                 photoCanvas
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.top, 56)
+                    .padding(.top, 54)
 
-                // Floating Liquid Glass Top Toolbar (stops cleanly at the sidebar divider!)
-                VStack {
+                // Top Toolbar Backing (matches DuckSort's Large Image Viewer, stops cleanly at sidebar divider)
+                VStack(spacing: 0) {
                     liquidGlassToolbar
                         .padding(.leading, 82) // room for macOS traffic lights
                         .padding(.trailing, 16)
-                        .padding(.top, 8)
+                        .frame(height: 54)
+                        .frame(maxWidth: .infinity)
+                        .background(Color(nsColor: .underPageBackgroundColor))
+                        .overlay(
+                            Rectangle()
+                                .fill(Color(nsColor: .separatorColor))
+                                .frame(height: 1),
+                            alignment: .bottom
+                        )
                     Spacer()
                 }
                 .ignoresSafeArea(edges: .top)
@@ -72,7 +80,7 @@ struct DuckDevelopView: View {
                         .padding(.vertical, 7)
                         .duckGlassCapsule()
                         .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
-                        .padding(.top, 56)
+                        .padding(.top, 64)
                         Spacer()
                     }
                 }
