@@ -543,47 +543,41 @@ struct DuckDevelopView: View {
 
     private var flagsAndStarsBar: some View {
         HStack(spacing: 4) {
-            // Exact match to DuckSort: Pick = flag.fill (red), Reject = flag.slash.fill (amber/warning)
+            // Exact 1-to-1 copy of DuckSort's Quick Actions Pick/Reject/Star bar
             Button { model.setFlag(.picked) } label: {
                 Image(systemName: model.flag == .picked ? "flag.fill" : "flag")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(model.flag == .picked ? Color.red : .secondary)
+                    .font(.system(size: 12, weight: .medium))
             }
-            .buttonStyle(FlagHoverButtonStyle(isActive: model.flag == .picked, activeColor: .red))
-            .help("Pick Flag")
+            .buttonStyle(DuckSortFlagButtonStyle(isActive: model.flag == .picked, activeColor: .red))
+            .help("Toggle Pick Flag")
 
             Button { model.setFlag(.rejected) } label: {
                 Image(systemName: model.flag == .rejected ? "flag.slash.fill" : "flag.slash")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(model.flag == .rejected ? Color.orange : .secondary)
+                    .font(.system(size: 12, weight: .medium))
             }
-            .buttonStyle(FlagHoverButtonStyle(isActive: model.flag == .rejected, activeColor: .orange))
-            .help("Reject Flag")
+            .buttonStyle(DuckSortFlagButtonStyle(isActive: model.flag == .rejected, activeColor: .orange))
+            .help("Toggle Reject Flag")
 
             HStack(spacing: 2) {
                 ForEach(1...5, id: \.self) { star in
-                    let effective = hoveredStar ?? model.rating
-                    let isFilled = star <= effective
-                    let isPreview = hoveredStar != nil && star <= (hoveredStar ?? 0)
-                    Button { model.setRating(star) } label: {
-                        Image(systemName: isFilled ? "star.fill" : "star")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(
-                                isPreview
-                                    ? Color.yellow.opacity(0.95)
-                                    : (star <= model.rating ? Color.yellow : .secondary.opacity(0.6))
-                            )
-                            .scaleEffect(isPreview ? 1.12 : 1.0)
-                            .animation(.easeOut(duration: 0.10), value: hoveredStar)
+                    let displayFilled = star <= (hoveredStar ?? model.rating)
+                    Button {
+                        let next = (model.rating == star) ? 0 : star
+                        model.setRating(next)
+                    } label: {
+                        Image(systemName: displayFilled ? "star.fill" : "star")
+                            .font(.system(size: 13))
+                            .foregroundStyle(displayFilled ? Color.yellow : .secondary)
+                            .frame(width: 18, height: 18)
                     }
                     .buttonStyle(.plain)
-                    .onHover { hovering in
-                        hoveredStar = hovering ? star : (hoveredStar == star ? nil : hoveredStar)
+                    .onHover { isHovered in
+                        hoveredStar = isHovered ? star : nil
                     }
-                    .help("Rate \(star) star\(star == 1 ? "" : "s")")
                 }
             }
             .padding(.leading, 4)
+            .help("Set Star Rating")
         }
     }
 
@@ -1206,38 +1200,28 @@ struct ToolbarHoverButtonStyle: ButtonStyle {
             .background(
                 Circle().fill(
                     configuration.isPressed
-                        ? Color.white.opacity(0.22)
-                        : (isHovered ? Color.white.opacity(0.13) : (isSelected ? Color.accentColor.opacity(0.16) : Color.clear))
+                        ? Color.white.opacity(0.20)
+                        : (isHovered ? Color.white.opacity(0.12) : (isSelected ? Color.accentColor.opacity(0.16) : Color.clear))
                 )
             )
-            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
-            .animation(.easeOut(duration: 0.10), value: isHovered)
-            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
             .onHover { isHovered = $0 }
     }
 }
 
-struct FlagHoverButtonStyle: ButtonStyle {
+struct DuckSortFlagButtonStyle: ButtonStyle {
     let isActive: Bool
     let activeColor: Color
     @State private var isHovered = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .foregroundStyle(isActive ? activeColor : (isHovered ? Color.accentColor : Color.secondary))
             .frame(width: 24, height: 24)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous).fill(
-                    configuration.isPressed
-                        ? Color.white.opacity(0.22)
-                        : (isHovered ? activeColor.opacity(0.18) : (isActive ? Color.white.opacity(0.14) : Color.white.opacity(0.06)))
-                )
-            )
+            .background(Color.white.opacity(configuration.isPressed ? 0.14 : 0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(isHovered ? activeColor.opacity(0.55) : Color.white.opacity(0.10), lineWidth: 0.8)
+                    .stroke(Color.white.opacity(0.12), lineWidth: 1)
             )
-            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
-            .animation(.easeOut(duration: 0.10), value: isHovered)
             .onHover { isHovered = $0 }
     }
 }
