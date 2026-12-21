@@ -321,8 +321,20 @@ struct EditsPanelView: View {
             .buttonStyle(.plain)
 
             Menu {
-                ForEach(model.presets, id: \.id) { preset in
-                    Button(preset.name) { model.applyPreset(id: preset.id) }
+                let grouped = Dictionary(grouping: model.presets) { preset in
+                    let g = preset.group.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return g.isEmpty ? "General" : g
+                }
+                let sortedGroups = grouped.keys.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+                ForEach(sortedGroups, id: \.self) { groupName in
+                    let items = (grouped[groupName] ?? []).sorted {
+                        $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+                    }
+                    Menu(groupName) {
+                        ForEach(items, id: \.id) { preset in
+                            Button(preset.name) { model.applyPreset(id: preset.id) }
+                        }
+                    }
                 }
             } label: {
                 HStack(spacing: 4) {
