@@ -1041,6 +1041,8 @@ final class DuckDevelopModel: ObservableObject {
 
     private func loadActiveSource() {
         guard let editor, let activeURL = pairedSource?.activeURL else { return }
+        beforeImage = nil
+        customBeforeRecipeJSON = nil
         isLoading = true
         statusBanner = nil
         let key = editor.ask()
@@ -1057,6 +1059,9 @@ final class DuckDevelopModel: ObservableObject {
                     guard let self, self.currentKey == key else { return }
                     self.apply(state: opened.state)
                     self.extended = ext
+                    if self.beforeAfterMode != .off {
+                        self.refreshBeforeImage()
+                    }
                     self.zoomScale = 1.0
                     self.panOffset = .zero
                     self.regionImage = nil
