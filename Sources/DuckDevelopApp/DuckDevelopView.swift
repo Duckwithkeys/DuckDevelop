@@ -348,11 +348,17 @@ struct DuckDevelopView: View {
                         && model.activeTab != .crop
                         && model.activeTab != .masks
 
-                    Image(nsImage: img)
-                        .resizable()
-                        .interpolation(model.zoomScale >= 4 ? .none : .high)
-                        .frame(width: imgRect.width, height: imgRect.height)
-                        .position(x: imgRect.midX, y: imgRect.midY)
+                    Group {
+                        if let buf = model.previewBuffer {
+                            MetalPreviewView(buffer: buf, nearestNeighbor: model.zoomScale >= 4)
+                        } else {
+                            Image(nsImage: img)
+                                .resizable()
+                                .interpolation(model.zoomScale >= 4 ? .none : .high)
+                        }
+                    }
+                    .frame(width: imgRect.width, height: imgRect.height)
+                    .position(x: imgRect.midX, y: imgRect.midY)
                         .onTapGesture(count: 2) {
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 if model.zoomScale > 1.05 {

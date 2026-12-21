@@ -25,6 +25,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("CoreML"),
                 .linkedFramework("Metal"),
+                .linkedFramework("MetalKit"),
             ]
         ),
         .testTarget(

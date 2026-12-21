@@ -331,6 +331,7 @@ final class DuckDevelopModel: ObservableObject {
     @Published var pairedSource: PairedPhotoSource?
     @Published var photoInfo: PhotoInfo?
     @Published var previewImage: NSImage?
+    @Published var previewBuffer: PreviewPixelBuffer?
     @Published var regionImage: NSImage?
     @Published var regionRectNormalized: CGRect?
     @Published var scopeData: ScopeData?
@@ -570,6 +571,7 @@ final class DuckDevelopModel: ObservableObject {
                     )
                 } else {
                     self.previewImage = image
+                    self.previewBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: rev)
                     if let scope { self.scopeData = scope }
                     self.latestFrameRGBA = rgba
                     self.latestFrameWidth = w
@@ -951,6 +953,7 @@ final class DuckDevelopModel: ObservableObject {
         filmstrip = []
         currentFilmstripIndex = 0
         previewImage = nil
+        previewBuffer = nil
         regionImage = nil
         latestFrameRGBA = nil
         latestFrameWidth = 0
