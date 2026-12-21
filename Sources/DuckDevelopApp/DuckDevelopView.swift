@@ -193,7 +193,7 @@ struct DuckDevelopView: View {
                             get: { log2(Double(model.zoomScale)) },
                             set: { model.zoomScale = CGFloat(pow(2.0, $0)) }
                         ),
-                        in: 0...4
+                        in: -1...4
                     )
                     .frame(width: 84)
                     .controlSize(.mini)
@@ -206,7 +206,7 @@ struct DuckDevelopView: View {
                             model.panOffset = .zero
                         }
                     } label: {
-                        Text(model.zoomScale <= 1.02 ? "Fit" : "\(Int(model.zoomScale * 100))%")
+                        Text(abs(model.zoomScale - 1.0) <= 0.02 ? "Fit" : "\(Int((model.zoomScale * 100).rounded()))%")
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .fixedSize()
@@ -351,27 +351,38 @@ struct DuckDevelopView: View {
                     let imgRect = fittedRect(for: img.size, inside: availRect, zoom: model.zoomScale, pan: model.panOffset)
                     let canPan = model.zoomScale > 1.01
                         && !model.isWBEyedropperActive
+                        && !model.isPointColorPickerActive
+                        && !model.isColorRangePickerActive
+                        && !model.isMixerTATActive
                         && model.activeTab != .crop
                         && model.activeTab != .masks
 
                     Group {
                         if let buf = model.previewBuffer {
                             MetalPreviewView(buffer: buf, nearestNeighbor: model.zoomScale >= 4)
+                                .allowsHitTesting(false)
                         } else {
                             Image(nsImage: img)
                                 .resizable()
                                 .interpolation(model.zoomScale >= 4 ? .none : .high)
+                                .allowsHitTesting(false)
                         }
                     }
                     .frame(width: imgRect.width, height: imgRect.height)
                     .position(x: imgRect.midX, y: imgRect.midY)
+
+                    // Transparent SwiftUI gesture layer ABOVE MTKView so drag-to-pan & pinch work reliably!
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .frame(width: availRect.width, height: availRect.height)
+                        .position(x: availRect.midX, y: availRect.midY)
                         .onTapGesture(count: 2) {
                             withAnimation(.easeInOut(duration: 0.18)) {
-                                if model.zoomScale > 1.05 {
+                                if abs(model.zoomScale - 1.0) > 0.05 {
                                     model.zoomScale = 1.0
                                     model.panOffset = .zero
                                 } else {
-                                    model.zoomScale = 3.0
+                                    model.zoomScale = 2.5
                                 }
                             }
                         }
@@ -395,7 +406,7 @@ struct DuckDevelopView: View {
                                 .onChanged { val in
                                     if pinchStartZoom == nil { pinchStartZoom = model.zoomScale }
                                     let base = pinchStartZoom ?? 1.0
-                                    let next = min(16.0, max(1.0, base * val))
+                                    let next = min(16.0, max(0.5, base * val))
                                     model.zoomScale = next
                                     if next <= 1.01 { model.panOffset = .zero }
                                 }

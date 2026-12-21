@@ -72,7 +72,7 @@ struct DuckDevelopApp: App {
                 .keyboardShortcut("=", modifiers: .command)
 
                 Button("Zoom Out") {
-                    let next = max(1.0, model.zoomScale / 1.35)
+                    let next = max(0.5, model.zoomScale / 1.35)
                     model.zoomScale = next
                     if next <= 1.01 { model.panOffset = .zero }
                 }
