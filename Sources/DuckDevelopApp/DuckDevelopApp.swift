@@ -87,11 +87,11 @@ struct DuckDevelopApp: App {
             CommandGroup(replacing: .undoRedo) {
                 Button("Undo") { model.undo() }
                     .keyboardShortcut("z", modifiers: .command)
-                    .disabled(!(model.history?.canUndo ?? false))
+                    .disabled(model.pairedSource == nil)
 
                 Button("Redo") { model.redo() }
                     .keyboardShortcut("z", modifiers: [.command, .shift])
-                    .disabled(!(model.history?.canRedo ?? false))
+                    .disabled(model.pairedSource == nil)
             }
         }
     }

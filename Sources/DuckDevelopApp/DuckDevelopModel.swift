@@ -421,7 +421,7 @@ final class DuckDevelopModel: ObservableObject {
 
     private var editor: Editor?
     private let relay = FrameRelay()
-    private var currentKey: UInt64?
+    var currentKey: UInt64?
     private var shownRevision: UInt64 = 0
     private var latestFrameRGBA: Data?
     private var latestFrameWidth: UInt32 = 0

@@ -252,9 +252,9 @@ struct DuckDevelopView: View {
 
                 Menu {
                     Button("Undo (⌘Z)") { model.undo() }
-                        .disabled(!(model.history?.canUndo ?? false))
+                        .disabled(model.pairedSource == nil)
                     Button("Redo (⇧⌘Z)") { model.redo() }
-                        .disabled(!(model.history?.canRedo ?? false))
+                        .disabled(model.pairedSource == nil)
                     Divider()
                     Button("Merge to HDR…") {
                         model.mergeMode = 0
