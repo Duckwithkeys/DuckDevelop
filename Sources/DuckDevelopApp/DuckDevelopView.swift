@@ -32,9 +32,9 @@ struct DuckDevelopView: View {
             // Full-width Top Toolbar Backing with Floating Liquid Glass Capsules
             // (icons stay stationary above the sidebar when toggling the inspector!)
             liquidGlassToolbar
-                .padding(.leading, 82) // room for macOS traffic lights
-                .padding(.trailing, 16)
-                .frame(height: 58)
+                .padding(.leading, 80) // room for macOS traffic lights
+                .padding(.trailing, 14)
+                .frame(height: 52)
                 .frame(maxWidth: .infinity)
                 .background(Color(nsColor: .underPageBackgroundColor))
                 .overlay(
@@ -206,15 +206,15 @@ struct DuckDevelopView: View {
         }
     }
 
-    // MARK: - Floating Liquid Glass Toolbar (Stops Cleanly at Sidebar Divider!)
+    // MARK: - Photomator-style Calm Toolbar with Liquid Glass Tool Capsule
 
     private var liquidGlassToolbar: some View {
         HStack(spacing: 10) {
-            // Leading Capsule: Open, Done, Filename, RAW/JPEG, Flags & Stars
-            HStack(spacing: 8) {
+            // Left: Quiet unboxed controls — Open, Done, Before/After, Zoom
+            HStack(spacing: 6) {
                 Button { model.openPhotoPanel() } label: {
                     Image(systemName: "folder.badge.plus")
-                        .font(.system(size: 16, weight: .medium))
+                        .font(.system(size: 15, weight: .medium))
                 }
                 .buttonStyle(ToolbarHoverButtonStyle())
                 .help("Open Photos or Folder (⌘O)")
@@ -223,127 +223,11 @@ struct DuckDevelopView: View {
                 if model.pairedSource != nil {
                     Button { model.closeAllPhotos() } label: {
                         Image(systemName: "checkmark.circle")
-                            .font(.system(size: 16, weight: .medium))
+                            .font(.system(size: 15, weight: .medium))
                     }
                     .buttonStyle(ToolbarHoverButtonStyle())
                     .help("Save edits, close all photos, and return to start")
                     .accessibilityLabel("Save edits and close all photos")
-
-                    if let src = model.pairedSource {
-                        Text(src.baseName)
-                            .font(.callout.weight(.semibold))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: 160, alignment: .leading)
-
-                        if src.hasBoth {
-                            HStack(spacing: 2) {
-                                sourcePill("RAW", isActive: src.active == .raw, color: DuckTheme.rawBadgeFill) {
-                                    model.switchSourceKind(.raw)
-                                }
-                                sourcePill(src.renderedLabel, isActive: src.active == .jpeg, color: DuckTheme.renderedBadgeFill) {
-                                    model.switchSourceKind(.jpeg)
-                                }
-                            }
-                            .padding(2)
-                            .background(.black.opacity(0.28), in: Capsule())
-                        } else if src.rawURL != nil {
-                            Text("RAW")
-                                .font(.caption2.weight(.bold))
-                                .fixedSize()
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(DuckTheme.rawBadgeFill, in: Capsule())
-                                .foregroundStyle(.white)
-                        } else if src.jpegURL != nil {
-                            Text(src.renderedLabel)
-                                .font(.caption2.weight(.bold))
-                                .fixedSize()
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(DuckTheme.renderedBadgeFill, in: Capsule())
-                                .foregroundStyle(.white)
-                        }
-                    }
-
-                    flagsAndStarsBar
-                }
-            }
-            .padding(.horizontal, 5)
-            .padding(.trailing, 5)
-            .frame(height: 42)
-            .duckGlassCapsule(interactive: true)
-
-            Spacer(minLength: 8)
-
-            // Center Capsule: Logarithmic Zoom + Fit
-            if model.pairedSource != nil {
-                HStack(spacing: 8) {
-                    Image(systemName: "minus")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                    Slider(
-                        value: Binding(
-                            get: { log2(Double(model.zoomScale)) },
-                            set: { model.zoomScale = CGFloat(pow(2.0, $0)) }
-                        ),
-                        in: -1...4
-                    )
-                    .frame(width: 100)
-                    .controlSize(.small)
-                    .accessibilityLabel("Zoom")
-                    .accessibilityValue("\(Int((model.zoomScale * 100).rounded())) percent")
-                    Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                    Button {
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
-                            model.zoomScale = 1.0
-                            model.panOffset = .zero
-                        }
-                    } label: {
-                        Text(abs(model.zoomScale - 1.0) <= 0.02 ? "Fit" : "\(Int((model.zoomScale * 100).rounded()))%")
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .fixedSize()
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Zoom to Fit")
-                    .accessibilityValue("\(Int((model.zoomScale * 100).rounded())) percent")
-                }
-                .padding(.horizontal, 16)
-                .frame(height: 42)
-                .duckGlassCapsule()
-            }
-
-            Spacer(minLength: 8)
-
-            // Trailing Capsule: Inspector Tabs, Before/After, More Menu & Export
-            if model.pairedSource != nil {
-                HStack(spacing: 6) {
-                    ForEach(DevelopInspectorTab.allCases) { tab in
-                        let isSelected = model.activeTab == tab && model.showInspector
-                        Button {
-                            withAnimation(panelAnimation) {
-                                if model.activeTab == tab && model.showInspector {
-                                    model.showInspector = false
-                                } else {
-                                    model.showInspector = true
-                                    model.enterTab(tab)
-                                }
-                            }
-                        } label: {
-                            Image(systemName: tab.icon)
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(isSelected ? Color.accentColor : .primary)
-                        }
-                        .buttonStyle(ToolbarHoverButtonStyle(isSelected: isSelected))
-                        .help(tab.rawValue)
-                        .accessibilityLabel(tab.rawValue)
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    }
 
                     Menu {
                         Button("Toggle Before / After (\\)") { model.cycleBeforeAfter() }
@@ -355,9 +239,9 @@ struct DuckDevelopView: View {
                         Button("Reset Before to Original") { model.resetBeforeToOriginal() }
                     } label: {
                         Image(systemName: model.beforeAfterMode == .split ? "square.split.2x1.fill" : "square.split.2x1")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(model.beforeAfterMode != .off ? Color.accentColor : .primary)
-                            .frame(width: 32, height: 32)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(model.beforeAfterMode != .off ? Color.accentColor : .secondary)
+                            .frame(width: 30, height: 28)
                     } primaryAction: {
                         model.cycleBeforeAfter()
                     }
@@ -367,55 +251,176 @@ struct DuckDevelopView: View {
                     .accessibilityLabel("Before and After")
                     .accessibilityValue(model.beforeAfterMode.rawValue)
 
-                    Menu {
-                        Button("Undo (⌘Z)") { model.undo() }
-                            .disabled(model.pairedSource == nil)
-                        Button("Redo (⇧⌘Z)") { model.redo() }
-                            .disabled(model.pairedSource == nil)
-                        Divider()
-                        Button("Merge to HDR…") {
-                            model.mergeMode = 0
-                            model.showMergeSheet = true
+                    // Minimal Zoom Slider (no outer capsule, just like Photomator)
+                    HStack(spacing: 5) {
+                        Image(systemName: "minus")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                        Slider(
+                            value: Binding(
+                                get: { log2(Double(model.zoomScale)) },
+                                set: { model.zoomScale = CGFloat(pow(2.0, $0)) }
+                            ),
+                            in: -1...4
+                        )
+                        .frame(width: 88)
+                        .controlSize(.small)
+                        .accessibilityLabel("Zoom")
+                        .accessibilityValue("\(Int((model.zoomScale * 100).rounded())) percent")
+                        Image(systemName: "plus")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                                model.zoomScale = 1.0
+                                model.panOffset = .zero
+                            }
+                        } label: {
+                            Text(abs(model.zoomScale - 1.0) <= 0.02 ? "Fit" : "\(Int((model.zoomScale * 100).rounded()))%")
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                                .frame(minWidth: 32, alignment: .leading)
                         }
-                        .disabled(model.filmstrip.compactMap(\.source.rawURL).count < 2)
-                        Button("Merge to Panorama…") {
-                            model.mergeMode = 1
-                            model.showMergeSheet = true
-                        }
-                        .disabled(model.filmstrip.compactMap(\.source.rawURL).count < 2)
-                        Button("Plugins…") {
-                            model.showExtensionsSheet = true
-                        }
-                        Divider()
-                        Button("Save Recipe (⌘S)") { model.saveRecipe() }
-                        Button("Revert to Original", role: .destructive) { model.resetAll() }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .font(.system(size: 16, weight: .medium))
-                            .frame(width: 32, height: 32)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Zoom to Fit")
+                        .accessibilityValue("\(Int((model.zoomScale * 100).rounded())) percent")
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .help("More Actions")
-                    .accessibilityLabel("More Actions")
+                    .padding(.leading, 4)
+
+                    // Stacked Photomator-style Title + RAW/JPEG + Dimensions
+                    if let src = model.pairedSource {
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 6) {
+                                Text(src.baseName)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .frame(maxWidth: 160, alignment: .leading)
+
+                                if src.hasBoth {
+                                    HStack(spacing: 2) {
+                                        sourcePill("RAW", isActive: src.active == .raw, color: DuckTheme.rawBadgeFill) {
+                                            model.switchSourceKind(.raw)
+                                        }
+                                        sourcePill(src.renderedLabel, isActive: src.active == .jpeg, color: DuckTheme.renderedBadgeFill) {
+                                            model.switchSourceKind(.jpeg)
+                                        }
+                                    }
+                                    .padding(2)
+                                    .background(.black.opacity(0.28), in: Capsule())
+                                } else if src.rawURL != nil {
+                                    Text("RAW")
+                                        .font(.caption2.weight(.bold))
+                                        .fixedSize()
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(DuckTheme.rawBadgeFill, in: Capsule())
+                                        .foregroundStyle(.white)
+                                } else if src.jpegURL != nil {
+                                    Text(src.renderedLabel)
+                                        .font(.caption2.weight(.bold))
+                                        .fixedSize()
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(DuckTheme.renderedBadgeFill, in: Capsule())
+                                        .foregroundStyle(.white)
+                                }
+                            }
+
+                            if let info = model.photoInfo, info.width > 0, info.height > 0 {
+                                Text("\(info.width) × \(info.height)")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.leading, 10)
+                    }
+
+                    flagsAndStarsBar
+                        .padding(.leading, 8)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            // Right: Sleek Liquid Glass Tool Capsule + Export CTA
+            if model.pairedSource != nil {
+                HStack(spacing: 8) {
+                    HStack(spacing: 2) {
+                        ForEach(DevelopInspectorTab.allCases) { tab in
+                            let isSelected = model.activeTab == tab && model.showInspector
+                            Button {
+                                withAnimation(panelAnimation) {
+                                    if model.activeTab == tab && model.showInspector {
+                                        model.showInspector = false
+                                    } else {
+                                        model.showInspector = true
+                                        model.enterTab(tab)
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: tab.icon)
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                            }
+                            .buttonStyle(ToolbarHoverButtonStyle(isSelected: isSelected))
+                            .help(tab.rawValue)
+                            .accessibilityLabel(tab.rawValue)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        }
+
+                        Menu {
+                            Button("Undo (⌘Z)") { model.undo() }
+                                .disabled(model.pairedSource == nil)
+                            Button("Redo (⇧⌘Z)") { model.redo() }
+                                .disabled(model.pairedSource == nil)
+                            Divider()
+                            Button("Merge to HDR…") {
+                                model.mergeMode = 0
+                                model.showMergeSheet = true
+                            }
+                            .disabled(model.filmstrip.compactMap(\.source.rawURL).count < 2)
+                            Button("Merge to Panorama…") {
+                                model.mergeMode = 1
+                                model.showMergeSheet = true
+                            }
+                            .disabled(model.filmstrip.compactMap(\.source.rawURL).count < 2)
+                            Button("Plugins…") {
+                                model.showExtensionsSheet = true
+                            }
+                            Divider()
+                            Button("Save Recipe (⌘S)") { model.saveRecipe() }
+                            Button("Revert to Original", role: .destructive) { model.resetAll() }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .font(.system(size: 15, weight: .medium))
+                                .frame(width: 30, height: 28)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("More Actions")
+                        .accessibilityLabel("More Actions")
+                    }
+                    .padding(.horizontal, 4)
+                    .frame(height: 36)
+                    .duckGlassCapsule(interactive: true)
 
                     Button { model.exportPhotoPanel() } label: {
                         Text("Export")
                             .font(.system(size: 13, weight: .semibold))
                             .fixedSize()
                             .padding(.horizontal, 16)
-                            .frame(height: 32)
+                            .frame(height: 30)
                             .background(DuckTheme.rawBadgeFill, in: Capsule())
                             .foregroundStyle(.white)
                     }
                     .buttonStyle(.plain)
                     .disabled(model.isExporting)
                     .help("Export Developed Photo (⇧⌘E)")
-                    .padding(.leading, 2)
                 }
-                .padding(.horizontal, 5)
-                .frame(height: 42)
-                .duckGlassCapsule(interactive: true)
             }
         }
     }
@@ -1065,7 +1070,7 @@ struct ToolbarHoverButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .frame(width: 34, height: 32)
+            .frame(width: 32, height: 28)
             .background(
                 Capsule().fill(
                     configuration.isPressed
