@@ -168,10 +168,10 @@ struct DuckDevelopView: View {
             }
             guard scrollMonitor == nil else { return }
             scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
-                guard model.pairedSource != nil, model.zoomScale > 1.01 else { return event }
+                guard model.pairedSource != nil else { return event }
                 guard let win = event.window else { return event }
-                // Let the floating inspector panel scroll normally!
-                let inspectorWidth: CGFloat = model.showInspector ? 360 : 0
+                // Let the right inspector panel scroll normally!
+                let inspectorWidth: CGFloat = model.showInspector ? 341 : 0
                 if event.locationInWindow.x >= win.contentLayoutRect.width - inspectorWidth {
                     return event
                 }
@@ -179,10 +179,20 @@ struct DuckDevelopView: View {
                 if model.filmstrip.count > 1 && event.locationInWindow.y <= 96 {
                     return event
                 }
-                let scale: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 12.0
+                // Normal mouse wheel (non-precise deltas) zooms smoothly from any zoom level
+                if !event.hasPreciseScrollingDeltas {
+                    guard abs(event.scrollingDeltaY) > 0.01 else { return nil }
+                    let factor = pow(1.12, event.scrollingDeltaY)
+                    let next = min(16.0, max(0.5, model.zoomScale * factor))
+                    model.zoomScale = next
+                    if next <= 1.01 { model.panOffset = .zero }
+                    return nil
+                }
+                // Trackpad two-finger scroll pans when zoomed in
+                guard model.zoomScale > 1.01 else { return event }
                 model.panOffset = CGSize(
-                    width: model.panOffset.width + event.scrollingDeltaX * scale,
-                    height: model.panOffset.height + event.scrollingDeltaY * scale
+                    width: model.panOffset.width + event.scrollingDeltaX,
+                    height: model.panOffset.height + event.scrollingDeltaY
                 )
                 return nil
             }
