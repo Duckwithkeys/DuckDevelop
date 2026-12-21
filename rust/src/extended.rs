@@ -6,6 +6,9 @@ use crate::editor::{EditorError, Kind, Result};
 use rawmakase_core::Recipe as CoreRecipe;
 use rawmakase_model::model::color_grading::Region;
 use rawmakase_model::model::effects::VignetteStyle;
+use rawmakase_model::model::point_color::{MAX_SWATCHES, PointColor};
+use rawmakase_model::color::hsv::rgb_to_hsv;
+use rawmakase_model::color::srgb_decode;
 use rawmakase_model::model::masks::{
     BITMAP_SAMPLING, BitmapMask, BrushStroke, LocalAdjust, MaskComponent, MaskGroup, MaskShape,
 };
@@ -138,6 +141,19 @@ pub struct MaskItem {
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
+pub struct PointColorItem {
+    pub index: u32,
+    pub hue: f32,
+    pub saturation: f32,
+    pub value: f32,
+    pub hue_shift: f32,
+    pub sat_shift: f32,
+    pub lum_shift: f32,
+    pub range: f32,
+    pub variance: f32,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
 pub struct ExtendedState {
     pub crop: CropState,
     pub black_point: f32,
@@ -145,11 +161,22 @@ pub struct ExtendedState {
     pub refine_curve_sat: f32,
     pub parametric: Vec<f32>,
     pub hsl: Vec<HslChannel>,
+    pub point_colors: Vec<PointColorItem>,
+    pub monochrome: bool,
+    pub gray_mix: Vec<f32>,
     pub grading: Vec<GradingWheel>,
     pub grading_blending: f32,
     pub grading_balance: f32,
     pub lens: LensState,
+    pub defringe_purple_low: f32,
+    pub defringe_purple_high: f32,
+    pub defringe_green_low: f32,
+    pub defringe_green_high: f32,
     pub vignette_style: u8,
+    pub vignette_roundness: f32,
+    pub vignette_highlights: f32,
+    pub grain_seed: u32,
+    pub profile_amount: f32,
     pub spots: Vec<SpotItem>,
     pub red_eyes: Vec<RedEyeItem>,
     pub masks: Vec<MaskItem>,
@@ -423,6 +450,24 @@ pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
         refine_curve_sat: r.curve_saturation,
         parametric: r.effects.parametric.to_vec(),
         hsl,
+        point_colors: r
+            .point_colors
+            .iter()
+            .enumerate()
+            .map(|(i, pc)| PointColorItem {
+                index: i as u32,
+                hue: pc.source[0] / 6.0,
+                saturation: pc.source[1],
+                value: pc.source[2],
+                hue_shift: pc.shift[0],
+                sat_shift: pc.shift[1],
+                lum_shift: pc.shift[2],
+                range: pc.range,
+                variance: pc.variance,
+            })
+            .collect(),
+        monochrome: r.effects.monochrome,
+        gray_mix: r.effects.gray_mix.to_vec(),
         grading,
         grading_blending: r.effects.blending,
         grading_balance: r.effects.balance,
@@ -438,7 +483,15 @@ pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
             lens_vignette: r.effects.lens_vignette,
             lens_vignette_midpoint: r.effects.lens_vignette_midpoint,
         },
+        defringe_purple_low: r.effects.defringe_ranges[0][0],
+        defringe_purple_high: r.effects.defringe_ranges[0][1],
+        defringe_green_low: r.effects.defringe_ranges[1][0],
+        defringe_green_high: r.effects.defringe_ranges[1][1],
         vignette_style: r.effects.vignette_style.code(),
+        vignette_roundness: r.effects.vignette_roundness,
+        vignette_highlights: r.effects.vignette_highlights,
+        grain_seed: r.effects.grain_seed,
+        profile_amount: r.profile_amount,
         spots,
         red_eyes,
         masks,
@@ -1013,4 +1066,18 @@ pub fn estimate_straighten_angle(rgba: &[u8], width: u32, height: u32) -> f32 {
         return 0.0;
     }
     (-(weighted_sum / weight_total) as f32).clamp(-15.0, 15.0)
+}
+
+pub fn make_point_color_from_srgb(r: f32, g: f32, b: f32) -> PointColor {
+    let lin = [
+        srgb_decode(r.clamp(0.0, 1.0)),
+        srgb_decode(g.clamp(0.0, 1.0)),
+        srgb_decode(b.clamp(0.0, 1.0)),
+    ];
+    let hsv = rgb_to_hsv(lin);
+    PointColor::sampled(hsv)
+}
+
+pub fn can_add_point_color(count: usize) -> bool {
+    count < MAX_SWATCHES
 }

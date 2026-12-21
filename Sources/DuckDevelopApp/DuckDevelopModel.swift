@@ -372,6 +372,10 @@ final class DuckDevelopModel: ObservableObject {
 
     // Tool-specific UI state
     @Published var isWBEyedropperActive = false
+    @Published var isMixerTATActive = false
+    @Published var mixerTATComponent: UInt8 = 0 // 0=Hue, 1=Sat, 2=Lum
+    @Published var isPointColorPickerActive = false
+    @Published var detectedLensName: String = ""
     @Published var cropAspectRatio: CropAspectRatio = .free
     @Published var cropOverlay: CropOverlayType = .ruleOfThirds
     @Published var spotModeIsClone = false
@@ -577,6 +581,115 @@ final class DuckDevelopModel: ObservableObject {
             self.modelPacks = ed.modelStatuses()
         } catch {
             statusBanner = "Engine startup failed: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Point Color, Mixer TAT, Effects Extras & Monochrome
+
+    func sampleRGBAtNormalizedPoint(_ nx: CGFloat, _ ny: CGFloat) -> (r: Float, g: Float, b: Float)? {
+        guard let rgba = latestFrameRGBA, latestFrameWidth > 0, latestFrameHeight > 0 else { return nil }
+        let w = Int(latestFrameWidth)
+        let h = Int(latestFrameHeight)
+        let px = min(w - 1, max(0, Int(nx * CGFloat(w))))
+        let py = min(h - 1, max(0, Int(ny * CGFloat(h))))
+        var sr: Float = 0, sg: Float = 0, sb: Float = 0, count: Float = 0
+        rgba.withUnsafeBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            for dy in -2...2 {
+                let yy = min(h - 1, max(0, py + dy))
+                for dx in -2...2 {
+                    let xx = min(w - 1, max(0, px + dx))
+                    let off = (yy * w + xx) * 4
+                    sr += Float(ptr[off]) / 255.0
+                    sg += Float(ptr[off + 1]) / 255.0
+                    sb += Float(ptr[off + 2]) / 255.0
+                    count += 1
+                }
+            }
+        }
+        guard count > 0 else { return nil }
+        return (sr / count, sg / count, sb / count)
+    }
+
+    /// Maps an sRGB sample to the nearest of the 8 HSL mixer channels (0=Red .. 7=Magenta).
+    static func hslChannelForRGB(r: Float, g: Float, b: Float) -> UInt8 {
+        let mx = max(r, max(g, b))
+        let mn = min(r, min(g, b))
+        let d = mx - mn
+        guard d > 0.01 else { return 0 }
+        var hue: Float
+        if mx == r { hue = ((g - b) / d).truncatingRemainder(dividingBy: 6) }
+        else if mx == g { hue = (b - r) / d + 2 }
+        else { hue = (r - g) / d + 4 }
+        hue *= 60
+        if hue < 0 { hue += 360 }
+        switch hue {
+        case 0..<18, 340...360: return 0 // Red
+        case 18..<45: return 1           // Orange
+        case 45..<75: return 2           // Yellow
+        case 75..<155: return 3          // Green
+        case 155..<200: return 4         // Aqua
+        case 200..<255: return 5         // Blue
+        case 255..<295: return 6         // Purple
+        default: return 7                // Magenta
+        }
+    }
+
+    func addPointColorAtNormalizedPoint(_ nx: CGFloat, _ ny: CGFloat) {
+        isPointColorPickerActive = false
+        guard let editor, let key = currentKey,
+              let rgb = sampleRGBAtNormalizedPoint(nx, ny) else { return }
+        if let ext = try? editor.addPointColorRgb(key: key, r: rgb.r, g: rgb.g, b: rgb.b) {
+            extended = ext
+            refreshHistoryAndState(label: "Add Point Color")
+        }
+    }
+
+    func updatePointColor(index: UInt32, hueShift: Float, satShift: Float, lumShift: Float, range: Float, variance: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.updatePointColor(key: key, index: index, hueShift: hueShift, satShift: satShift, lumShift: lumShift, range: range, variance: variance, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Point Color") }
+        }
+    }
+
+    func deletePointColor(index: UInt32) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.deletePointColor(key: key, index: index) {
+            extended = ext
+            refreshHistoryAndState(label: "Delete Point Color")
+        }
+    }
+
+    func setEffectExtra(_ name: String, value: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.setEffectExtra(key: key, name: name, value: value, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: name.replacingOccurrences(of: "_", with: " ").capitalized) }
+        }
+    }
+
+    func rerollGrainSeed() {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.rerollGrainSeed(key: key) {
+            extended = ext
+            refreshHistoryAndState(label: "New Grain Seed")
+        }
+    }
+
+    func setMonochrome(_ on: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.setMonochrome(key: key, on: on) {
+            extended = ext
+            refreshHistoryAndState(label: on ? "Black & White" : "Color")
+        }
+    }
+
+    func setGrayMix(channel: UInt8, value: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.setGrayMix(key: key, channel: channel, value: value, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "B&W Mix") }
         }
     }
 
@@ -1742,6 +1855,7 @@ final class DuckDevelopModel: ObservableObject {
     private func refreshExtended() {
         guard let editor, let key = currentKey else { return }
         extended = try? editor.extendedState(key: key)
+        detectedLensName = editor.photoLensName(key: key)
     }
 
     private func apply(state: EditorState) {

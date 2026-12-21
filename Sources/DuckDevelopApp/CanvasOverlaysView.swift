@@ -19,6 +19,9 @@ import SwiftUI
 struct CanvasInteractiveOverlay: View {
     @ObservedObject var model: DuckDevelopModel
     let imageRect: CGRect
+    @State private var tatChannel: UInt8?
+    @State private var tatStartValue: Float = 0
+    @State private var tatLiveValue: Float = 0
 
     var body: some View {
         ZStack {
@@ -34,6 +37,73 @@ struct CanvasInteractiveOverlay: View {
                     }
                     .overlay(alignment: .top) {
                         Label("Click any neutral grey or white area to set White Balance (Esc to cancel)", systemImage: "eyedropper")
+                            .font(.system(size: 11, weight: .medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(.top, 64)
+                    }
+            }
+
+            // 1b. Point Color Eyedropper
+            if model.isPointColorPickerActive {
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .onTapGesture { loc in
+                        let nx = (loc.x - imageRect.minX) / max(1, imageRect.width)
+                        let ny = (loc.y - imageRect.minY) / max(1, imageRect.height)
+                        guard (0...1).contains(nx), (0...1).contains(ny) else { return }
+                        model.addPointColorAtNormalizedPoint(nx, ny)
+                    }
+                    .overlay(alignment: .top) {
+                        Label("Click any color on the photo to add a Point Color swatch", systemImage: "eyedropper")
+                            .font(.system(size: 11, weight: .medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(.top, 64)
+                    }
+            }
+
+            // 1c. Color Mixer Targeted Adjustment Tool (drag up/down on any color!)
+            if model.isMixerTATActive {
+                let names = ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"]
+                let compName = model.mixerTATComponent == 0 ? "Hue" : (model.mixerTATComponent == 1 ? "Saturation" : "Luminance")
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { val in
+                                if tatChannel == nil {
+                                    let nx = (val.startLocation.x - imageRect.minX) / max(1, imageRect.width)
+                                    let ny = (val.startLocation.y - imageRect.minY) / max(1, imageRect.height)
+                                    guard (0...1).contains(nx), (0...1).contains(ny),
+                                          let rgb = model.sampleRGBAtNormalizedPoint(nx, ny) else { return }
+                                    let ch = DuckDevelopModel.hslChannelForRGB(r: rgb.r, g: rgb.g, b: rgb.b)
+                                    tatChannel = ch
+                                    if let item = model.extended?.hsl.first(where: { $0.index == ch }) {
+                                        tatStartValue = model.mixerTATComponent == 0 ? item.hue : (model.mixerTATComponent == 1 ? item.saturation : item.luminance)
+                                    } else {
+                                        tatStartValue = 0
+                                    }
+                                }
+                                guard let ch = tatChannel else { return }
+                                let delta = Float(-val.translation.height / 160.0)
+                                let next = min(1, max(-1, tatStartValue + delta))
+                                tatLiveValue = next
+                                model.setHSL(channel: ch, component: model.mixerTATComponent, value: next, held: true)
+                            }
+                            .onEnded { _ in
+                                if let ch = tatChannel {
+                                    model.setHSL(channel: ch, component: model.mixerTATComponent, value: tatLiveValue, held: false)
+                                }
+                                tatChannel = nil
+                            }
+                    )
+                    .overlay(alignment: .top) {
+                        let text = tatChannel.map { "\(names[Int($0)]) \(compName): \(Int(tatLiveValue * 100))" }
+                            ?? "Drag up/down on any color to adjust \(compName)"
+                        Label(text, systemImage: "arrow.up.and.down.circle")
                             .font(.system(size: 11, weight: .medium))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)

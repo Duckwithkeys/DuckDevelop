@@ -840,6 +840,132 @@ impl Editor {
         self.extended_state(key)
     }
 
+    pub fn set_effect_extra(
+        &self,
+        key: u64,
+        name: String,
+        value: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                match name.as_str() {
+                    "vignette_roundness" => full.effects.vignette_roundness = value.clamp(-1.0, 1.0),
+                    "vignette_highlights" => full.effects.vignette_highlights = value.clamp(0.0, 1.0),
+                    "profile_amount" => full.profile_amount = value.clamp(0.0, 2.0),
+                    "defringe_purple_low" => {
+                        let hi = full.effects.defringe_ranges[0][1];
+                        full.effects.defringe_ranges[0][0] = value.clamp(0.0, hi - 0.01);
+                    }
+                    "defringe_purple_high" => {
+                        let lo = full.effects.defringe_ranges[0][0];
+                        full.effects.defringe_ranges[0][1] = value.clamp(lo + 0.01, 1.0);
+                    }
+                    "defringe_green_low" => {
+                        let hi = full.effects.defringe_ranges[1][1];
+                        full.effects.defringe_ranges[1][0] = value.clamp(0.0, hi - 0.01);
+                    }
+                    "defringe_green_high" => {
+                        let lo = full.effects.defringe_ranges[1][0];
+                        full.effects.defringe_ranges[1][1] = value.clamp(lo + 0.01, 1.0);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn reroll_grain_seed(&self, key: u64) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                full.effects.grain_seed = full.effects.grain_seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn set_monochrome(&self, key: u64, on: bool) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                full.effects.monochrome = on;
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn set_gray_mix(&self, key: u64, channel: u8, value: f32, held: bool) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                let idx = (channel as usize).min(7);
+                full.effects.gray_mix[idx] = value.clamp(-1.0, 1.0);
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn add_point_color_rgb(&self, key: u64, r: f32, g: f32, b: f32) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if extended::can_add_point_color(full.point_colors.len()) {
+                    full.point_colors.push(extended::make_point_color_from_srgb(r, g, b));
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn update_point_color(
+        &self,
+        key: u64,
+        index: u32,
+        hue_shift: f32,
+        sat_shift: f32,
+        lum_shift: f32,
+        range: f32,
+        variance: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(pc) = full.point_colors.get_mut(index as usize) {
+                    pc.shift = [
+                        hue_shift.clamp(-1.0, 1.0),
+                        sat_shift.clamp(-1.0, 1.0),
+                        lum_shift.clamp(-1.0, 1.0),
+                    ];
+                    pc.range = range.clamp(0.0, 1.0);
+                    pc.variance = variance.clamp(-1.0, 1.0);
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn delete_point_color(&self, key: u64, index: u32) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                let idx = index as usize;
+                if idx < full.point_colors.len() {
+                    full.point_colors.remove(idx);
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn photo_lens_name(&self, key: u64) -> String {
+        self.read(key, |c| c.photo().metadata().lens.clone())
+            .unwrap_or_default()
+    }
+
     // MARK: - Spot Removal (Heal & Clone)
 
     pub fn add_spot(
