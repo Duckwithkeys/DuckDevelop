@@ -2701,7 +2701,7 @@ final class DuckDevelopModel: ObservableObject {
 
     // MARK: - Helpers
 
-    static func friendlyMessage(_ error: Error) -> String {
+    nonisolated static func friendlyMessage(_ error: Error) -> String {
         if let err = error as? EditorError {
             switch err {
             case .Library(_, let message): return message
