@@ -1538,6 +1538,36 @@ impl Editor {
         sample_rgb_slice(&rgba, width, height, nx, ny, radius).map(|c| c.to_vec())
     }
 
+    /// Renders the unedited "Before" photo framed with the active edit's crop & orientation.
+    pub fn render_before_frame(&self, key: u64, max_edge: u32) -> Result<Frame> {
+        let started = Instant::now();
+        let (image, full_recipe) = self.read(key, |c| {
+            let full = extended::decode_full(c.session().recipe())?;
+            Ok::<_, EditorError>((c.image().clone(), full))
+        })??;
+        let before_full = rawmakase_editing::before_after::framed_like(
+            rawmakase_model::model::recipe::Recipe::default(),
+            &full_recipe,
+        );
+        let before_recipe = extended::encode_full(&before_full)?;
+        let edge = max_edge.clamp(256, 2048);
+        let frame = self
+            .ctx
+            .render(&image, &before_recipe, View::Fit(edge), Cancel::NEVER)?;
+        let (width, height, gpu) = (frame.width(), frame.height(), frame.on_gpu());
+        let rgba = frame.into_rgba8();
+        Ok(Frame {
+            revision: 0,
+            draft: false,
+            width,
+            height,
+            rgba,
+            gpu,
+            render_ms: started.elapsed().as_secs_f64() * 1000.,
+            region: None,
+        })
+    }
+
     pub fn model_statuses(&self) -> Vec<ModelPackStatus> {
         ai_models::all_statuses()
     }

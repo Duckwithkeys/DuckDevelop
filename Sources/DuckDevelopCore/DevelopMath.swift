@@ -80,3 +80,18 @@ public enum DevelopMath {
         photoURL.deletingPathExtension().appendingPathExtension("duckdevelop")
     }
 }
+
+/// Before / After preview mode for comparing edited vs unedited frames.
+public enum BeforeAfterMode: String, CaseIterable, Sendable {
+    case off = "Off"
+    case before = "Before"
+    case split = "Split"
+
+    public func next() -> BeforeAfterMode {
+        switch self {
+        case .off: return .before
+        case .before: return .split
+        case .split: return .off
+        }
+    }
+}

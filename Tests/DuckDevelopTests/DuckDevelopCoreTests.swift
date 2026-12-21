@@ -62,4 +62,11 @@ struct DuckDevelopCoreTests {
         let sidecar = DevelopMath.sidecarURL(for: raf)
         #expect(sidecar.path == "/Volumes/2TB/Winter Fair/DSCF5275.duckdevelop")
     }
+
+    @Test("Before/After mode cycles cleanly Off -> Before -> Split -> Off")
+    func beforeAfterCycle() {
+        #expect(BeforeAfterMode.off.next() == .before)
+        #expect(BeforeAfterMode.before.next() == .split)
+        #expect(BeforeAfterMode.split.next() == .off)
+    }
 }

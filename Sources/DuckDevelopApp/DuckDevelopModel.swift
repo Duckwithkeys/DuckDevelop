@@ -379,6 +379,9 @@ final class DuckDevelopModel: ObservableObject {
     @Published var isColorRangePickerActive = false
     var colorRangePendingMaskIndex: UInt32 = 0
     var colorRangePendingOp: String = "Add"
+    @Published var beforeAfterMode: BeforeAfterMode = .off
+    @Published var beforeImage: NSImage?
+    @Published var beforeAfterSplit: CGFloat = 0.5
     @Published var detectedLensName: String = ""
     @Published var disabledPanels: Set<String> = []
     private var panelControlSnapshots: [String: [String: Float]] = [:]
@@ -924,6 +927,8 @@ final class DuckDevelopModel: ObservableObject {
 
     /// Saves the active recipe (if edited) and closes all open photos, returning to the start screen.
     func closeAllPhotos() {
+        beforeAfterMode = .off
+        beforeImage = nil
         autoSaveTask?.cancel()
         if currentKey != nil, pairedSource != nil {
             saveRecipe(silent: true)
@@ -1423,6 +1428,30 @@ final class DuckDevelopModel: ObservableObject {
         if let ext = try? editor.updateMaskGeometry(key: key, index: index, x0: x0, y0: y0, x1: x1, y1: y1, feather: feather, held: held) {
             extended = ext
             if !held { refreshHistoryAndState(label: "Adjusted Mask") }
+        }
+    }
+
+    func cycleBeforeAfter() {
+        let next = beforeAfterMode.next()
+        beforeAfterMode = next
+        if next == .off {
+            beforeImage = nil
+            return
+        }
+        if beforeImage == nil {
+            refreshBeforeImage()
+        }
+    }
+
+    func refreshBeforeImage() {
+        guard let editor, let key = currentKey else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let frame = try? editor.renderBeforeFrame(key: key, maxEdge: 1600) else { return }
+            let img = Self.makeNSImage(from: frame)
+            await MainActor.run {
+                guard let self, self.currentKey == key else { return }
+                self.beforeImage = img
+            }
         }
     }
 

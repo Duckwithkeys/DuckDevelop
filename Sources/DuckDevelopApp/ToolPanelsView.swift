@@ -382,6 +382,48 @@ struct MaskingPanelView: View {
                 }
             }
 
+            // Color Range settings
+            if let mask = selectedMask, let comp = selectedComp, comp.kind == "Color Range" {
+                section("Color Range") {
+                    FloatSliderRow(
+                        label: "Refine",
+                        value: comp.feather > 0 ? comp.feather : 0.35,
+                        range: 0.05...1.0,
+                        defaultValue: 0.35,
+                        format: { "\(Int($0 * 100))%" },
+                        onChange: { v, held in
+                            model.updateColorRangeAmount(maskIndex: mask.index, compIndex: comp.index, amount: v, held: held)
+                        }
+                    )
+                }
+            }
+
+            // Luminance Range settings
+            if let mask = selectedMask, let comp = selectedComp, comp.kind == "Luminance Range" {
+                section("Luminance Range") {
+                    FloatSliderRow(
+                        label: "Low",
+                        value: comp.x0,
+                        range: 0...0.95,
+                        defaultValue: 0.5,
+                        format: { "\(Int($0 * 100))%" },
+                        onChange: { v, held in
+                            model.updateLuminanceRange(maskIndex: mask.index, compIndex: comp.index, low: v, high: max(v + 0.05, comp.x1), held: held)
+                        }
+                    )
+                    FloatSliderRow(
+                        label: "High",
+                        value: comp.x1,
+                        range: 0.05...1.0,
+                        defaultValue: 1.0,
+                        format: { "\(Int($0 * 100))%" },
+                        onChange: { v, held in
+                            model.updateLuminanceRange(maskIndex: mask.index, compIndex: comp.index, low: min(comp.x0, v - 0.05), high: v, held: held)
+                        }
+                    )
+                }
+            }
+
             // Local Adjustments (automatically hides red overlay as soon as you drag!)
             if let mask = selectedMask {
                 section("Local Adjustments — \(mask.name)") {

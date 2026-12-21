@@ -87,6 +87,13 @@ struct DuckDevelopView: View {
             }
             return .ignored
         }
+        .onKeyPress(characters: CharacterSet(charactersIn: "\\")) { _ in
+            if model.pairedSource != nil {
+                model.cycleBeforeAfter()
+                return .handled
+            }
+            return .ignored
+        }
         .onExitCommand {
             if model.isWBEyedropperActive {
                 model.isWBEyedropperActive = false
@@ -220,6 +227,14 @@ struct DuckDevelopView: View {
                     }
                     .help(tab.rawValue)
                 }
+
+                Button {
+                    model.cycleBeforeAfter()
+                } label: {
+                    Image(systemName: model.beforeAfterMode == .split ? "square.split.2x1.fill" : "square.split.2x1")
+                        .foregroundStyle(model.beforeAfterMode != .off ? Color.accentColor : .primary)
+                }
+                .help("Before / After (\\) — \(model.beforeAfterMode.rawValue)")
 
                 Menu {
                     Button("Undo (⌘Z)") { model.undo() }
@@ -368,6 +383,81 @@ struct DuckDevelopView: View {
                             .interpolation(model.zoomScale >= 6 ? .none : .high)
                             .frame(width: regW, height: regH)
                             .position(x: regMidX, y: regMidY)
+                            .allowsHitTesting(false)
+                    }
+
+                    // Before / After overlay (Full Before or Split Compare divider)
+                    if model.beforeAfterMode == .before, let before = model.beforeImage {
+                        Image(nsImage: before)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: imgRect.width, height: imgRect.height)
+                            .position(x: imgRect.midX, y: imgRect.midY)
+                            .allowsHitTesting(false)
+                            .overlay(alignment: .topLeading) {
+                                Text("Before")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 3)
+                                    .background(Color.black.opacity(0.68), in: Capsule())
+                                    .position(x: imgRect.minX + 36, y: imgRect.minY + 22)
+                                    .allowsHitTesting(false)
+                            }
+                    } else if model.beforeAfterMode == .split, let before = model.beforeImage {
+                        let splitX = imgRect.minX + imgRect.width * model.beforeAfterSplit
+                        Image(nsImage: before)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: imgRect.width, height: imgRect.height)
+                            .position(x: imgRect.midX, y: imgRect.midY)
+                            .mask(alignment: .leading) {
+                                Rectangle()
+                                    .frame(width: max(0, imgRect.width * model.beforeAfterSplit), height: imgRect.height)
+                                    .position(x: imgRect.minX + (imgRect.width * model.beforeAfterSplit) / 2, y: imgRect.midY)
+                            }
+                            .allowsHitTesting(false)
+
+                        // Draggable split divider line & handle
+                        ZStack {
+                            Rectangle()
+                                .fill(Color.white.opacity(0.92))
+                                .frame(width: 2, height: imgRect.height)
+                            Circle()
+                                .fill(Color.black.opacity(0.75))
+                                .frame(width: 28, height: 28)
+                                .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                                .overlay(
+                                    Image(systemName: "arrow.left.and.right")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.white)
+                                )
+                        }
+                        .position(x: splitX, y: imgRect.midY)
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { val in
+                                    let f = (val.location.x - imgRect.minX) / max(1, imgRect.width)
+                                    model.beforeAfterSplit = min(0.98, max(0.02, f))
+                                }
+                        )
+
+                        Text("Before")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.68), in: Capsule())
+                            .position(x: imgRect.minX + 34, y: imgRect.minY + 20)
+                            .allowsHitTesting(false)
+
+                        Text("After")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.68), in: Capsule())
+                            .position(x: imgRect.maxX - 30, y: imgRect.minY + 20)
                             .allowsHitTesting(false)
                     }
 
