@@ -111,21 +111,6 @@ struct DuckDevelopView: View {
         }
         .ignoresSafeArea(edges: .top)
         .frame(minWidth: 1120, minHeight: 700)
-        .focusable()
-        .onKeyPress(.return) {
-            if model.activeTab == .crop {
-                model.commitCropAndReturn()
-                return .handled
-            }
-            return .ignored
-        }
-        .onKeyPress(characters: CharacterSet(charactersIn: "\\")) { _ in
-            if model.pairedSource != nil {
-                model.cycleBeforeAfter()
-                return .handled
-            }
-            return .ignored
-        }
         .onExitCommand {
             if model.isWBEyedropperActive {
                 model.isWBEyedropperActive = false
@@ -175,14 +160,32 @@ struct DuckDevelopView: View {
                     if event.window?.firstResponder is NSText { return event }
                     // Arrow keys include .numericPad / .function flags on macOS — only ignore real shortcut modifiers
                     let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-                    guard mods.isEmpty, model.filmstrip.count > 1 else { return event }
+                    guard mods.isEmpty else { return event }
                     switch event.keyCode {
+                    case 36: // Return
+                        if model.activeTab == .crop {
+                            model.commitCropAndReturn()
+                            return nil
+                        }
+                        return event
+                    case 42: // Backslash
+                        if model.pairedSource != nil {
+                            model.cycleBeforeAfter()
+                            return nil
+                        }
+                        return event
                     case 123: // Left arrow
-                        model.selectPreviousPhoto()
-                        return nil
+                        if model.filmstrip.count > 1 {
+                            model.selectPreviousPhoto()
+                            return nil
+                        }
+                        return event
                     case 124: // Right arrow
-                        model.selectNextPhoto()
-                        return nil
+                        if model.filmstrip.count > 1 {
+                            model.selectNextPhoto()
+                            return nil
+                        }
+                        return event
                     default:
                         return event
                     }
