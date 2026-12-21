@@ -260,7 +260,14 @@ impl Editor {
             .data_dirs([PathBuf::from(config.data_dir), local_data.clone()])
             .local_data_dir(local_data)
             .onnx_runtimes(ort_candidates)
-            .cache(config.cache_dir, CacheLimits::default(), config.build_id)
+            .cache(
+                config.cache_dir,
+                CacheLimits {
+                    decoded: 512 * 1024 * 1024,     // 512 MiB (down from 4 GiB default)
+                    ai_denoise: 1024 * 1024 * 1024, // 1 GiB (down from 10 GiB default)
+                },
+                config.build_id,
+            )
             .gpu(if config.gpu { Gpu::default() } else { Gpu::Off })
             .gpu_exports(config.gpu)
             .build()?;
@@ -1421,6 +1428,100 @@ impl Editor {
         self.extended_state(key)
     }
 
+    pub fn add_color_range_mask_component(
+        &self,
+        key: u64,
+        mask_index: u32,
+        op: String,
+        r: f32,
+        g: f32,
+        b: f32,
+        amount: f32,
+    ) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                let comp = extended::make_color_range_component(&op, r, g, b, amount);
+                if let Some(group) = full.masks.get_mut(mask_index as usize) {
+                    group.components.push(comp);
+                } else {
+                    full.masks.push(rawmakase_model::model::masks::MaskGroup {
+                        id: None,
+                        name: "Color Range".into(),
+                        components: vec![comp],
+                        invert: false,
+                        amount: 1.0,
+                        adjust: rawmakase_model::model::masks::LocalAdjust::default(),
+                        hidden: false,
+                        filters: Vec::new(),
+                    });
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn update_color_range_amount(
+        &self,
+        key: u64,
+        mask_index: u32,
+        comp_index: u32,
+        amount: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(group) = full.masks.get_mut(mask_index as usize) {
+                    extended::update_color_range_amount(group, comp_index as usize, amount);
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn update_luminance_range(
+        &self,
+        key: u64,
+        mask_index: u32,
+        comp_index: u32,
+        low: f32,
+        high: f32,
+        falloff_low: f32,
+        falloff_high: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(group) = full.masks.get_mut(mask_index as usize) {
+                    extended::update_luminance_range(
+                        group,
+                        comp_index as usize,
+                        low,
+                        high,
+                        falloff_low,
+                        falloff_high,
+                    );
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    /// Samples an averaged sRGB color `[r, g, b]` in `0..1` around normalized `(nx, ny)`.
+    pub fn sample_rgb_from_frame(
+        &self,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+        nx: f32,
+        ny: f32,
+        radius: u32,
+    ) -> Option<Vec<f32>> {
+        sample_rgb_slice(&rgba, width, height, nx, ny, radius).map(|c| c.to_vec())
+    }
+
     pub fn model_statuses(&self) -> Vec<ModelPackStatus> {
         ai_models::all_statuses()
     }
@@ -1541,5 +1642,61 @@ fn state(current: &Current<'_>) -> EditorState {
         active_profile: recipe.profile().map(ToOwned::to_owned),
         hdr: recipe.hdr(),
         ai_denoise: recipe.ai_denoise(),
+    }
+}
+
+pub(crate) fn sample_rgb_slice(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    nx: f32,
+    ny: f32,
+    radius: u32,
+) -> Option<[f32; 3]> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return None;
+    }
+    let px = (nx.clamp(0.0, 1.0) * (w.saturating_sub(1) as f32)).round() as isize;
+    let py = (ny.clamp(0.0, 1.0) * (h.saturating_sub(1) as f32)).round() as isize;
+    let rad = radius.min(16) as isize;
+    let mut sum = [0.0f32; 3];
+    let mut count = 0.0f32;
+    for dy in -rad..=rad {
+        let yy = (py + dy).clamp(0, h as isize - 1) as usize;
+        for dx in -rad..=rad {
+            let xx = (px + dx).clamp(0, w as isize - 1) as usize;
+            let off = (yy * w + xx) * 4;
+            sum[0] += rgba[off] as f32 / 255.0;
+            sum[1] += rgba[off + 1] as f32 / 255.0;
+            sum[2] += rgba[off + 2] as f32 / 255.0;
+            count += 1.0;
+        }
+    }
+    (count > 0.0).then(|| [sum[0] / count, sum[1] / count, sum[2] / count])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_rgb_slice_handles_empty_and_short_buffers() {
+        assert_eq!(sample_rgb_slice(&[], 0, 0, 0.5, 0.5, 1), None);
+        assert_eq!(sample_rgb_slice(&[0; 8], 2, 2, 0.5, 0.5, 1), None);
+    }
+
+    #[test]
+    fn sample_rgb_slice_averages_and_clamps_edges() {
+        // 2x2 image: (0,0)=red, (1,0)=green, (0,1)=blue, (1,1)=white
+        let rgba: Vec<u8> = vec![
+            255, 0, 0, 255,   0, 255, 0, 255,
+            0, 0, 255, 255,   255, 255, 255, 255,
+        ];
+        let red = sample_rgb_slice(&rgba, 2, 2, -0.5, -0.5, 0).unwrap();
+        assert!((red[0] - 1.0).abs() < 1e-5 && red[1] < 1e-5 && red[2] < 1e-5);
+        let avg = sample_rgb_slice(&rgba, 2, 2, 0.5, 0.5, 1).unwrap();
+        assert!((avg[0] - 0.5).abs() < 0.15);
     }
 }

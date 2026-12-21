@@ -12,6 +12,7 @@
 import AppKit
 import Combine
 import DuckDevelopBinding
+import DuckDevelopCore
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -375,6 +376,9 @@ final class DuckDevelopModel: ObservableObject {
     @Published var isMixerTATActive = false
     @Published var mixerTATComponent: UInt8 = 0 // 0=Hue, 1=Sat, 2=Lum
     @Published var isPointColorPickerActive = false
+    @Published var isColorRangePickerActive = false
+    var colorRangePendingMaskIndex: UInt32 = 0
+    var colorRangePendingOp: String = "Add"
     @Published var detectedLensName: String = ""
     @Published var disabledPanels: Set<String> = []
     private var panelControlSnapshots: [String: [String: Float]] = [:]
@@ -785,26 +789,7 @@ final class DuckDevelopModel: ObservableObject {
 
     /// Maps an sRGB sample to the nearest of the 8 HSL mixer channels (0=Red .. 7=Magenta).
     static func hslChannelForRGB(r: Float, g: Float, b: Float) -> UInt8 {
-        let mx = max(r, max(g, b))
-        let mn = min(r, min(g, b))
-        let d = mx - mn
-        guard d > 0.01 else { return 0 }
-        var hue: Float
-        if mx == r { hue = ((g - b) / d).truncatingRemainder(dividingBy: 6) }
-        else if mx == g { hue = (b - r) / d + 2 }
-        else { hue = (r - g) / d + 4 }
-        hue *= 60
-        if hue < 0 { hue += 360 }
-        switch hue {
-        case 0..<18, 340...360: return 0 // Red
-        case 18..<45: return 1           // Orange
-        case 45..<75: return 2           // Yellow
-        case 75..<155: return 3          // Green
-        case 155..<200: return 4         // Aqua
-        case 200..<255: return 5         // Blue
-        case 255..<295: return 6         // Purple
-        default: return 7                // Magenta
-        }
+        DevelopMath.hslChannelForRGB(r: r, g: g, b: b)
     }
 
     func addPointColorAtNormalizedPoint(_ nx: CGFloat, _ ny: CGFloat) {
@@ -1438,6 +1423,76 @@ final class DuckDevelopModel: ObservableObject {
         if let ext = try? editor.updateMaskGeometry(key: key, index: index, x0: x0, y0: y0, x1: x1, y1: y1, feather: feather, held: held) {
             extended = ext
             if !held { refreshHistoryAndState(label: "Adjusted Mask") }
+        }
+    }
+
+    func beginColorRangePick(maskIndex: UInt32, op: String) {
+        isWBEyedropperActive = false
+        isPointColorPickerActive = false
+        isMixerTATActive = false
+        colorRangePendingMaskIndex = maskIndex
+        colorRangePendingOp = op
+        isColorRangePickerActive = true
+    }
+
+    func addColorRangeMaskAtNormalizedPoint(_ nx: CGFloat, _ ny: CGFloat, amount: Float = 0.35) {
+        isColorRangePickerActive = false
+        guard let editor, let key = currentKey,
+              let rgb = sampleRGBAtNormalizedPoint(nx, ny) else { return }
+        if let ext = try? editor.addColorRangeMaskComponent(
+            key: key,
+            maskIndex: colorRangePendingMaskIndex,
+            op: colorRangePendingOp,
+            r: rgb.r, g: rgb.g, b: rgb.b,
+            amount: amount
+        ) {
+            extended = ext
+            selectedMaskIndex = colorRangePendingMaskIndex
+            if let mask = ext.masks.first(where: { $0.index == colorRangePendingMaskIndex }) {
+                selectedMaskComponentIndex = mask.components.last?.index
+            }
+            showMaskOverlay = true
+            refreshHistoryAndState(label: "\(colorRangePendingOp) Color Range to Mask")
+        }
+    }
+
+    func updateColorRangeAmount(maskIndex: UInt32, compIndex: UInt32, amount: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.updateColorRangeAmount(
+            key: key,
+            maskIndex: maskIndex,
+            compIndex: compIndex,
+            amount: amount,
+            held: held
+        ) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Color Range Refine") }
+        }
+    }
+
+    func updateLuminanceRange(
+        maskIndex: UInt32,
+        compIndex: UInt32,
+        low: Float,
+        high: Float,
+        falloffLow: Float = 0.1,
+        falloffHigh: Float = 0.1,
+        held: Bool
+    ) {
+        guard let editor, let key = currentKey else { return }
+        let clamped = DevelopMath.clampLuminanceRange(low: low, high: high)
+        if let ext = try? editor.updateLuminanceRange(
+            key: key,
+            maskIndex: maskIndex,
+            compIndex: compIndex,
+            low: clamped.low,
+            high: clamped.high,
+            falloffLow: falloffLow,
+            falloffHigh: falloffHigh,
+            held: held
+        ) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Luminance Range") }
         }
     }
 

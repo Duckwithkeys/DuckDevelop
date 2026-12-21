@@ -519,6 +519,7 @@ dependencies = [
  "rawmakase-cancel",
  "rawmakase-core",
  "rawmakase-denoise",
+ "rawmakase-editing",
  "rawmakase-engine",
  "rawmakase-inference",
  "rawmakase-install",

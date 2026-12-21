@@ -22,6 +22,7 @@ bindgen = ["uniffi/cli"]
 [dependencies]
 rawmakase-core = { path = "../vendor/rawmakase/crates/rawmakase-core", features = ["gpu-metal", "ai-denoise"] }
 rawmakase-model = { path = "../vendor/rawmakase/crates/rawmakase-model" }
+rawmakase-editing = { path = "../vendor/rawmakase/crates/rawmakase-editing" }
 rawmakase-engine = { path = "../vendor/rawmakase/crates/rawmakase-engine" }
 rawmakase-cancel = { path = "../vendor/rawmakase/crates/rawmakase-cancel" }
 rawmakase-pack = { path = "../vendor/rawmakase/crates/rawmakase-pack" }

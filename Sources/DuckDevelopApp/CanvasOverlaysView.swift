@@ -68,6 +68,27 @@ struct CanvasInteractiveOverlay: View {
                     }
             }
 
+            // 1b2. Color Range Mask Eyedropper
+            if model.isColorRangePickerActive {
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .onTapGesture { loc in
+                        let nx = (loc.x - imageRect.minX) / max(1, imageRect.width)
+                        let ny = (loc.y - imageRect.minY) / max(1, imageRect.height)
+                        guard (0...1).contains(nx), (0...1).contains(ny) else { return }
+                        model.addColorRangeMaskAtNormalizedPoint(nx, ny)
+                    }
+                    .overlay(alignment: .top) {
+                        Label("Click any color to sample a Color Range mask (Esc to cancel)", systemImage: "eyedropper.halffull")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.7), in: Capsule())
+                            .padding(.top, 64)
+                    }
+            }
+
             // 1c. Color Mixer Targeted Adjustment Tool (lightweight drag up/down on any color)
             if model.isMixerTATActive {
                 let names = ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"]

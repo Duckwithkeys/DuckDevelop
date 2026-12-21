@@ -10,7 +10,8 @@ use rawmakase_model::model::point_color::{MAX_SWATCHES, PointColor};
 use rawmakase_model::color::hsv::rgb_to_hsv;
 use rawmakase_model::color::srgb_decode;
 use rawmakase_model::model::masks::{
-    BITMAP_SAMPLING, BitmapMask, BrushStroke, LocalAdjust, MaskComponent, MaskGroup, MaskShape,
+    BITMAP_SAMPLING, BitmapMask, BrushStroke, ColorSample, LocalAdjust, MaskComponent, MaskGroup,
+    MaskShape,
 };
 use rawmakase_model::model::recipe::Recipe as FullRecipe;
 use rawmakase_model::model::red_eye::{EyeKind, EyeType, RedEyeOp};
@@ -1078,6 +1079,144 @@ pub fn make_point_color_from_srgb(r: f32, g: f32, b: f32) -> PointColor {
     PointColor::sampled(hsv)
 }
 
+/// Converts an sRGB color (0..1) to Oklab matching `rawmakase_engine::develop::masks::range::oklab`.
+fn srgb_to_oklab(p: [f32; 3]) -> [f32; 3] {
+    let l = p.map(|v| srgb_decode(v.clamp(0., 1.)));
+    let m = |r: [f32; 3], v: [f32; 3]| r[0] * v[0] + r[1] * v[1] + r[2] * v[2];
+    let lms = [
+        m([0.41222146, 0.53633255, 0.051445995], l).cbrt(),
+        m([0.2119035, 0.6806995, 0.10739696], l).cbrt(),
+        m([0.08830246, 0.28171885, 0.6299787], l).cbrt(),
+    ];
+    [
+        m([0.21045426, 0.7936178, -0.004072047], lms),
+        m([1.9779985, -2.4285922, 0.4505937], lms),
+        m([0.025904037, 0.78277177, -0.80867577], lms),
+    ]
+}
+
+pub fn make_color_range_component(
+    op: &str,
+    r: f32,
+    g: f32,
+    b: f32,
+    amount: f32,
+) -> MaskComponent {
+    let lab = srgb_to_oklab([r, g, b]);
+    let mut comp = MaskComponent::new(MaskShape::ColorRange {
+        samples: vec![ColorSample::point(lab)],
+        amount: amount.clamp(0.0, 1.0),
+    });
+    comp.op = parse_mask_op(op);
+    comp
+}
+
+pub fn update_color_range_amount(group: &mut MaskGroup, comp_index: usize, amount: f32) {
+    if let Some(comp) = group.components.get_mut(comp_index) {
+        if let MaskShape::ColorRange { amount: a, .. } = &mut comp.shape {
+            *a = amount.clamp(0.0, 1.0);
+        }
+    }
+}
+
+pub fn update_luminance_range(
+    group: &mut MaskGroup,
+    comp_index: usize,
+    low: f32,
+    high: f32,
+    falloff_low: f32,
+    falloff_high: f32,
+) {
+    if let Some(comp) = group.components.get_mut(comp_index) {
+        if let MaskShape::LuminanceRange {
+            low: l,
+            high: h,
+            falloff,
+        } = &mut comp.shape
+        {
+            let nl = low.clamp(0.0, 0.95);
+            let nh = high.clamp(nl + 0.05, 1.0);
+            *l = nl;
+            *h = nh;
+            *falloff = [falloff_low.clamp(0.0, 1.0), falloff_high.clamp(0.0, 1.0)];
+        }
+    }
+}
+
 pub fn can_add_point_color(count: usize) -> bool {
     count < MAX_SWATCHES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rawmakase_editing::before_after::{self, Transfer};
+
+    #[test]
+    fn color_range_component_uses_oklab_and_clamps_amount() {
+        let comp = make_color_range_component("Subtract", 0.2, 0.4, 0.9, 1.5);
+        assert_eq!(comp.op, rawmakase_model::model::masks::MaskOp::Subtract);
+        match comp.shape {
+            MaskShape::ColorRange { samples, amount } => {
+                assert_eq!(samples.len(), 1);
+                assert!((amount - 1.0).abs() < 1e-6);
+            }
+            other => panic!("Expected ColorRange, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn luminance_range_enforces_min_span_and_falloff_bounds() {
+        let comp = make_component("Add", "luminance", 0.7, 0.0, 0.2, 1.0, 0.05, 0.5).unwrap();
+        let mut group = MaskGroup {
+            id: None,
+            name: "Test".into(),
+            components: vec![comp],
+            invert: false,
+            amount: 1.0,
+            adjust: LocalAdjust::default(),
+            hidden: false,
+            filters: Vec::new(),
+        };
+        update_luminance_range(&mut group, 0, 0.8, 0.81, -0.2, 1.4);
+        match &group.components[0].shape {
+            MaskShape::LuminanceRange { low, high, falloff } => {
+                assert!((low - 0.8).abs() < 1e-6);
+                assert!((high - 0.85).abs() < 1e-6);
+                assert!((falloff[0] - 0.0).abs() < 1e-6);
+                assert!((falloff[1] - 1.0).abs() < 1e-6);
+            }
+            other => panic!("Expected LuminanceRange, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn before_after_transfer_preserves_crop_and_orientation() {
+        let before = FullRecipe {
+            contrast: 0.25,
+            ..FullRecipe::default()
+        };
+        let after = FullRecipe {
+            exposure: 1.2,
+            crop: [0.1, 0.15, 0.9, 0.85],
+            rotation: 1,
+            flip_x: true,
+            ..FullRecipe::default()
+        };
+        let out = before_after::transfer(Transfer::Swap, before, &after);
+        assert_eq!(out.before.as_ref(), Some(&after));
+        let (swapped, _) = out.after.expect("swap should change after");
+        assert!((swapped.contrast - 0.25).abs() < 1e-6);
+        assert_eq!(swapped.crop, after.crop);
+        assert_eq!(swapped.rotation, 1);
+        assert!(swapped.flip_x);
+    }
+
+    #[test]
+    fn point_color_clamps_srgb_and_respects_max_swatches() {
+        let pc = make_point_color_from_srgb(-0.5, 1.5, 0.5);
+        assert!(pc.source[0].is_finite());
+        assert!(can_add_point_color(0));
+        assert!(!can_add_point_color(MAX_SWATCHES));
+    }
 }

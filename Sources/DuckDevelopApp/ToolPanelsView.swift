@@ -449,6 +449,9 @@ struct MaskingPanelView: View {
             Button("Linear Gradient") { model.addMaskComponent(maskIndex: maskIndex, op: op, kind: "linear") }
             Button("Radial Gradient") { model.addMaskComponent(maskIndex: maskIndex, op: op, kind: "radial") }
             Divider()
+            Button("Color Range…") { model.beginColorRangePick(maskIndex: maskIndex, op: op) }
+            Button("Luminance Range") { model.addMaskComponent(maskIndex: maskIndex, op: op, kind: "luminance") }
+            Divider()
             Button("AI Subject") { model.addAIMaskComponent(maskIndex: maskIndex, op: op, kind: "subject") }
             Button("AI Sky") { model.addAIMaskComponent(maskIndex: maskIndex, op: op, kind: "sky") }
         } label: {

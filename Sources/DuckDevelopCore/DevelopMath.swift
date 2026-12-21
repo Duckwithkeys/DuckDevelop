@@ -1,0 +1,82 @@
+//
+//  DevelopMath.swift
+//  DuckDevelopCore
+//
+//  Pure, testable math & domain helpers shared by DuckDevelopApp and DuckDevelopTests.
+//
+
+import Foundation
+
+public enum DevelopMath {
+    public static let hslChannelNames = [
+        "Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"
+    ]
+
+    /// Maps an sRGB color (0...1) to the nearest of the 8 HSL mixer channels (0=Red .. 7=Magenta).
+    public static func hslChannelForRGB(r: Float, g: Float, b: Float) -> UInt8 {
+        let rc = min(1, max(0, r))
+        let gc = min(1, max(0, g))
+        let bc = min(1, max(0, b))
+        let mx = max(rc, max(gc, bc))
+        let mn = min(rc, min(gc, bc))
+        let d = mx - mn
+        guard d > 0.01 else { return 0 }
+        var hue: Float
+        if mx == rc {
+            hue = ((gc - bc) / d).truncatingRemainder(dividingBy: 6)
+        } else if mx == gc {
+            hue = (bc - rc) / d + 2
+        } else {
+            hue = (rc - gc) / d + 4
+        }
+        hue *= 60
+        if hue < 0 { hue += 360 }
+        switch hue {
+        case 0..<18, 340...360: return 0 // Red
+        case 18..<45: return 1           // Orange
+        case 45..<75: return 2           // Yellow
+        case 75..<155: return 3          // Green
+        case 155..<200: return 4         // Aqua
+        case 200..<255: return 5         // Blue
+        case 255..<295: return 6         // Purple
+        default: return 7                // Magenta
+        }
+    }
+
+    /// Computes a quantized TAT adjustment value in `-1...1` stepped to whole percentage points.
+    public static func tatSteppedValue(start: Float, translationY: Double, fine: Bool) -> Float {
+        let sensitivity = fine ? 640.0 : 320.0
+        let delta = Float(-translationY / sensitivity)
+        let clamped = min(1, max(-1, start + delta))
+        return Float((clamped * 100).rounded()) / 100.0
+    }
+
+    /// Clamps a tone curve point to unit square `[0, 1] × [0, 1]`.
+    public static func clampCurvePoint(x: Float, y: Float) -> (x: Float, y: Float) {
+        (min(1, max(0, x)), min(1, max(0, y)))
+    }
+
+    /// Enforces a minimum 0.05 span for Luminance Range masks.
+    public static func clampLuminanceRange(low: Float, high: Float) -> (low: Float, high: Float) {
+        let l = min(0.95, max(0, low))
+        let h = min(1, max(l + 0.05, high))
+        return (l, h)
+    }
+
+    /// Linearly normalizes a value into slider position `0...1`.
+    public static func normalizedPosition(value: Float, min minVal: Float, max maxVal: Float) -> Float {
+        guard maxVal > minVal else { return 0 }
+        return min(1, max(0, (value - minVal) / (maxVal - minVal)))
+    }
+
+    /// Maps a normalized slider position `0...1` back into `min...max`.
+    public static func valueFromPosition(position: Float, min minVal: Float, max maxVal: Float) -> Float {
+        let p = min(1, max(0, position))
+        return minVal + p * (maxVal - minVal)
+    }
+
+    /// Returns the expected `.duckdevelop` sidecar URL for any photo URL.
+    public static func sidecarURL(for photoURL: URL) -> URL {
+        photoURL.deletingPathExtension().appendingPathExtension("duckdevelop")
+    }
+}

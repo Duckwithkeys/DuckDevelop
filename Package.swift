@@ -6,13 +6,18 @@ let package = Package(
     platforms: [.macOS(.v15)],
     products: [
         .executable(name: "DuckDevelop", targets: ["DuckDevelopApp"]),
+        .library(name: "DuckDevelopCore", targets: ["DuckDevelopCore"]),
     ],
     targets: [
         .binaryTarget(name: "DuckDevelopFFI", path: "build/DuckDevelopFFI.xcframework"),
         .target(name: "DuckDevelopBinding", dependencies: ["DuckDevelopFFI"]),
+        .target(
+            name: "DuckDevelopCore",
+            path: "Sources/DuckDevelopCore"
+        ),
         .executableTarget(
             name: "DuckDevelopApp",
-            dependencies: ["DuckDevelopBinding"],
+            dependencies: ["DuckDevelopBinding", "DuckDevelopCore"],
             path: "Sources/DuckDevelopApp",
             resources: [
                 .copy("Resources"),
@@ -21,6 +26,11 @@ let package = Package(
                 .linkedFramework("CoreML"),
                 .linkedFramework("Metal"),
             ]
+        ),
+        .testTarget(
+            name: "DuckDevelopTests",
+            dependencies: ["DuckDevelopCore"],
+            path: "Tests/DuckDevelopTests"
         ),
     ]
 )

@@ -92,6 +92,8 @@ struct DuckDevelopView: View {
                 model.isWBEyedropperActive = false
             } else if model.isPointColorPickerActive {
                 model.isPointColorPickerActive = false
+            } else if model.isColorRangePickerActive {
+                model.isColorRangePickerActive = false
             } else if model.isMixerTATActive {
                 model.isMixerTATActive = false
             } else if model.activeTab == .crop {
