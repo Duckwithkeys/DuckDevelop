@@ -103,6 +103,20 @@ swift build -c release
 git submodule update --remote vendor/rawmakase
 ```
 
+## Recipe Compatibility (RAWmakase ↔ DuckDevelop)
+
+DuckDevelop `.duckdevelop` sidecar files use RAWmakase's exact native `saved_format` JSON envelope (`{"schema": <u32>, "pipeline": <u32>, "recipe": { ... }}`), so a `.duckdevelop` file and a RAWmakase recipe file are **byte-for-byte identical**.
+
+Verified working versions:
+
+| Component | Verified Version | Notes |
+| --- | --- | --- |
+| **DuckDevelop** | `0.1.1` (`feat/ai-workflow`) | Reads & writes native RAWmakase `Recipe` JSON |
+| **RAWmakase** | `0.14.0` (commit `f3baa37fb`) | Base `schema: 11` (newest supported: `19`) |
+| **DuckSort** | `2.1.2` | Companion culling, XMP tagging & routed export |
+
+Run `swift test` after any RAWmakase submodule update to verify `RawmakaseRecipeCompatibilityTests` still passes and the saved recipe envelope hasn't changed.
+
 ## License
 
 MIT License. Built on [RAWmakase](https://github.com/pch/rawmakase) (MIT).
