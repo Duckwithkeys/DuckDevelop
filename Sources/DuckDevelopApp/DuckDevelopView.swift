@@ -111,6 +111,15 @@ struct DuckDevelopView: View {
             }
             .help("Open Photos or Folder (⌘O)")
 
+            if model.pairedSource != nil {
+                Button {
+                    model.closeAllPhotos()
+                } label: {
+                    Label("Done", systemImage: "checkmark.circle")
+                }
+                .help("Save edits, close all photos, and return to start")
+            }
+
             if let src = model.pairedSource {
                 HStack(spacing: 6) {
                     Text(src.baseName)

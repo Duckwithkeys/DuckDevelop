@@ -652,6 +652,35 @@ final class DuckDevelopModel: ObservableObject {
         openPhotos(urls: [url])
     }
 
+    /// Saves the active recipe (if edited) and closes all open photos, returning to the start screen.
+    func closeAllPhotos() {
+        autoSaveTask?.cancel()
+        if currentKey != nil, pairedSource != nil {
+            saveRecipe(silent: true)
+        }
+        currentKey = nil
+        pairedSource = nil
+        filmstrip = []
+        currentFilmstripIndex = 0
+        previewImage = nil
+        regionImage = nil
+        latestFrameRGBA = nil
+        latestFrameWidth = 0
+        latestFrameHeight = 0
+        extended = nil
+        selectedMaskIndex = nil
+        selectedMaskComponentIndex = nil
+        draftCrop = nil
+        preCropSnapshot = nil
+        zoomScale = 1.0
+        panOffset = .zero
+        scopeData = nil
+        history = nil
+        activeTab = .edits
+        statusBanner = nil
+        showExportSheet = false
+    }
+
     func selectFilmstripIndex(_ idx: Int) {
         guard idx >= 0, idx < filmstrip.count, idx != currentFilmstripIndex else { return }
         if history?.unsaved == true {
