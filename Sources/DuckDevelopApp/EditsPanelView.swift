@@ -19,8 +19,10 @@ struct EditsPanelView: View {
     @State private var expanded: Set<String> = [
         "wb", "tone", "presence", "curve", "levels", "mixer", "grading"
     ]
-    @State private var hslMode: Int = 0 // 0=Hue, 1=Sat, 2=Lum
-    @State private var activeGradingWheel: Int = 0 // 0=Shadows, 1=Midtones, 2=Highlights, 3=Global
+    @State private var mixerViewMode: Int = 0 // 0=HSL, 1=Color
+    @State private var hslMode: Int = 0 // 0=Hue, 1=Sat, 2=Lum, 3=All
+    @State private var selectedColorChannel: UInt8 = 0
+    @State private var activeGradingWheel: Int = -1 // -1=3-Way, 0=Shadows, 1=Midtones, 2=Highlights, 3=Global
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -427,78 +429,209 @@ struct EditsPanelView: View {
 
     private var colorMixerContent: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Picker("HSL Mode", selection: $hslMode) {
-                Text("Hue").tag(0)
-                Text("Saturation").tag(1)
-                Text("Luminance").tag(2)
+            Picker("Mixer View", selection: $mixerViewMode) {
+                Text("HSL").tag(0)
+                Text("Color").tag(1)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .controlSize(.small)
 
             if let ext = model.extended {
-                ForEach(ext.hsl, id: \.index) { ch in
-                    let idx = Int(ch.index)
-                    let val: Float = hslMode == 0 ? ch.hue : (hslMode == 1 ? ch.saturation : ch.luminance)
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(Self.hslColors[idx % Self.hslColors.count])
-                            .frame(width: 8, height: 8)
-                        FloatSliderRow(
-                            label: ch.name,
-                            value: val,
-                            range: -1...1,
-                            defaultValue: 0,
-                            format: { "\(Int($0 * 100))" },
-                            onChange: { v, held in
-                                model.setHSL(channel: ch.index, component: UInt8(hslMode), value: v, held: held)
+                if mixerViewMode == 0 {
+                    Picker("HSL Mode", selection: $hslMode) {
+                        Text("Hue").tag(0)
+                        Text("Sat").tag(1)
+                        Text("Lum").tag(2)
+                        Text("All").tag(3)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+
+                    if hslMode == 3 {
+                        ForEach(ext.hsl, id: \.index) { ch in
+                            let idx = Int(ch.index)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(Self.hslColors[idx % Self.hslColors.count])
+                                        .frame(width: 8, height: 8)
+                                    Text(ch.name)
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                FloatSliderRow(label: "Hue", value: ch.hue, range: -1...1, defaultValue: 0, format: { "\(Int($0 * 100))" }) { v, held in
+                                    model.setHSL(channel: ch.index, component: 0, value: v, held: held)
+                                }
+                                FloatSliderRow(label: "Sat", value: ch.saturation, range: -1...1, defaultValue: 0, format: { "\(Int($0 * 100))" }) { v, held in
+                                    model.setHSL(channel: ch.index, component: 1, value: v, held: held)
+                                }
+                                FloatSliderRow(label: "Lum", value: ch.luminance, range: -1...1, defaultValue: 0, format: { "\(Int($0 * 100))" }) { v, held in
+                                    model.setHSL(channel: ch.index, component: 2, value: v, held: held)
+                                }
                             }
-                        )
+                            if idx < ext.hsl.count - 1 {
+                                Divider().opacity(0.18)
+                            }
+                        }
+                    } else {
+                        ForEach(ext.hsl, id: \.index) { ch in
+                            let idx = Int(ch.index)
+                            let val: Float = hslMode == 0 ? ch.hue : (hslMode == 1 ? ch.saturation : ch.luminance)
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(Self.hslColors[idx % Self.hslColors.count])
+                                    .frame(width: 8, height: 8)
+                                FloatSliderRow(
+                                    label: ch.name,
+                                    value: val,
+                                    range: -1...1,
+                                    defaultValue: 0,
+                                    format: { "\(Int($0 * 100))" },
+                                    onChange: { v, held in
+                                        model.setHSL(channel: ch.index, component: UInt8(hslMode), value: v, held: held)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    // Color view: pick a swatch, adjust its Hue / Sat / Lum together
+                    HStack(spacing: 6) {
+                        ForEach(ext.hsl, id: \.index) { ch in
+                            let idx = Int(ch.index)
+                            let isSel = selectedColorChannel == ch.index
+                            Button {
+                                selectedColorChannel = ch.index
+                            } label: {
+                                Circle()
+                                    .fill(Self.hslColors[idx % Self.hslColors.count])
+                                    .frame(width: isSel ? 18 : 14, height: isSel ? 18 : 14)
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(Color.white, lineWidth: isSel ? 2 : 0)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .help(ch.name)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 2)
+
+                    if let ch = ext.hsl.first(where: { $0.index == selectedColorChannel }) ?? ext.hsl.first {
+                        Text(ch.name)
+                            .font(.system(size: 11, weight: .semibold))
+                        FloatSliderRow(label: "Hue", value: ch.hue, range: -1...1, defaultValue: 0, format: { "\(Int($0 * 100))" }) { v, held in
+                            model.setHSL(channel: ch.index, component: 0, value: v, held: held)
+                        }
+                        FloatSliderRow(label: "Saturation", value: ch.saturation, range: -1...1, defaultValue: 0, format: { "\(Int($0 * 100))" }) { v, held in
+                            model.setHSL(channel: ch.index, component: 1, value: v, held: held)
+                        }
+                        FloatSliderRow(label: "Luminance", value: ch.luminance, range: -1...1, defaultValue: 0, format: { "\(Int($0 * 100))" }) { v, held in
+                            model.setHSL(channel: ch.index, component: 2, value: v, held: held)
+                        }
                     }
                 }
             }
         }
     }
 
-    // MARK: - Color Grading (4 Wheels + Blending & Balance)
+    // MARK: - Color Grading (3-Way + Individual Wheels + Hue/Sat/Lum + Blending & Balance)
 
     private var colorGradingContent: some View {
         VStack(alignment: .leading, spacing: 8) {
             Picker("Wheel", selection: $activeGradingWheel) {
-                Text("Shadows").tag(0)
-                Text("Midtones").tag(1)
-                Text("Highlights").tag(2)
+                Text("3-Way").tag(-1)
+                Text("Shad").tag(0)
+                Text("Mid").tag(1)
+                Text("High").tag(2)
                 Text("Global").tag(3)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .controlSize(.small)
 
-            if let ext = model.extended, activeGradingWheel < ext.grading.count {
-                let w = ext.grading[activeGradingWheel]
-                ColorWheelView(
-                    hue: w.hue,
-                    saturation: w.saturation,
-                    onChange: { h, s, held in
-                        model.setGradingWheel(region: w.index, hue: h, saturation: s, luminance: w.luminance, held: held)
-                    },
-                    onReset: {
-                        model.setGradingWheel(region: w.index, hue: 0, saturation: 0, luminance: 0, held: false)
+            if let ext = model.extended {
+                if activeGradingWheel == -1 {
+                    HStack(spacing: 6) {
+                        ForEach(0..<min(3, ext.grading.count), id: \.self) { idx in
+                            let w = ext.grading[idx]
+                            let label = idx == 0 ? "Shadows" : (idx == 1 ? "Midtones" : "Highlights")
+                            VStack(spacing: 3) {
+                                Text(label)
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                ColorWheelView(
+                                    hue: w.hue,
+                                    saturation: w.saturation,
+                                    onChange: { h, s, held in
+                                        model.setGradingWheel(region: w.index, hue: h, saturation: s, luminance: w.luminance, held: held)
+                                    },
+                                    onReset: {
+                                        model.setGradingWheel(region: w.index, hue: 0, saturation: 0, luminance: 0, held: false)
+                                    }
+                                )
+                                .frame(height: 82)
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(w.luminance) },
+                                        set: { model.setGradingWheel(region: w.index, hue: w.hue, saturation: w.saturation, luminance: Float($0), held: false) }
+                                    ),
+                                    in: -1...1
+                                )
+                                .controlSize(.mini)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
                     }
-                )
-                .frame(height: 140)
-                .frame(maxWidth: .infinity)
+                } else if activeGradingWheel < ext.grading.count {
+                    let w = ext.grading[activeGradingWheel]
+                    ColorWheelView(
+                        hue: w.hue,
+                        saturation: w.saturation,
+                        onChange: { h, s, held in
+                            model.setGradingWheel(region: w.index, hue: h, saturation: s, luminance: w.luminance, held: held)
+                        },
+                        onReset: {
+                            model.setGradingWheel(region: w.index, hue: 0, saturation: 0, luminance: 0, held: false)
+                        }
+                    )
+                    .frame(height: 140)
+                    .frame(maxWidth: .infinity)
 
-                FloatSliderRow(
-                    label: "Luminance",
-                    value: w.luminance,
-                    range: -1...1,
-                    defaultValue: 0,
-                    format: { "\(Int($0 * 100))" },
-                    onChange: { l, held in
-                        model.setGradingWheel(region: w.index, hue: w.hue, saturation: w.saturation, luminance: l, held: held)
-                    }
-                )
+                    FloatSliderRow(
+                        label: "Hue",
+                        value: w.hue,
+                        range: 0...360,
+                        defaultValue: 0,
+                        format: { "\(Int($0))°" },
+                        onChange: { h, held in
+                            model.setGradingWheel(region: w.index, hue: h, saturation: w.saturation, luminance: w.luminance, held: held)
+                        }
+                    )
+                    FloatSliderRow(
+                        label: "Saturation",
+                        value: w.saturation,
+                        range: 0...1,
+                        defaultValue: 0,
+                        format: { "\(Int($0 * 100))" },
+                        onChange: { s, held in
+                            model.setGradingWheel(region: w.index, hue: w.hue, saturation: s, luminance: w.luminance, held: held)
+                        }
+                    )
+                    FloatSliderRow(
+                        label: "Luminance",
+                        value: w.luminance,
+                        range: -1...1,
+                        defaultValue: 0,
+                        format: { "\(Int($0 * 100))" },
+                        onChange: { l, held in
+                            model.setGradingWheel(region: w.index, hue: w.hue, saturation: w.saturation, luminance: l, held: held)
+                        }
+                    )
+                }
 
                 Divider().opacity(0.25)
 
