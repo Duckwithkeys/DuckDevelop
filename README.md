@@ -2,6 +2,8 @@
 
 A **Develop-only**, native **macOS SwiftUI + Liquid Glass** RAW photo editor built as a companion to [**DuckSort**](https://github.com/Duckwithkeys/DuckSort), powered by [**RAWmakase**](https://github.com/pch/rawmakase)'s Rust + Metal + ONNX engine (`vendor/rawmakase`) via UniFFI.
 
+> **Early v0.1 — work in progress!** It still needs a lot of work, polish, and testing. Contributions, bug reports, and feedback are very welcome.
+>
 > **100% open source (MIT)** — huge thanks to the [RAWmakase](https://github.com/pch/rawmakase) team and contributors for the fast, cross-platform Rust/Metal developing engine that makes this possible.
 
 ## Why DuckDevelop + DuckSort?
