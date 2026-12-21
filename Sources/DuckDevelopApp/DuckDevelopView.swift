@@ -1277,8 +1277,9 @@ private struct RepairPaintingOverlay: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { val in
-                            let nx = min(1, max(0, (val.location.x - imageRect.minX) / max(1, imageRect.width)))
-                            let ny = min(1, max(0, (val.location.y - imageRect.minY) / max(1, imageRect.height)))
+                            // val.location is in Color.clear's LOCAL frame (0...imageRect.width, 0...imageRect.height)
+                            let nx = min(1, max(0, val.location.x / max(1, imageRect.width)))
+                            let ny = min(1, max(0, val.location.y / max(1, imageRect.height)))
                             let pt = CGPoint(x: nx, y: ny)
                             hoverPoint = pt
                             if model.repairMode == .clone && NSEvent.modifierFlags.contains(.option) {

@@ -2372,6 +2372,12 @@ final class DuckDevelopModel: ObservableObject {
                 let snap = try editor.snapshot(key: key)
                 let notice = try snap.exportWithQuality(path: dest.path, quality: quality)
 
+                var finalDest = dest
+                var outFormat = format
+                var finalW = 0
+                var finalH = 0
+                var jxlFallbackNote: String? = nil
+
                 if deband != .off || superRes != .off {
                     guard let srcImg = CGImageSourceCreateWithURL(dest as CFURL, nil),
                           var cg = CGImageSourceCreateImageAtIndex(srcImg, 0, nil) else {
@@ -2391,16 +2397,28 @@ final class DuckDevelopModel: ObservableObject {
                         }
                         cg = try await SuperResolutionService.upscale(image: cg, mode: superRes)
                     }
-                    try Self.writeCGImage(cg, to: dest, format: format, quality: quality)
+                    finalW = cg.width
+                    finalH = cg.height
+                    // macOS ImageIO can read JXL but cannot encode JXL — write lossless 16-bit TIFF cleanly
+                    if format == .jxl {
+                        let tiffURL = dest.deletingPathExtension().appendingPathExtension("tiff")
+                        try? FileManager.default.removeItem(at: dest)
+                        finalDest = tiffURL
+                        outFormat = .tiff
+                        jxlFallbackNote = " (saved as TIFF — macOS ImageIO cannot encode JXL)"
+                    }
+                    try Self.writeCGImage(cg, to: finalDest, format: outFormat, quality: quality)
                 }
 
                 await MainActor.run { [weak self] in
                     self?.isExporting = false
                     var tags: [String] = []
+                    if finalW > 0 && finalH > 0 { tags.append("\(finalW)×\(finalH)") }
                     if deband != .off { tags.append("Deband \(deband.rawValue)") }
                     if superRes != .off { tags.append("SR \(superRes.rawValue)") }
                     let suffix = tags.isEmpty ? "" : " (\(tags.joined(separator: ", ")))"
-                    self?.statusBanner = notice?.isEmpty == false ? notice : "Exported \(dest.lastPathComponent)\(suffix)"
+                    self?.statusBanner = "Exported \(finalDest.lastPathComponent)\(suffix)\(jxlFallbackNote ?? "")"
+                    _ = notice
                 }
             } catch {
                 await MainActor.run { [weak self] in
