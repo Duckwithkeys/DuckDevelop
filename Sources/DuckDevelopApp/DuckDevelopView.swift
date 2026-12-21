@@ -300,6 +300,7 @@ struct DuckDevelopView: View {
                         )
                         .frame(width: 88)
                         .controlSize(.small)
+                        .background(NoWindowDragBackground())
                         .accessibilityLabel("Zoom")
                         .accessibilityValue("\(Int((model.zoomScale * 100).rounded())) percent")
                         Image(systemName: "plus")
@@ -323,6 +324,7 @@ struct DuckDevelopView: View {
                         .accessibilityValue("\(Int((model.zoomScale * 100).rounded())) percent")
                     }
                     .padding(.leading, 4)
+                    .background(NoWindowDragBackground())
 
                     // Stacked Photomator-style Title + Dimensions, with centered RAW/JPEG pill beside it
                     if let src = model.pairedSource {
@@ -461,6 +463,7 @@ struct DuckDevelopView: View {
                     .padding(.horizontal, 4)
                     .frame(height: 36)
                     .duckGlassCapsule(interactive: true)
+                    .background(NoWindowDragBackground())
 
                     Button { model.exportPhotoPanel() } label: {
                         Text("Export")
@@ -1106,6 +1109,22 @@ struct ControlSliderRow: View {
             )
             .controlSize(.mini)
         }
+    }
+}
+
+// MARK: - Block macOS Titlebar Window Dragging Under Interactive Toolbar Controls
+
+private struct NoWindowDragBackground: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NonMovableView()
+        view.wantsLayer = false
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class NonMovableView: NSView {
+        override var mouseDownCanMoveWindow: Bool { false }
     }
 }
 
