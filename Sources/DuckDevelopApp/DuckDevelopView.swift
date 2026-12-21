@@ -231,11 +231,19 @@ struct DuckDevelopView: View {
                     .help(tab.rawValue)
                 }
 
-                Button {
-                    model.cycleBeforeAfter()
+                Menu {
+                    Button("Toggle Before / After (\\)") { model.cycleBeforeAfter() }
+                    Divider()
+                    Button("Copy After → Before") { model.beforeAfterTransfer(mode: 1) }
+                    Button("Copy Before → After") { model.beforeAfterTransfer(mode: 0) }
+                    Button("Swap Before & After") { model.beforeAfterTransfer(mode: 2) }
+                    Divider()
+                    Button("Reset Before to Original") { model.resetBeforeToOriginal() }
                 } label: {
                     Image(systemName: model.beforeAfterMode == .split ? "square.split.2x1.fill" : "square.split.2x1")
                         .foregroundStyle(model.beforeAfterMode != .off ? Color.accentColor : .primary)
+                } primaryAction: {
+                    model.cycleBeforeAfter()
                 }
                 .help("Before / After (\\) — \(model.beforeAfterMode.rawValue)")
 

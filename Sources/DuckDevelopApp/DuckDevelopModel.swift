@@ -294,6 +294,12 @@ private final class FrameRelay: FrameSink, @unchecked Sendable {
     func failed(revision: UInt64, message: String) { onFailed?(message) }
 }
 
+private final class MergeProgressRelay: MergeProgressSink, @unchecked Sendable {
+    let onProgress: @Sendable (String, Float) -> Void
+    init(_ onProgress: @escaping @Sendable (String, Float) -> Void) { self.onProgress = onProgress }
+    func progress(stage: String, fraction: Float) { onProgress(stage, fraction) }
+}
+
 // MARK: - Main ViewModel
 
 @MainActor
@@ -382,9 +388,12 @@ final class DuckDevelopModel: ObservableObject {
     @Published var beforeAfterMode: BeforeAfterMode = .off
     @Published var beforeImage: NSImage?
     @Published var beforeAfterSplit: CGFloat = 0.5
+    @Published var customBeforeRecipeJSON: String?
     @Published var showMergeSheet = false
     @Published var mergeMode: Int = 0
     @Published var isMerging = false
+    @Published var mergeStageText: String = ""
+    @Published var mergeProgress: Double = 0
     @Published var detectedLensName: String = ""
     @Published var disabledPanels: Set<String> = []
     private var panelControlSnapshots: [String: [String: Float]] = [:]
@@ -932,6 +941,7 @@ final class DuckDevelopModel: ObservableObject {
     func closeAllPhotos() {
         beforeAfterMode = .off
         beforeImage = nil
+        customBeforeRecipeJSON = nil
         autoSaveTask?.cancel()
         if currentKey != nil, pairedSource != nil {
             saveRecipe(silent: true)
@@ -1452,16 +1462,23 @@ final class DuckDevelopModel: ObservableObject {
         }
     }
 
-    func runHDRMerge(align: Bool, deghost: UInt8) {
-        let rawURLs = filmstrip.compactMap(\.source.rawURL)
+    func runHDRMerge(urls rawURLs: [URL], align: Bool, deghost: UInt8) {
         guard rawURLs.count >= 2 else {
-            statusBanner = "Need at least 2 RAW photos to merge to HDR."
+            statusBanner = "Select at least 2 RAW photos to merge to HDR."
             return
         }
         let folder = rawURLs[0].deletingLastPathComponent().path
         let stem = rawURLs[0].deletingPathExtension().lastPathComponent
         let paths = rawURLs.map(\.path)
         isMerging = true
+        mergeStageText = "Starting HDR Merge…"
+        mergeProgress = 0
+        let sink = MergeProgressRelay { [weak self] stage, frac in
+            Task { @MainActor [weak self] in
+                self?.mergeStageText = stage
+                self?.mergeProgress = Double(frac)
+            }
+        }
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let out = try mergeHdrDng(
@@ -1469,7 +1486,8 @@ final class DuckDevelopModel: ObservableObject {
                     outputFolder: folder,
                     stem: stem,
                     align: align,
-                    deghost: deghost
+                    deghost: deghost,
+                    progress: sink
                 )
                 await MainActor.run {
                     self?.isMerging = false
@@ -1486,23 +1504,31 @@ final class DuckDevelopModel: ObservableObject {
         }
     }
 
-    func runPanoramaMerge(projection: UInt8, hdr: Bool) {
-        let rawURLs = filmstrip.compactMap(\.source.rawURL)
+    func runPanoramaMerge(urls rawURLs: [URL], projection: UInt8, hdr: Bool) {
         guard rawURLs.count >= 2 else {
-            statusBanner = "Need at least 2 RAW photos to stitch a panorama."
+            statusBanner = "Select at least 2 RAW photos to stitch a panorama."
             return
         }
         let outURL = rawURLs[0].deletingLastPathComponent()
             .appendingPathComponent("\(rawURLs[0].deletingPathExtension().lastPathComponent)-Pano.dng")
         let paths = rawURLs.map(\.path)
         isMerging = true
+        mergeStageText = "Starting Panorama Stitch…"
+        mergeProgress = 0
+        let sink = MergeProgressRelay { [weak self] stage, frac in
+            Task { @MainActor [weak self] in
+                self?.mergeStageText = stage
+                self?.mergeProgress = Double(frac)
+            }
+        }
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let out = try mergePanoramaDng(
                     paths: paths,
                     outputPath: outURL.path,
                     projection: projection,
-                    hdr: hdr
+                    hdr: hdr,
+                    progress: sink
                 )
                 await MainActor.run {
                     self?.isMerging = false
@@ -1519,6 +1545,28 @@ final class DuckDevelopModel: ObservableObject {
         }
     }
 
+    func beforeAfterTransfer(mode: UInt8) {
+        guard let editor, let key = currentKey else { return }
+        do {
+            if let updated = try editor.beforeAfterTransfer(key: key, mode: mode, beforeJson: customBeforeRecipeJSON) {
+                customBeforeRecipeJSON = updated
+            }
+            extended = try? editor.extendedState(key: key)
+            refreshBeforeImage()
+            let label = mode == 0 ? "Copy Before → After" : (mode == 1 ? "Copy After → Before" : "Swap Before & After")
+            refreshHistoryAndState(label: label)
+            statusBanner = label
+        } catch {
+            statusBanner = "Before/After failed: \(error.localizedDescription)"
+        }
+    }
+
+    func resetBeforeToOriginal() {
+        customBeforeRecipeJSON = nil
+        refreshBeforeImage()
+        statusBanner = "Before reset to unedited original"
+    }
+
     func cycleBeforeAfter() {
         let next = beforeAfterMode.next()
         beforeAfterMode = next
@@ -1533,8 +1581,9 @@ final class DuckDevelopModel: ObservableObject {
 
     func refreshBeforeImage() {
         guard let editor, let key = currentKey else { return }
+        let json = customBeforeRecipeJSON
         Task.detached(priority: .userInitiated) { [weak self] in
-            guard let frame = try? editor.renderBeforeFrame(key: key, maxEdge: 1600) else { return }
+            guard let frame = try? editor.renderBeforeFrame(key: key, maxEdge: 1600, beforeJson: json) else { return }
             let img = Self.makeNSImage(from: frame)
             await MainActor.run {
                 guard let self, self.currentKey == key else { return }

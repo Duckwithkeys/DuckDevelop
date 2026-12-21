@@ -1561,17 +1561,25 @@ impl Editor {
         sample_rgb_slice(&rgba, width, height, nx, ny, radius).map(|c| c.to_vec())
     }
 
-    /// Renders the unedited "Before" photo framed with the active edit's crop & orientation.
-    pub fn render_before_frame(&self, key: u64, max_edge: u32) -> Result<Frame> {
+    /// Renders the Before photo (either unedited default or a saved custom JSON snapshot)
+    /// framed with the active edit's crop & orientation.
+    pub fn render_before_frame(
+        &self,
+        key: u64,
+        max_edge: u32,
+        before_json: Option<String>,
+    ) -> Result<Frame> {
         let started = Instant::now();
         let (image, full_recipe) = self.read(key, |c| {
             let full = extended::decode_full(c.session().recipe())?;
             Ok::<_, EditorError>((c.image().clone(), full))
         })??;
-        let before_full = rawmakase_editing::before_after::framed_like(
-            rawmakase_model::model::recipe::Recipe::default(),
-            &full_recipe,
-        );
+        let base = before_json
+            .as_deref()
+            .and_then(|j| Recipe::from_json(j).ok())
+            .and_then(|r| extended::decode_full(&r).ok())
+            .unwrap_or_default();
+        let before_full = rawmakase_editing::before_after::framed_like(base, &full_recipe);
         let before_recipe = extended::encode_full(&before_full)?;
         let edge = max_edge.clamp(256, 2048);
         let frame = self
@@ -1589,6 +1597,41 @@ impl Editor {
             render_ms: started.elapsed().as_secs_f64() * 1000.,
             region: None,
         })
+    }
+
+    /// Transfers settings between Before and After (`0=BeforeToAfter`, `1=AfterToBefore`, `2=Swap`),
+    /// returning the updated Before recipe JSON (if changed).
+    pub fn before_after_transfer(
+        &self,
+        key: u64,
+        mode: u8,
+        before_json: Option<String>,
+    ) -> Result<Option<String>> {
+        use rawmakase_editing::before_after::{Transfer, transfer};
+        let t = match mode {
+            0 => Transfer::BeforeToAfter,
+            1 => Transfer::AfterToBefore,
+            _ => Transfer::Swap,
+        };
+        let before_full = before_json
+            .as_deref()
+            .and_then(|j| Recipe::from_json(j).ok())
+            .and_then(|r| extended::decode_full(&r).ok())
+            .unwrap_or_default();
+        let mut new_before_json: Option<String> = None;
+        self.edit(key, false, |_photo, recipe| {
+            let after_full = extended::decode_full(recipe)?;
+            let out = transfer(t, before_full, &after_full);
+            if let Some(nb) = out.before {
+                let encoded = extended::encode_full(&nb)?;
+                new_before_json = Some(encoded.to_json());
+            }
+            if let Some((na, _step)) = out.after {
+                *recipe = extended::encode_full(&na)?;
+            }
+            Ok(())
+        })?;
+        Ok(new_before_json)
     }
 
     pub fn model_statuses(&self) -> Vec<ModelPackStatus> {
@@ -1767,5 +1810,67 @@ mod tests {
         assert!((red[0] - 1.0).abs() < 1e-5 && red[1] < 1e-5 && red[2] < 1e-5);
         let avg = sample_rgb_slice(&rgba, 2, 2, 0.5, 0.5, 1).unwrap();
         assert!((avg[0] - 0.5).abs() < 0.15);
+    }
+
+    fn golden_ctx_and_image() -> (Context, rawmakase_core::Image) {
+        let dir = std::env::temp_dir().join("duckdevelop-golden-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let ctx = Context::builder()
+            .cache(&dir, CacheLimits { decoded: 64 * 1024 * 1024, ai_denoise: 0 }, "test")
+            .gpu(Gpu::Off)
+            .build()
+            .expect("context");
+        let dng = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../vendor/rawmakase/tests/corpus/charts/synthetic-d65.dng");
+        let photo = ctx.open(&dng, Cancel::NEVER).expect("open synthetic-d65.dng");
+        let image = photo
+            .decode(rawmakase_core::Decode::Half, Cancel::NEVER)
+            .expect("decode synthetic-d65.dng");
+        (ctx, image)
+    }
+
+    #[test]
+    fn golden_exposure_plus_one_increases_mean_luma() {
+        let (ctx, image) = golden_ctx_and_image();
+        let base_r = extended::encode_full(&rawmakase_model::model::recipe::Recipe::default()).unwrap();
+        let mut bright_full = rawmakase_model::model::recipe::Recipe::default();
+        bright_full.exposure = 1.0;
+        let bright_r = extended::encode_full(&bright_full).unwrap();
+
+        let f0 = ctx.render(&image, &base_r, View::Fit(256), Cancel::NEVER).unwrap().into_rgba8();
+        let f1 = ctx.render(&image, &bright_r, View::Fit(256), Cancel::NEVER).unwrap().into_rgba8();
+        let mean_luma = |rgba: &[u8]| -> f64 {
+            rgba.chunks_exact(4)
+                .map(|p| 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64)
+                .sum::<f64>()
+                / (rgba.len() / 4) as f64
+        };
+        assert!(mean_luma(&f1) > mean_luma(&f0) + 10.0);
+    }
+
+    #[test]
+    fn golden_monochrome_produces_neutral_rgb() {
+        let (ctx, image) = golden_ctx_and_image();
+        let mut full = rawmakase_model::model::recipe::Recipe::default();
+        full.effects.monochrome = true;
+        let r = extended::encode_full(&full).unwrap();
+        let rgba = ctx.render(&image, &r, View::Fit(128), Cancel::NEVER).unwrap().into_rgba8();
+        for p in rgba.chunks_exact(4).step_by(7) {
+            assert!((p[0] as i32 - p[1] as i32).abs() <= 2);
+            assert!((p[1] as i32 - p[2] as i32).abs() <= 2);
+        }
+    }
+
+    #[test]
+    fn golden_crop_halves_output_dimensions() {
+        let (_ctx, image) = golden_ctx_and_image();
+        let base_r = extended::encode_full(&rawmakase_model::model::recipe::Recipe::default()).unwrap();
+        let mut full = rawmakase_model::model::recipe::Recipe::default();
+        full.crop = [0.25, 0.25, 0.75, 0.75];
+        let crop_r = extended::encode_full(&full).unwrap();
+        let (w0, h0) = image.output_size(&base_r).unwrap();
+        let (w1, h1) = image.output_size(&crop_r).unwrap();
+        assert!((w1 as i32 - (w0 / 2) as i32).abs() <= 2);
+        assert!((h1 as i32 - (h0 / 2) as i32).abs() <= 2);
     }
 }
