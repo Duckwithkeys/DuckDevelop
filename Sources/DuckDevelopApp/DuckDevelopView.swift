@@ -387,8 +387,7 @@ struct DuckDevelopView: View {
                         && !model.isPointColorPickerActive
                         && !model.isColorRangePickerActive
                         && !model.isMixerTATActive
-                        && model.activeTab != .crop
-                        && model.activeTab != .masks
+                        && !(model.showInspector && (model.activeTab == .crop || model.activeTab == .masks))
 
                     Group {
                         if let buf = model.previewBuffer {
@@ -443,7 +442,7 @@ struct DuckDevelopView: View {
                                         pinchStartZoom = nil
                                     }
                             )
-                    } else if model.activeTab != .crop && model.activeTab != .masks {
+                    } else if !(model.showInspector && (model.activeTab == .crop || model.activeTab == .masks)) {
                         Color.clear
                             .contentShape(Rectangle())
                             .frame(width: availRect.width, height: availRect.height)

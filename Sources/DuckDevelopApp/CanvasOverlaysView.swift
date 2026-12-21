@@ -193,7 +193,7 @@ struct CanvasInteractiveOverlay: View {
             }
 
             // 2. Interactive Crop Box & Guides (photo stays uncropped & rock-solid underneath!)
-            if model.activeTab == .crop {
+            if model.showInspector && model.activeTab == .crop {
                 let box = model.draftCrop ?? (
                     l: model.extended?.crop.left ?? 0,
                     t: model.extended?.crop.top ?? 0,
@@ -212,7 +212,7 @@ struct CanvasInteractiveOverlay: View {
             }
 
             // 3. Masking Overlay (Composited Ruby Overlay + Live Brush Cursor + Gradient Handles)
-            if model.activeTab == .masks {
+            if model.showInspector && model.activeTab == .masks {
                 MaskCanvasOverlay(model: model, imageRect: imageRect)
             }
         }
