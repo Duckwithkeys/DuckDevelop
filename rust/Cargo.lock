@@ -521,10 +521,12 @@ dependencies = [
  "rawmakase-denoise",
  "rawmakase-editing",
  "rawmakase-engine",
+ "rawmakase-hdr-merge",
  "rawmakase-inference",
  "rawmakase-install",
  "rawmakase-model",
  "rawmakase-pack",
+ "rawmakase-pano",
  "rawmakase-protocol",
  "rawmakase-selection",
  "uniffi",
@@ -1663,6 +1665,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rawmakase-hdr-merge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "half",
+ "rawmakase-cancel",
+ "rawmakase-decode",
+ "rawmakase-interop",
+ "rawmakase-model",
+ "rayon",
+]
+
+[[package]]
 name = "rawmakase-inference"
 version = "0.1.0"
 dependencies = [
@@ -1729,6 +1745,24 @@ dependencies = [
 [[package]]
 name = "rawmakase-pack"
 version = "0.1.0"
+
+[[package]]
+name = "rawmakase-pano"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "half",
+ "pollster",
+ "rawmakase-cancel",
+ "rawmakase-decode",
+ "rawmakase-engine",
+ "rawmakase-hdr-merge",
+ "rawmakase-interop",
+ "rawmakase-model",
+ "rayon",
+ "wgpu",
+]
 
 [[package]]
 name = "rawmakase-protocol"

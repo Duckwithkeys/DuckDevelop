@@ -110,6 +110,9 @@ struct DuckDevelopView: View {
         .sheet(isPresented: $model.showExportSheet) {
             ExportOptionsSheet(model: model)
         }
+        .sheet(isPresented: $model.showMergeSheet) {
+            MergeSheetView(model: model)
+        }
     }
 
     // MARK: - Native macOS Unified Top Toolbar (Matches DuckSort)
@@ -241,6 +244,17 @@ struct DuckDevelopView: View {
                         .disabled(!(model.history?.canUndo ?? false))
                     Button("Redo (⇧⌘Z)") { model.redo() }
                         .disabled(!(model.history?.canRedo ?? false))
+                    Divider()
+                    Button("Merge to HDR…") {
+                        model.mergeMode = 0
+                        model.showMergeSheet = true
+                    }
+                    .disabled(model.filmstrip.compactMap(\.source.rawURL).count < 2)
+                    Button("Merge to Panorama…") {
+                        model.mergeMode = 1
+                        model.showMergeSheet = true
+                    }
+                    .disabled(model.filmstrip.compactMap(\.source.rawURL).count < 2)
                     Divider()
                     Button("Save Recipe (⌘S)") { model.saveRecipe() }
                     Button("Revert to Original", role: .destructive) { model.resetAll() }

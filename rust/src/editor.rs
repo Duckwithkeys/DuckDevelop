@@ -989,6 +989,29 @@ impl Editor {
             .unwrap_or_default()
     }
 
+    /// Installs an external lens profile (`.lcp` / `.xml`) into DuckDevelop's local `lens-profiles` folder.
+    pub fn import_lens_profile(&self, source_path: String) -> Result<String> {
+        let src = PathBuf::from(&source_path);
+        let file_name = src
+            .file_name()
+            .ok_or_else(|| EditorError::Library {
+                kind: Kind::Invalid,
+                message: "Invalid lens profile path.".into(),
+            })?
+            .to_owned();
+        let dest_dir = rawmakase_protocol::paths::local_data_dir().join("lens-profiles");
+        std::fs::create_dir_all(&dest_dir).map_err(|e| EditorError::Library {
+            kind: Kind::Other,
+            message: e.to_string(),
+        })?;
+        let dest = dest_dir.join(&file_name);
+        std::fs::copy(&src, &dest).map_err(|e| EditorError::Library {
+            kind: Kind::Other,
+            message: e.to_string(),
+        })?;
+        Ok(file_name.to_string_lossy().into_owned())
+    }
+
     // MARK: - Spot Removal (Heal & Clone)
 
     pub fn add_spot(

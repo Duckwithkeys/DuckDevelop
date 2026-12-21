@@ -950,9 +950,18 @@ struct EditsPanelView: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                    Spacer()
                 }
                 .padding(.vertical, 1)
             }
+            Button {
+                model.importLensProfilePanel()
+            } label: {
+                Label("Import Lens Profile…", systemImage: "plus.circle")
+                    .font(.system(size: 10.5, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
             if let ext = model.extended {
                 Toggle("Built-in Camera Lens Profile", isOn: Binding(
                     get: { ext.lens.builtin },

@@ -382,6 +382,9 @@ final class DuckDevelopModel: ObservableObject {
     @Published var beforeAfterMode: BeforeAfterMode = .off
     @Published var beforeImage: NSImage?
     @Published var beforeAfterSplit: CGFloat = 0.5
+    @Published var showMergeSheet = false
+    @Published var mergeMode: Int = 0
+    @Published var isMerging = false
     @Published var detectedLensName: String = ""
     @Published var disabledPanels: Set<String> = []
     private var panelControlSnapshots: [String: [String: Float]] = [:]
@@ -1428,6 +1431,91 @@ final class DuckDevelopModel: ObservableObject {
         if let ext = try? editor.updateMaskGeometry(key: key, index: index, x0: x0, y0: y0, x1: x1, y1: y1, feather: feather, held: held) {
             extended = ext
             if !held { refreshHistoryAndState(label: "Adjusted Mask") }
+        }
+    }
+
+    func importLensProfilePanel() {
+        guard let editor else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Import Lens Profile"
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "lcp") ?? .data,
+            .xml,
+        ]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let name = try editor.importLensProfile(sourcePath: url.path)
+            statusBanner = "Imported lens profile: \(name)"
+        } catch {
+            statusBanner = "Lens profile import failed: \(error.localizedDescription)"
+        }
+    }
+
+    func runHDRMerge(align: Bool, deghost: UInt8) {
+        let rawURLs = filmstrip.compactMap(\.source.rawURL)
+        guard rawURLs.count >= 2 else {
+            statusBanner = "Need at least 2 RAW photos to merge to HDR."
+            return
+        }
+        let folder = rawURLs[0].deletingLastPathComponent().path
+        let stem = rawURLs[0].deletingPathExtension().lastPathComponent
+        let paths = rawURLs.map(\.path)
+        isMerging = true
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let out = try mergeHdrDng(
+                    paths: paths,
+                    outputFolder: folder,
+                    stem: stem,
+                    align: align,
+                    deghost: deghost
+                )
+                await MainActor.run {
+                    self?.isMerging = false
+                    self?.showMergeSheet = false
+                    self?.statusBanner = "Saved HDR DNG: \(URL(fileURLWithPath: out).lastPathComponent)"
+                    self?.openPhotos(urls: [URL(fileURLWithPath: out)])
+                }
+            } catch {
+                await MainActor.run {
+                    self?.isMerging = false
+                    self?.statusBanner = "HDR Merge failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func runPanoramaMerge(projection: UInt8, hdr: Bool) {
+        let rawURLs = filmstrip.compactMap(\.source.rawURL)
+        guard rawURLs.count >= 2 else {
+            statusBanner = "Need at least 2 RAW photos to stitch a panorama."
+            return
+        }
+        let outURL = rawURLs[0].deletingLastPathComponent()
+            .appendingPathComponent("\(rawURLs[0].deletingPathExtension().lastPathComponent)-Pano.dng")
+        let paths = rawURLs.map(\.path)
+        isMerging = true
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let out = try mergePanoramaDng(
+                    paths: paths,
+                    outputPath: outURL.path,
+                    projection: projection,
+                    hdr: hdr
+                )
+                await MainActor.run {
+                    self?.isMerging = false
+                    self?.showMergeSheet = false
+                    self?.statusBanner = "Saved Panorama DNG: \(URL(fileURLWithPath: out).lastPathComponent)"
+                    self?.openPhotos(urls: [URL(fileURLWithPath: out)])
+                }
+            } catch {
+                await MainActor.run {
+                    self?.isMerging = false
+                    self?.statusBanner = "Panorama Stitch failed: \(error.localizedDescription)"
+                }
+            }
         }
     }
 

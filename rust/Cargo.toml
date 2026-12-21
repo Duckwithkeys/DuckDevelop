@@ -24,6 +24,8 @@ rawmakase-core = { path = "../vendor/rawmakase/crates/rawmakase-core", features 
 rawmakase-model = { path = "../vendor/rawmakase/crates/rawmakase-model" }
 rawmakase-editing = { path = "../vendor/rawmakase/crates/rawmakase-editing" }
 rawmakase-engine = { path = "../vendor/rawmakase/crates/rawmakase-engine" }
+rawmakase-hdr-merge = { path = "../vendor/rawmakase/crates/rawmakase-hdr-merge" }
+rawmakase-pano = { path = "../vendor/rawmakase/crates/rawmakase-pano" }
 rawmakase-cancel = { path = "../vendor/rawmakase/crates/rawmakase-cancel" }
 rawmakase-pack = { path = "../vendor/rawmakase/crates/rawmakase-pack" }
 rawmakase-inference = { path = "../vendor/rawmakase/crates/rawmakase-inference" }
