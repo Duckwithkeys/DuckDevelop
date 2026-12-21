@@ -359,6 +359,11 @@ final class DuckDevelopModel: ObservableObject {
     @Published var showInspector = true
     @Published var showScopeHUD = true
     @Published var isAutoToneApplied = false
+    private var autoToneAppliedKeys: Set<String> = []
+
+    private var currentAutoToneKey: String? {
+        pairedSource?.recipeSidecarURL?.path ?? pairedSource?.activeURL?.path
+    }
     @Published var zoomScale: CGFloat = 1.0
     @Published var panOffset: CGSize = .zero
 
@@ -985,6 +990,8 @@ final class DuckDevelopModel: ObservableObject {
         activeTab = .edits
         statusBanner = nil
         showExportSheet = false
+        isAutoToneApplied = false
+        autoToneAppliedKeys.removeAll()
     }
 
     func selectFilmstripIndex(_ idx: Int) {
@@ -1010,7 +1017,8 @@ final class DuckDevelopModel: ObservableObject {
         guard idx >= 0, idx < filmstrip.count else { return }
         let source = filmstrip[idx].source
         pairedSource = source
-        isAutoToneApplied = false
+        let key = source.recipeSidecarURL?.path ?? source.activeURL?.path
+        isAutoToneApplied = key.map { autoToneAppliedKeys.contains($0) } ?? false
         loadFlagsAndRating()
         historyEntries = [HistoryEntry(title: "Opened \(source.baseName)", timestamp: Date())]
         loadActiveSource()
@@ -1195,6 +1203,7 @@ final class DuckDevelopModel: ObservableObject {
         if let st = try? editor.autoTone(key: key) {
             apply(state: st)
             isAutoToneApplied = true
+            if let k = currentAutoToneKey { autoToneAppliedKeys.insert(k) }
             recordHistory("Auto Tone")
         }
     }
@@ -1287,6 +1296,7 @@ final class DuckDevelopModel: ObservableObject {
             apply(state: st)
             refreshExtended()
             isAutoToneApplied = false
+            if let k = currentAutoToneKey { autoToneAppliedKeys.remove(k) }
             pendingResetSidecarDeletion = true
             recordHistory("Reset All Edits")
         }
