@@ -417,7 +417,8 @@ enum SuperResolutionService {
                 for xr in xRanges {
                     let cropRect = CGRect(x: xr.lowerBound, y: yr.lowerBound, width: xr.count, height: yr.count)
                     guard let tile = image.cropping(to: cropRect) else { continue }
-                    guard let paddedBuf = makePixelBuffer(from: tile, width: tileInW, height: tileInH) else { continue }
+                    // Pad partial edge tiles at 1:1 scale (never stretch!) so Real-ESRGAN keeps true aspect ratio
+                    guard let paddedBuf = makeUnstretchedPixelBuffer(from: tile, width: tileInW, height: tileInH) else { continue }
                     let provider = try MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(pixelBuffer: paddedBuf)])
                     let output = try model.prediction(from: provider)
                     guard let outBuf = output.featureValue(for: outName)?.imageBufferValue,
@@ -541,20 +542,6 @@ enum RepairService {
         let compiledURL = try await AIModelManager.ensureCompiled(.lamaRepair)
 
         return try await Task.detached(priority: .userInitiated) {
-            let w = image.width
-            let h = image.height
-            let radius = max(2, Int((radiusFraction * CGFloat(min(w, h))).rounded()))
-            let xs = allPoints.map { Int($0.x * CGFloat(w)) }
-            let ys = allPoints.map { Int($0.y * CGFloat(h)) }
-            let box = DevelopMath.repairCropBox(
-                maskMinX: (xs.min() ?? 0) - radius,
-                maskMinY: (ys.min() ?? 0) - radius,
-                maskMaxX: (xs.max() ?? 0) + radius,
-                maskMaxY: (ys.max() ?? 0) + radius,
-                imageWidth: w, imageHeight: h,
-                targetSize: 512, padding: 96
-            )
-
             let config = MLModelConfiguration()
             config.computeUnits = .all
             let model = try MLModel(contentsOf: compiledURL, configuration: config)
@@ -570,8 +557,22 @@ enum RepairService {
                 ])
             }
 
-            let mW = imageInput?.value.imageConstraint?.pixelsWide ?? 512
-            let mH = imageInput?.value.imageConstraint?.pixelsHigh ?? 512
+            let mW = imageInput?.value.imageConstraint?.pixelsWide ?? 800
+            let mH = imageInput?.value.imageConstraint?.pixelsHigh ?? 800
+            let w = image.width
+            let h = image.height
+            let radius = max(2, Int((radiusFraction * CGFloat(min(w, h))).rounded()))
+            let xs = allPoints.map { Int($0.x * CGFloat(w)) }
+            let ys = allPoints.map { Int($0.y * CGFloat(h)) }
+            let box = DevelopMath.repairCropBox(
+                maskMinX: (xs.min() ?? 0) - radius,
+                maskMinY: (ys.min() ?? 0) - radius,
+                maskMaxX: (xs.max() ?? 0) + radius,
+                maskMaxY: (ys.max() ?? 0) + radius,
+                imageWidth: w, imageHeight: h,
+                targetSize: mW, padding: max(96, mW / 6)
+            )
+
             let cropRect = CGRect(x: box.x, y: box.y, width: box.width, height: box.height)
             guard let cropped = image.cropping(to: cropRect),
                   let imgBuf = makePixelBuffer(from: cropped, width: mW, height: mH),
@@ -593,21 +594,131 @@ enum RepairService {
                 return image
             }
 
-            guard let canvas = CGContext(
-                data: nil, width: w, height: h,
-                bitsPerComponent: 8, bytesPerRow: 0,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else { return image }
-            canvas.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-            let destY = h - (box.y + box.height)
-            canvas.draw(healedPatch, in: CGRect(x: box.x, y: destY, width: box.width, height: box.height))
-            return canvas.makeImage() ?? image
+            // Composite healed patch ONLY inside the feathered brush mask so untouched pixels stay 100% sharp!
+            return compositeMaskedPatch(
+                original: image,
+                patch: healedPatch,
+                cropBox: box,
+                strokes: strokes,
+                radius: radius
+            )
         }.value
     }
 }
 
 // MARK: - CoreVideo PixelBuffer Helpers
+
+private func makeUnstretchedPixelBuffer(from image: CGImage, width: Int, height: Int) -> CVPixelBuffer? {
+    var buffer: CVPixelBuffer?
+    let attrs: [CFString: Any] = [
+        kCVPixelBufferCGImageCompatibilityKey: true,
+        kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+    ]
+    guard CVPixelBufferCreate(
+        kCFAllocatorDefault, width, height,
+        kCVPixelFormatType_32BGRA, attrs as CFDictionary, &buffer
+    ) == kCVReturnSuccess, let pb = buffer else { return nil }
+
+    CVPixelBufferLockBaseAddress(pb, [])
+    defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+    guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+    let bpr = CVPixelBufferGetBytesPerRow(pb)
+    memset(base, 0, bpr * height)
+    let ctx = CGContext(
+        data: base, width: width, height: height,
+        bitsPerComponent: 8, bytesPerRow: bpr,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    )
+    // Anchor at top-left in CoreGraphics bottom-left coordinates, at true 1:1 pixel size
+    let drawW = min(width, image.width)
+    let drawH = min(height, image.height)
+    ctx?.draw(image, in: CGRect(x: 0, y: height - drawH, width: drawW, height: drawH))
+    return pb
+}
+
+private func compositeMaskedPatch(
+    original: CGImage,
+    patch: CGImage,
+    cropBox: (x: Int, y: Int, width: Int, height: Int),
+    strokes: [[CGPoint]],
+    radius: Int
+) -> CGImage {
+    let w = original.width
+    let h = original.height
+    let bw = cropBox.width
+    let bh = cropBox.height
+    guard bw > 0, bh > 0 else { return original }
+
+    // 1. Render stroke mask in cropBox coordinates (slightly dilated + feathered via Gaussian blur)
+    guard let maskCtx = CGContext(
+        data: nil, width: bw, height: bh,
+        bitsPerComponent: 8, bytesPerRow: bw,
+        space: CGColorSpaceCreateDeviceGray(),
+        bitmapInfo: CGImageAlphaInfo.none.rawValue
+    ) else { return original }
+    maskCtx.setFillColor(gray: 0, alpha: 1)
+    maskCtx.fill(CGRect(x: 0, y: 0, width: bw, height: bh))
+    maskCtx.setStrokeColor(gray: 1, alpha: 1)
+    maskCtx.setFillColor(gray: 1, alpha: 1)
+    let r = max(2.0, CGFloat(radius) * 1.15)
+    maskCtx.setLineWidth(r * 2)
+    maskCtx.setLineCap(.round)
+    maskCtx.setLineJoin(.round)
+    for stroke in strokes where !stroke.isEmpty {
+        let mapped = stroke.map { pt -> CGPoint in
+            CGPoint(
+                x: pt.x * CGFloat(w) - CGFloat(cropBox.x),
+                y: CGFloat(bh) - (pt.y * CGFloat(h) - CGFloat(cropBox.y))
+            )
+        }
+        if mapped.count == 1 {
+            let p = mapped[0]
+            maskCtx.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
+        } else {
+            maskCtx.move(to: mapped[0])
+            for p in mapped.dropFirst() { maskCtx.addLine(to: p) }
+            maskCtx.strokePath()
+        }
+    }
+    guard let rawMask = maskCtx.makeImage() else { return original }
+
+    // Feather mask edges smoothly with Core Image Gaussian blur + blend with CIBlendWithMask
+    let ciCtx = CIContext(options: [.useSoftwareRenderer: false])
+    let maskCI = CIImage(cgImage: rawMask)
+        .clampedToExtent()
+        .applyingGaussianBlur(sigma: max(2.0, Double(radius) * 0.25))
+        .cropped(to: CGRect(x: 0, y: 0, width: bw, height: bh))
+
+    let origCropRect = CGRect(x: cropBox.x, y: cropBox.y, width: bw, height: bh)
+    guard let origCrop = original.cropping(to: origCropRect) else { return original }
+    let origCI = CIImage(cgImage: origCrop)
+    let patchCI = CIImage(cgImage: patch)
+        .transformed(by: CGAffineTransform(
+            scaleX: CGFloat(bw) / max(1, CGFloat(patch.width)),
+            y: CGFloat(bh) / max(1, CGFloat(patch.height))
+        ))
+
+    guard let blend = CIFilter(name: "CIBlendWithMask") else { return original }
+    blend.setValue(patchCI, forKey: kCIInputImageKey)
+    blend.setValue(origCI, forKey: kCIInputBackgroundImageKey)
+    blend.setValue(maskCI, forKey: kCIInputMaskImageKey)
+    guard let blendedCI = blend.outputImage,
+          let blendedCrop = ciCtx.createCGImage(blendedCI, from: CGRect(x: 0, y: 0, width: bw, height: bh)) else {
+        return original
+    }
+
+    guard let canvas = CGContext(
+        data: nil, width: w, height: h,
+        bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { return original }
+    canvas.draw(original, in: CGRect(x: 0, y: 0, width: w, height: h))
+    let destY = h - (cropBox.y + bh)
+    canvas.draw(blendedCrop, in: CGRect(x: cropBox.x, y: destY, width: bw, height: bh))
+    return canvas.makeImage() ?? original
+}
 
 private func makePixelBuffer(from image: CGImage, width: Int, height: Int) -> CVPixelBuffer? {
     var buffer: CVPixelBuffer?

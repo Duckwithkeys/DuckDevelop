@@ -327,10 +327,20 @@ final class DuckDevelopModel: ObservableObject {
     @Published var repairFeather: CGFloat = 0.45
     @Published var repairOpacity: CGFloat = 1.0
     @Published var repairStrokes: [[CGPoint]] = []
+    struct AppliedRepairOp: Sendable {
+        let mode: RepairMode
+        let strokes: [[CGPoint]]
+        let radiusFraction: CGFloat
+        let feather: CGFloat
+        let opacity: CGFloat
+        let cloneSource: CGPoint?
+    }
+
     @Published var cloneSourcePoint: CGPoint? = nil
     @Published var isApplyingRepair = false
     @Published var canUndoRepair = false
     private var repairUndoStack: [NSImage] = []
+    private var appliedRepairOps: [AppliedRepairOp] = []
 
     var hasRepairStrokes: Bool {
         repairStrokes.contains { !$0.isEmpty }
@@ -342,6 +352,7 @@ final class DuckDevelopModel: ObservableObject {
 
     func undoLastRepair() {
         guard let prev = repairUndoStack.popLast() else { return }
+        if !appliedRepairOps.isEmpty { appliedRepairOps.removeLast() }
         canUndoRepair = !repairUndoStack.isEmpty
         previewImage = prev
         previewBuffer = nil
@@ -395,11 +406,20 @@ final class DuckDevelopModel: ObservableObject {
                         opacity: opacity
                     )
                 }
+                let op = AppliedRepairOp(
+                    mode: mode,
+                    strokes: strokes,
+                    radiusFraction: radius,
+                    feather: feather,
+                    opacity: opacity,
+                    cloneSource: srcPt
+                )
                 let outImage = NSImage(cgImage: resultCG, size: NSSize(width: resultCG.width, height: resultCG.height))
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.repairUndoStack.append(beforeImage)
                     if self.repairUndoStack.count > 12 { self.repairUndoStack.removeFirst() }
+                    self.appliedRepairOps.append(op)
                     self.canUndoRepair = true
                     self.previewImage = outImage
                     self.previewBuffer = nil
@@ -1122,6 +1142,7 @@ final class DuckDevelopModel: ObservableObject {
         pairedSource = source
         repairStrokes.removeAll()
         repairUndoStack.removeAll()
+        appliedRepairOps.removeAll()
         canUndoRepair = false
         cloneSourcePoint = nil
         let key = source.recipeSidecarURL?.path ?? source.activeURL?.path
@@ -2393,6 +2414,7 @@ final class DuckDevelopModel: ObservableObject {
 
         let superRes = exportSuperRes
         let deband = exportDeband
+        let repairOps = appliedRepairOps
         isExporting = true
         statusBanner = "Exporting \(dest.lastPathComponent)..."
         Task.detached(priority: .userInitiated) {
@@ -2406,12 +2428,38 @@ final class DuckDevelopModel: ObservableObject {
                 var finalH = 0
                 var jxlFallbackNote: String? = nil
 
-                if deband != .off || superRes != .off {
+                if !repairOps.isEmpty || deband != .off || superRes != .off {
                     guard let srcImg = CGImageSourceCreateWithURL(dest as CFURL, nil),
                           var cg = CGImageSourceCreateImageAtIndex(srcImg, 0, nil) else {
                         throw NSError(domain: "DuckDevelopExport", code: -1, userInfo: [
                             NSLocalizedDescriptionKey: "Could not read exported image for AI post-processing."
                         ])
+                    }
+                    if !repairOps.isEmpty {
+                        await MainActor.run { [weak self] in
+                            self?.statusBanner = "Applying \(repairOps.count) repair(s) at full resolution..."
+                        }
+                        for op in repairOps {
+                            switch op.mode {
+                            case .aiRemove:
+                                cg = try await RepairService.applyLaMa(
+                                    to: cg,
+                                    strokes: op.strokes,
+                                    radiusFraction: op.radiusFraction
+                                )
+                            case .clone:
+                                if let src = op.cloneSource {
+                                    cg = RepairService.applyCloneStamp(
+                                        to: cg,
+                                        sourceNormalized: src,
+                                        strokes: op.strokes,
+                                        radiusFraction: op.radiusFraction,
+                                        feather: op.feather,
+                                        opacity: op.opacity
+                                    )
+                                }
+                            }
+                        }
                     }
                     if deband != .off {
                         await MainActor.run { [weak self] in

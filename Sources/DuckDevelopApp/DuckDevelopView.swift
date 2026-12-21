@@ -578,7 +578,7 @@ struct DuckDevelopView: View {
             let bottomInset: CGFloat = model.filmstrip.count > 1 ? 96 : 16
             let availRect = CGRect(x: 0, y: 8, width: availWidth, height: max(1, geo.size.height - bottomInset))
 
-            ZStack {
+            ZStack(alignment: .topLeading) {
                 if let img = model.previewImage {
                     let imgRect = fittedRect(for: img.size, inside: availRect, zoom: model.zoomScale, pan: model.panOffset)
                     let canPan = model.zoomScale > 1.01
@@ -748,8 +748,9 @@ struct DuckDevelopView: View {
                         }
 
                     // Interactive Repair / Clone painting overlay when Repair tab is active
+                    // Strictly viewport-sized (geo.size) so hover, drag, cursor ring, and strokes share ONE exact coordinate space at any zoom!
                     if model.showInspector && model.activeTab == .repair {
-                        RepairPaintingOverlay(model: model, imageRect: imgRect)
+                        RepairPaintingOverlay(model: model, viewportSize: geo.size, imageRect: imgRect)
                     }
                 } else if model.isLoading {
                     VStack(spacing: 10) {
@@ -762,7 +763,7 @@ struct DuckDevelopView: View {
                     emptyWelcomeView
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
         }
     }
 
@@ -1206,22 +1207,35 @@ struct ControlSliderRow: View {
 
 private struct RepairPaintingOverlay: View {
     @ObservedObject var model: DuckDevelopModel
+    let viewportSize: CGSize
     let imageRect: CGRect
     @State private var hoverPoint: CGPoint? = nil
     @State private var isDraggingStroke = false
 
+    private func toNormalized(_ viewportPt: CGPoint) -> CGPoint {
+        CGPoint(
+            x: min(1, max(0, (viewportPt.x - imageRect.minX) / max(1, imageRect.width))),
+            y: min(1, max(0, (viewportPt.y - imageRect.minY) / max(1, imageRect.height)))
+        )
+    }
+
+    private func toViewport(_ normPt: CGPoint) -> CGPoint {
+        CGPoint(
+            x: imageRect.minX + normPt.x * imageRect.width,
+            y: imageRect.minY + normPt.y * imageRect.height
+        )
+    }
+
     var body: some View {
         let brushDiameter = max(2, model.repairBrushRadius * min(imageRect.width, imageRect.height) * 2)
         let r = brushDiameter / 2
-        ZStack {
-            // Smooth continuous rounded strokes (no blotchy circles!)
+        ZStack(alignment: .topLeading) {
+            // Smooth continuous rounded strokes in viewport space
             Canvas { ctx, _ in
                 let tint = model.repairMode == .aiRemove ? Color.red.opacity(0.45) : Color.cyan.opacity(0.42)
                 let style = StrokeStyle(lineWidth: brushDiameter, lineCap: .round, lineJoin: .round)
                 for stroke in model.repairStrokes where !stroke.isEmpty {
-                    let mapped = stroke.map { pt in
-                        CGPoint(x: imageRect.minX + pt.x * imageRect.width, y: imageRect.minY + pt.y * imageRect.height)
-                    }
+                    let mapped = stroke.map(toViewport)
                     if mapped.count == 1 {
                         let p = mapped[0]
                         ctx.fill(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: brushDiameter, height: brushDiameter)), with: .color(tint))
@@ -1233,16 +1247,59 @@ private struct RepairPaintingOverlay: View {
                     }
                 }
             }
+            .frame(width: viewportSize.width, height: viewportSize.height)
             .allowsHitTesting(false)
 
-            // Live brush size cursor ring
+            // Live brush size cursor ring (+ Photoshop/Photomator-style live sampled texture preview for Clone Stamp!)
             if let hp = hoverPoint {
-                Circle()
-                    .stroke(Color.white.opacity(0.9), lineWidth: 1.25)
-                    .background(Circle().stroke(Color.black.opacity(0.55), lineWidth: 2.5))
-                    .frame(width: brushDiameter, height: brushDiameter)
-                    .position(x: imageRect.minX + hp.x * imageRect.width, y: imageRect.minY + hp.y * imageRect.height)
-                    .allowsHitTesting(false)
+                let vp = toViewport(hp)
+                ZStack {
+                    if model.repairMode == .clone,
+                       let src = model.cloneSourcePoint,
+                       let img = model.previewImage {
+                        let sampleNorm: CGPoint = {
+                            if isDraggingStroke,
+                               let first = model.repairStrokes.first(where: { !$0.isEmpty })?.first {
+                                return CGPoint(
+                                    x: min(1, max(0, hp.x + (src.x - first.x))),
+                                    y: min(1, max(0, hp.y + (src.y - first.y)))
+                                )
+                            }
+                            return src
+                        }()
+                        let sampleVP = toViewport(sampleNorm)
+                        Image(nsImage: img)
+                            .resizable()
+                            .frame(width: imageRect.width, height: imageRect.height)
+                            .offset(
+                                x: (imageRect.midX - sampleVP.x),
+                                y: (imageRect.midY - sampleVP.y)
+                            )
+                            .frame(width: brushDiameter, height: brushDiameter)
+                            .clipShape(Circle())
+                            .opacity(Double(model.repairOpacity) * 0.72)
+                    }
+
+                    Circle()
+                        .stroke(Color.black.opacity(0.6), lineWidth: 2.5)
+                        .frame(width: brushDiameter, height: brushDiameter)
+                    Circle()
+                        .stroke(model.repairMode == .clone ? Color.cyan.opacity(0.95) : Color.white.opacity(0.95), lineWidth: 1.25)
+                        .frame(width: brushDiameter, height: brushDiameter)
+                }
+                .position(x: vp.x, y: vp.y)
+                .allowsHitTesting(false)
+
+                if model.repairMode == .clone && model.cloneSourcePoint == nil {
+                    Text("⌥-click to set source")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.75), in: Capsule())
+                        .position(x: vp.x, y: max(18, vp.y - brushDiameter / 2 - 16))
+                        .allowsHitTesting(false)
+                }
             }
 
             // Clone Stamp source crosshair ring (moves live with your stroke using aligned offset!)
@@ -1258,43 +1315,43 @@ private struct RepairPaintingOverlay: View {
                     }
                     return src
                 }()
-                let sx = imageRect.minX + displaySrc.x * imageRect.width
-                let sy = imageRect.minY + displaySrc.y * imageRect.height
+                let sp = toViewport(displaySrc)
                 ZStack {
                     Circle().stroke(Color.cyan, lineWidth: 2).frame(width: 24, height: 24)
                     Rectangle().fill(Color.cyan).frame(width: 10, height: 1.5)
                     Rectangle().fill(Color.cyan).frame(width: 1.5, height: 10)
                 }
-                .position(x: sx, y: sy)
+                .position(x: sp.x, y: sp.y)
                 .allowsHitTesting(false)
             }
 
-            // Capture drags as separate continuous strokes (⌥-click sets Clone source)
+            // Single viewport-sized hit layer — NEVER expands ZStack when zoomed in!
             Color.clear
                 .contentShape(Rectangle())
-                .frame(width: imageRect.width, height: imageRect.height)
-                .position(x: imageRect.midX, y: imageRect.midY)
+                .frame(width: viewportSize.width, height: viewportSize.height)
                 .onContinuousHover { phase in
                     switch phase {
                     case .active(let loc):
-                        hoverPoint = CGPoint(
-                            x: min(1, max(0, loc.x / max(1, imageRect.width))),
-                            y: min(1, max(0, loc.y / max(1, imageRect.height)))
-                        )
+                        guard imageRect.contains(loc) else {
+                            hoverPoint = nil
+                            return
+                        }
+                        hoverPoint = toNormalized(loc)
                     case .ended:
                         hoverPoint = nil
                     }
                 }
                 .gesture(
-                    DragGesture(minimumDistance: 0)
+                    DragGesture(minimumDistance: 0, coordinateSpace: .local)
                         .onChanged { val in
-                            // val.location is in Color.clear's LOCAL frame (0...imageRect.width, 0...imageRect.height)
-                            let nx = min(1, max(0, val.location.x / max(1, imageRect.width)))
-                            let ny = min(1, max(0, val.location.y / max(1, imageRect.height)))
-                            let pt = CGPoint(x: nx, y: ny)
+                            let pt = toNormalized(val.location)
                             hoverPoint = pt
                             if model.repairMode == .clone && NSEvent.modifierFlags.contains(.option) {
                                 model.cloneSourcePoint = pt
+                                return
+                            }
+                            // In Clone mode, require a source point before painting
+                            if model.repairMode == .clone && model.cloneSourcePoint == nil {
                                 return
                             }
                             if !isDraggingStroke {
@@ -1318,6 +1375,8 @@ private struct RepairPaintingOverlay: View {
                         }
                 )
         }
+        .frame(width: viewportSize.width, height: viewportSize.height)
+        .clipped()
     }
 }
 
