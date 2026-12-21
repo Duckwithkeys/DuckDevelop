@@ -16,10 +16,10 @@ import SwiftUI
 struct DuckDevelopView: View {
     @ObservedObject var model: DuckDevelopModel
 
-    @State private var pinchStartZoom: CGFloat?
     @State private var panStartOffset: CGSize?
     @State private var scrollMonitor: Any?
     @State private var keyMonitor: Any?
+    @State private var magnifyMonitor: Any?
     @State private var hoveredStar: Int? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -136,6 +136,26 @@ struct DuckDevelopView: View {
             ExtensionsSheetView()
         }
         .onAppear {
+            // Stop dragging/pinching inside the canvas from moving the entire window
+            DispatchQueue.main.async {
+                NSApp.keyWindow?.isMovableByWindowBackground = false
+            }
+            if magnifyMonitor == nil {
+                magnifyMonitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { event in
+                    guard model.pairedSource != nil else { return event }
+                    guard let win = event.window else { return event }
+                    // Ignore pinch gestures over the right inspector sidebar
+                    let inspectorWidth: CGFloat = model.showInspector ? 341 : 0
+                    if event.locationInWindow.x >= win.contentLayoutRect.width - inspectorWidth {
+                        return event
+                    }
+                    // Smooth incremental zoom (never swaps view identity or jiggles!)
+                    let next = min(16.0, max(0.5, model.zoomScale * (1.0 + event.magnification)))
+                    model.zoomScale = next
+                    if next <= 1.01 { model.panOffset = .zero }
+                    return nil
+                }
+            }
             guard scrollMonitor == nil else { return }
             scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
                 guard model.pairedSource != nil, model.zoomScale > 1.01 else { return event }
@@ -202,6 +222,10 @@ struct DuckDevelopView: View {
             if let monitor = keyMonitor {
                 NSEvent.removeMonitor(monitor)
                 keyMonitor = nil
+            }
+            if let monitor = magnifyMonitor {
+                NSEvent.removeMonitor(monitor)
+                magnifyMonitor = nil
             }
         }
     }
@@ -541,21 +565,27 @@ struct DuckDevelopView: View {
                     .frame(width: imgRect.width, height: imgRect.height)
                     .position(x: imgRect.midX, y: imgRect.midY)
 
-                    // Transparent SwiftUI gesture layer ABOVE MTKView (only intercepts when panning is allowed, never blocks Crop or Masks!)
-                    if canPan {
+                    // Single persistent gesture layer above MTKView (never swaps on canPan, never blocks Crop/Masks!)
+                    let allowCanvasGestures = !model.isWBEyedropperActive
+                        && !model.isPointColorPickerActive
+                        && !model.isColorRangePickerActive
+                        && !model.isMixerTATActive
+                        && !(model.showInspector && (model.activeTab == .crop || model.activeTab == .masks))
+                    if allowCanvasGestures {
                         Color.clear
                             .contentShape(Rectangle())
                             .frame(width: availRect.width, height: availRect.height)
                             .position(x: availRect.midX, y: availRect.midY)
                             .onTapGesture(count: 2) {
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    model.zoomScale = 1.0
+                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                                    model.zoomScale = abs(model.zoomScale - 1.0) > 0.05 ? 1.0 : 2.5
                                     model.panOffset = .zero
                                 }
                             }
                             .gesture(
                                 DragGesture(minimumDistance: 2)
                                     .onChanged { val in
+                                        guard canPan else { return }
                                         if panStartOffset == nil { panStartOffset = model.panOffset }
                                         let base = panStartOffset ?? .zero
                                         model.panOffset = CGSize(
@@ -565,43 +595,6 @@ struct DuckDevelopView: View {
                                     }
                                     .onEnded { _ in
                                         panStartOffset = nil
-                                    }
-                            )
-                            .simultaneousGesture(
-                                MagnificationGesture()
-                                    .onChanged { val in
-                                        if pinchStartZoom == nil { pinchStartZoom = model.zoomScale }
-                                        let base = pinchStartZoom ?? 1.0
-                                        let next = min(16.0, max(0.5, base * val))
-                                        model.zoomScale = next
-                                        if next <= 1.01 { model.panOffset = .zero }
-                                    }
-                                    .onEnded { _ in
-                                        pinchStartZoom = nil
-                                    }
-                            )
-                    } else if !(model.showInspector && (model.activeTab == .crop || model.activeTab == .masks)) {
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .frame(width: availRect.width, height: availRect.height)
-                            .position(x: availRect.midX, y: availRect.midY)
-                            .onTapGesture(count: 2) {
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    model.zoomScale = abs(model.zoomScale - 1.0) > 0.05 ? 1.0 : 2.5
-                                    model.panOffset = .zero
-                                }
-                            }
-                            .simultaneousGesture(
-                                MagnificationGesture()
-                                    .onChanged { val in
-                                        if pinchStartZoom == nil { pinchStartZoom = model.zoomScale }
-                                        let base = pinchStartZoom ?? 1.0
-                                        let next = min(16.0, max(0.5, base * val))
-                                        model.zoomScale = next
-                                        if next <= 1.01 { model.panOffset = .zero }
-                                    }
-                                    .onEnded { _ in
-                                        pinchStartZoom = nil
                                     }
                             )
                     }
