@@ -28,92 +28,87 @@ struct DuckDevelopView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            // Left: Photo Canvas + DuckSort-style Top Bar Backing with Floating Liquid Glass Capsules + Filmstrip
-            ZStack {
-                DuckTheme.canvasBackground
-                    .ignoresSafeArea()
-
-                photoCanvas
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.top, 58)
-
-                // Top Toolbar Backing (matches DuckSort's Large Image Viewer, stops cleanly at sidebar divider)
-                VStack(spacing: 0) {
-                    liquidGlassToolbar
-                        .padding(.leading, 82) // room for macOS traffic lights
-                        .padding(.trailing, 16)
-                        .frame(height: 58)
-                        .frame(maxWidth: .infinity)
-                        .background(Color(nsColor: .underPageBackgroundColor))
-                        .overlay(
-                            Rectangle()
-                                .fill(Color(nsColor: .separatorColor))
-                                .frame(height: 1),
-                            alignment: .bottom
-                        )
-                    Spacer()
-                }
-                .ignoresSafeArea(edges: .top)
-
-                // Floating Liquid Glass Filmstrip (centered inside canvas pane)
-                if model.filmstrip.count > 1 {
-                    VStack {
-                        Spacer()
-                        filmstripBar
-                            .padding(.horizontal, 14)
-                            .padding(.bottom, 12)
-                    }
-                }
-
-                // Transient Status Toast
-                if let msg = model.statusBanner {
-                    VStack {
-                        HStack(spacing: 8) {
-                            Text(msg)
-                                .font(.callout.weight(.medium))
-                                .lineLimit(2)
-                            Button {
-                                model.statusBanner = nil
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 22, height: 22)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Dismiss status message")
-                        }
-                        .padding(.leading, 14)
-                        .padding(.trailing, 6)
-                        .padding(.vertical, 4)
-                        .duckGlassCapsule()
-                        .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
-                        .padding(.top, 68)
-                        Spacer()
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            // Right: Full-Height Continuous Liquid Glass Sidebar (goes all the way to y = 0!)
-            if model.showInspector && model.pairedSource != nil {
-                HStack(spacing: 0) {
+        VStack(spacing: 0) {
+            // Full-width Top Toolbar Backing with Floating Liquid Glass Capsules
+            // (icons stay stationary above the sidebar when toggling the inspector!)
+            liquidGlassToolbar
+                .padding(.leading, 82) // room for macOS traffic lights
+                .padding(.trailing, 16)
+                .frame(height: 58)
+                .frame(maxWidth: .infinity)
+                .background(Color(nsColor: .underPageBackgroundColor))
+                .overlay(
                     Rectangle()
                         .fill(Color(nsColor: .separatorColor))
-                        .frame(width: 1)
-                        .ignoresSafeArea()
+                        .frame(height: 1),
+                    alignment: .bottom
+                )
 
-                    inspectorPanel
-                        .frame(width: 340)
-                        .frame(maxHeight: .infinity)
-                        .ignoresSafeArea()
+            // Main Content: Photo Canvas + Optional Right Inspector Sidebar
+            HStack(spacing: 0) {
+                ZStack {
+                    DuckTheme.canvasBackground
+
+                    photoCanvas
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    // Floating Liquid Glass Filmstrip (centered inside canvas pane)
+                    if model.filmstrip.count > 1 {
+                        VStack {
+                            Spacer()
+                            filmstripBar
+                                .padding(.horizontal, 14)
+                                .padding(.bottom, 12)
+                        }
+                    }
+
+                    // Transient Status Toast
+                    if let msg = model.statusBanner {
+                        VStack {
+                            HStack(spacing: 8) {
+                                Text(msg)
+                                    .font(.callout.weight(.medium))
+                                    .lineLimit(2)
+                                Button {
+                                    model.statusBanner = nil
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 22, height: 22)
+                                        .contentShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Dismiss status message")
+                            }
+                            .padding(.leading, 14)
+                            .padding(.trailing, 6)
+                            .padding(.vertical, 4)
+                            .duckGlassCapsule()
+                            .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+                            .padding(.top, 14)
+                            Spacer()
+                        }
+                    }
                 }
-                .transition(.move(edge: .trailing))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if model.showInspector && model.pairedSource != nil {
+                    HStack(spacing: 0) {
+                        Rectangle()
+                            .fill(Color(nsColor: .separatorColor))
+                            .frame(width: 1)
+
+                        inspectorPanel
+                            .frame(width: 340)
+                            .frame(maxHeight: .infinity)
+                    }
+                    .transition(.move(edge: .trailing))
+                }
             }
+            .animation(panelAnimation, value: model.showInspector)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .animation(panelAnimation, value: model.showInspector)
         .ignoresSafeArea(edges: .top)
         .frame(minWidth: 1120, minHeight: 700)
         .focusable()
@@ -772,8 +767,8 @@ struct DuckDevelopView: View {
                     .tracking(0.6)
                 Spacer()
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
 
             Divider()
 
