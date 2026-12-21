@@ -11,6 +11,7 @@
 //
 
 import DuckDevelopBinding
+import DuckDevelopCore
 import SwiftUI
 
 struct DuckDevelopView: View {
@@ -959,6 +960,7 @@ struct DuckDevelopView: View {
 
 struct ExportOptionsSheet: View {
     @ObservedObject var model: DuckDevelopModel
+    @ObservedObject private var aiModels = AIModelManager.shared
     @Environment(\.dismiss) private var dismiss
 
     private func subtitle(for fmt: ExportFormat) -> String {
@@ -1044,6 +1046,63 @@ struct ExportOptionsSheet: View {
                 .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
+            // AI Super Resolution (Real-ESRGAN x4, on-demand Core ML download)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("SUPER RESOLUTION")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if let info = model.photoInfo, info.width > 0, info.height > 0 {
+                        let out = DevelopMath.superResolutionSize(
+                            width: Int(info.width),
+                            height: Int(info.height),
+                            mode: model.exportSuperRes
+                        )
+                        Text(model.exportSuperRes == .off
+                             ? "\(info.width) × \(info.height)"
+                             : "\(info.width) × \(info.height) → \(out.width) × \(out.height)")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(model.exportSuperRes == .off ? Color.secondary : Color.accentColor)
+                    }
+                }
+                Picker("Super Resolution", selection: $model.exportSuperRes) {
+                    ForEach(SuperResolutionMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                if model.exportSuperRes != .off && !aiModels.isInstalled(.superResolution) {
+                    AIModelDownloadRow(pack: .superResolution)
+                }
+            }
+            .padding(12)
+            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            // Native Debanding (zero download)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("DEBANDING")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("Native • Zero Download")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                Picker("Debanding", selection: $model.exportDeband) {
+                    ForEach(DebandLevel.allCases) { level in
+                        Text(level.rawValue).tag(level)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+            .padding(12)
+            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
             Divider().opacity(0.3)
 
             HStack(spacing: 10) {
@@ -1070,6 +1129,7 @@ struct ExportOptionsSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
+                .disabled(model.exportSuperRes != .off && !aiModels.isInstalled(.superResolution))
             }
         }
         .padding(20)

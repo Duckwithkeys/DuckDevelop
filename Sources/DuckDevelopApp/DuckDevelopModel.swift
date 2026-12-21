@@ -318,6 +318,12 @@ final class DuckDevelopModel: ObservableObject {
     @Published var showExportSheet = false
     @Published var exportFormat: ExportFormat = .jpeg
     @Published var exportQuality: Double = 92
+    @Published var exportSuperRes: SuperResolutionMode = .off
+    @Published var exportDeband: DebandLevel = .off
+    @Published var repairMode: RepairMode = .aiRemove
+    @Published var repairBrushRadius: CGFloat = 0.035
+    @Published var repairFeather: CGFloat = 0.45
+    @Published var repairOpacity: CGFloat = 1.0
 
     // Mask overlay & brush state
     @Published var showMaskOverlay = true
@@ -2284,15 +2290,44 @@ final class DuckDevelopModel: ObservableObject {
         panel.message = "Export developed photo as \(format.rawValue)"
         guard panel.runModal() == .OK, let dest = panel.url else { return }
 
+        let superRes = exportSuperRes
+        let deband = exportDeband
         isExporting = true
         statusBanner = "Exporting \(dest.lastPathComponent)..."
         Task.detached(priority: .userInitiated) {
             do {
                 let snap = try editor.snapshot(key: key)
                 let notice = try snap.exportWithQuality(path: dest.path, quality: quality)
+
+                if deband != .off || superRes != .off {
+                    guard let srcImg = CGImageSourceCreateWithURL(dest as CFURL, nil),
+                          var cg = CGImageSourceCreateImageAtIndex(srcImg, 0, nil) else {
+                        throw NSError(domain: "DuckDevelopExport", code: -1, userInfo: [
+                            NSLocalizedDescriptionKey: "Could not read exported image for AI post-processing."
+                        ])
+                    }
+                    if deband != .off {
+                        await MainActor.run { [weak self] in
+                            self?.statusBanner = "Debanding (\(deband.rawValue))..."
+                        }
+                        cg = DebandFilter.apply(to: cg, level: deband)
+                    }
+                    if superRes != .off {
+                        await MainActor.run { [weak self] in
+                            self?.statusBanner = "Upscaling \(superRes.rawValue) with Real-ESRGAN..."
+                        }
+                        cg = try await SuperResolutionService.upscale(image: cg, mode: superRes)
+                    }
+                    try Self.writeCGImage(cg, to: dest, format: format, quality: quality)
+                }
+
                 await MainActor.run { [weak self] in
                     self?.isExporting = false
-                    self?.statusBanner = notice?.isEmpty == false ? notice : "Exported \(dest.lastPathComponent)"
+                    var tags: [String] = []
+                    if deband != .off { tags.append("Deband \(deband.rawValue)") }
+                    if superRes != .off { tags.append("SR \(superRes.rawValue)") }
+                    let suffix = tags.isEmpty ? "" : " (\(tags.joined(separator: ", ")))"
+                    self?.statusBanner = notice?.isEmpty == false ? notice : "Exported \(dest.lastPathComponent)\(suffix)"
                 }
             } catch {
                 await MainActor.run { [weak self] in
@@ -2300,6 +2335,31 @@ final class DuckDevelopModel: ObservableObject {
                     self?.statusBanner = "Export failed: \(Self.friendlyMessage(error))"
                 }
             }
+        }
+    }
+
+    nonisolated private static func writeCGImage(_ image: CGImage, to url: URL, format: ExportFormat, quality: UInt8) throws {
+        let utType: UTType = {
+            switch format {
+            case .jpeg: return .jpeg
+            case .tiff: return .tiff
+            case .png: return .png
+            case .jxl: return UTType("public.jpeg-xl") ?? .tiff
+            }
+        }()
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, utType.identifier as CFString, 1, nil) else {
+            throw NSError(domain: "DuckDevelopExport", code: -2, userInfo: [
+                NSLocalizedDescriptionKey: "Could not create image destination for \(format.rawValue)."
+            ])
+        }
+        let opts: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: Double(quality) / 100.0
+        ]
+        CGImageDestinationAddImage(dest, image, opts as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            throw NSError(domain: "DuckDevelopExport", code: -3, userInfo: [
+                NSLocalizedDescriptionKey: "Failed to write processed \(format.rawValue) file."
+            ])
         }
     }
 

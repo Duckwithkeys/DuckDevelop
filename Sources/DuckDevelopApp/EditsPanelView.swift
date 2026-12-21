@@ -11,6 +11,7 @@
 //
 
 import DuckDevelopBinding
+import DuckDevelopCore
 import SwiftUI
 
 struct EditsPanelView: View {
@@ -178,6 +179,9 @@ struct EditsPanelView: View {
             // 11. AI Denoise
             panel("ai_denoise", title: "AI Denoise") {
                 aiDenoiseContent
+            }
+            panel("ai_repair", title: "AI Repair & Clone") {
+                aiRepairContent
             }
 
             // 12. Lens Corrections
@@ -908,7 +912,18 @@ struct EditsPanelView: View {
     // MARK: - AI Denoise
 
     private var aiDenoiseContent: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let isRAW = (model.pairedSource?.active == .raw && model.pairedSource?.rawURL != nil)
+        return VStack(alignment: .leading, spacing: 8) {
+            if !isRAW {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.system(size: 11))
+                    Text("RAW only — switch to RAW to preview AI Denoise.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
             if let pack = model.modelPack(id: "denoise") {
                 if !pack.installed {
                     ModelDownloadInlineCard(pack: pack) {
@@ -931,8 +946,79 @@ struct EditsPanelView: View {
             ))
             .controlSize(.small)
             .font(.system(size: 11, weight: .medium))
+            .disabled(!isRAW)
+
+            if model.isAIDenoise && isRAW {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 6, height: 6)
+                    Text("Active on preview")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Zoom 100%") {
+                        model.zoomScale = 2.5
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .help("Zoom in to inspect noise reduction clearly")
+                }
+            }
 
             controlRow("ai_denoise_amount")
+        }
+    }
+
+    private var aiRepairContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("Repair Mode", selection: $model.repairMode) {
+                ForEach(RepairMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if model.repairMode == .aiRemove {
+                AIModelDownloadRow(pack: .lamaRepair)
+                Text("Downloads LaMa (Apache-2.0) on demand for local sub-second object removal on Apple Neural Engine.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Soft feathered pixel copy — zero download, instant local blend.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Feather").font(.system(size: 10)).foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(Int((model.repairFeather * 100).rounded()))%").font(.system(size: 10, design: .monospaced))
+                    }
+                    Slider(value: $model.repairFeather, in: 0...1).controlSize(.mini)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Opacity").font(.system(size: 10)).foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(Int((model.repairOpacity * 100).rounded()))%").font(.system(size: 10, design: .monospaced))
+                    }
+                    Slider(value: $model.repairOpacity, in: 0.1...1).controlSize(.mini)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Brush Size").font(.system(size: 10)).foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(Int((model.repairBrushRadius * 1000).rounded())) px").font(.system(size: 10, design: .monospaced))
+                }
+                Slider(value: $model.repairBrushRadius, in: 0.008...0.12).controlSize(.mini)
+            }
+
+            Divider().opacity(0.25)
+
+            AIModelDownloadRow(pack: .superResolution)
         }
     }
 

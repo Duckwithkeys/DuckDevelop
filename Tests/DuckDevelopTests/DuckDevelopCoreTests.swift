@@ -69,4 +69,50 @@ struct DuckDevelopCoreTests {
         #expect(BeforeAfterMode.before.next() == .split)
         #expect(BeforeAfterMode.split.next() == .off)
     }
+
+    @Test("Super Resolution dimensions scale cleanly for Off, 2x, and 4x")
+    func superResDimensions() {
+        #expect(DevelopMath.superResolutionSize(width: 6240, height: 4160, mode: .off) == (6240, 4160))
+        #expect(DevelopMath.superResolutionSize(width: 6240, height: 4160, mode: .x2) == (12480, 8320))
+        #expect(DevelopMath.superResolutionSize(width: 6240, height: 4160, mode: .x4) == (24960, 16640))
+    }
+
+    @Test("Tiled ranges fully cover image bounds with overlap")
+    func tileRangeCoverage() {
+        let tiles = DevelopMath.tileRanges(length: 1200, tileSize: 512, overlap: 32)
+        #expect(tiles.first?.lowerBound == 0)
+        #expect(tiles.last?.upperBound == 1200)
+        for i in 1..<tiles.count {
+            #expect(tiles[i].lowerBound < tiles[i - 1].upperBound)
+        }
+        #expect(DevelopMath.tileRanges(length: 300, tileSize: 512, overlap: 32) == [0..<300])
+    }
+
+    @Test("LaMa repair context crop stays clamped inside image bounds")
+    func repairCropClamping() {
+        let box = DevelopMath.repairCropBox(
+            maskMinX: 10, maskMinY: 12, maskMaxX: 60, maskMaxY: 70,
+            imageWidth: 1000, imageHeight: 800, targetSize: 512, padding: 96
+        )
+        #expect(box.x >= 0 && box.y >= 0)
+        #expect(box.x + box.width <= 1000)
+        #expect(box.y + box.height <= 800)
+        #expect(box.width == 512 && box.height == 512)
+    }
+
+    @Test("Deband thresholds increase monotonically and Bayer 4x4 stays centered")
+    func debandMath() {
+        #expect(DebandLevel.off.threshold < DebandLevel.low.threshold)
+        #expect(DebandLevel.low.threshold < DebandLevel.medium.threshold)
+        #expect(DebandLevel.medium.threshold < DebandLevel.high.threshold)
+        var sum: Float = 0
+        for y in 0..<4 {
+            for x in 0..<4 {
+                let v = DevelopMath.bayer4x4(x: x, y: y)
+                #expect(v >= -0.5 && v <= 0.5)
+                sum += v
+            }
+        }
+        #expect(abs(sum) < 1e-4)
+    }
 }
