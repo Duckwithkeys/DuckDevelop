@@ -21,7 +21,7 @@ struct DuckDevelopApp: App {
     var body: some Scene {
         WindowGroup {
             DuckDevelopView(model: model)
-                .frame(minWidth: 960, minHeight: 640)
+                .frame(minWidth: 1120, minHeight: 700)
                 .preferredColorScheme(.dark)
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)

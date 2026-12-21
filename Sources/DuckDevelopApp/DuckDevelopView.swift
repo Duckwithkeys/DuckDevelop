@@ -77,7 +77,7 @@ struct DuckDevelopView: View {
                 }
             }
         }
-        .frame(minWidth: 1020, minHeight: 680)
+        .frame(minWidth: 1120, minHeight: 700)
         .toolbar { nativeToolbar }
         .focusable()
         .focusEffectDisabled()
@@ -173,7 +173,8 @@ struct DuckDevelopView: View {
                     Text(src.baseName)
                         .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: 160, alignment: .leading)
 
                     if src.hasBoth {
                         HStack(spacing: 2) {
@@ -324,18 +325,25 @@ struct DuckDevelopView: View {
 
     private var flagsAndStarsBar: some View {
         HStack(spacing: 4) {
+            // Exact match to DuckSort: Pick = flag.fill (red), Reject = flag.slash.fill (amber/warning)
             Button { model.setFlag(.picked) } label: {
                 Image(systemName: model.flag == .picked ? "flag.fill" : "flag")
-                    .font(.system(size: 11))
-                    .foregroundStyle(model.flag == .picked ? .green : .secondary)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(model.flag == .picked ? Color.red : .secondary)
+                    .frame(width: 22, height: 22)
+                    .background(Color.white.opacity(model.flag == .picked ? 0.14 : 0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(Color.white.opacity(0.10), lineWidth: 0.7))
             }
             .buttonStyle(.plain)
             .help("Pick Flag")
 
             Button { model.setFlag(.rejected) } label: {
-                Image(systemName: model.flag == .rejected ? "xmark.circle.fill" : "xmark.circle")
-                    .font(.system(size: 11))
-                    .foregroundStyle(model.flag == .rejected ? .red : .secondary)
+                Image(systemName: model.flag == .rejected ? "flag.slash.fill" : "flag.slash")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(model.flag == .rejected ? Color.orange : .secondary)
+                    .frame(width: 22, height: 22)
+                    .background(Color.white.opacity(model.flag == .rejected ? 0.14 : 0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(Color.white.opacity(0.10), lineWidth: 0.7))
             }
             .buttonStyle(.plain)
             .help("Reject Flag")
@@ -344,13 +352,13 @@ struct DuckDevelopView: View {
                 ForEach(1...5, id: \.self) { star in
                     Button { model.setRating(star) } label: {
                         Image(systemName: star <= model.rating ? "star.fill" : "star")
-                            .font(.system(size: 10))
+                            .font(.system(size: 10.5))
                             .foregroundStyle(star <= model.rating ? .yellow : .secondary.opacity(0.6))
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.leading, 2)
+            .padding(.leading, 4)
         }
     }
 
@@ -613,7 +621,23 @@ struct DuckDevelopView: View {
 
     private var inspectorPanel: some View {
         VStack(spacing: 0) {
-            // Scrollable Tab Content
+            // Pinned Inspector Section Header (prevents scroll content from bleeding through top)
+            HStack(spacing: 6) {
+                Image(systemName: model.activeTab.icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text(model.activeTab.rawValue.uppercased())
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .tracking(0.6)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Divider().opacity(0.25)
+
+            // Scrollable Tab Content (strictly clipped inside the glass card)
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if model.showScopeHUD {
@@ -633,10 +657,11 @@ struct DuckDevelopView: View {
                 }
                 .padding(14)
             }
+            .clipped()
 
             Divider().opacity(0.25)
 
-            // Photomator-style sleek bottom Reset bar
+            // Sleek bottom Reset bar
             HStack(spacing: 8) {
                 Button {
                     model.resetAll()
@@ -653,6 +678,7 @@ struct DuckDevelopView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
         }
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .duckGlassPanel(cornerRadius: 16)
     }
 
