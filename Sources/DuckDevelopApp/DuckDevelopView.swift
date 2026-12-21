@@ -32,7 +32,7 @@ struct DuckDevelopView: View {
             // Full-width Top Toolbar Backing with Floating Liquid Glass Capsules
             // (icons stay stationary above the sidebar when toggling the inspector!)
             liquidGlassToolbar
-                .padding(.leading, 80) // room for macOS traffic lights
+                .padding(.leading, 88) // room for centered macOS traffic lights
                 .padding(.trailing, 14)
                 .frame(height: 52)
                 .frame(maxWidth: .infinity)
@@ -137,8 +137,19 @@ struct DuckDevelopView: View {
         }
         .onAppear {
             // Stop dragging/pinching inside the canvas from moving the entire window
+            // and center macOS traffic lights inside the 52pt toolbar like DuckSort
             DispatchQueue.main.async {
-                NSApp.keyWindow?.isMovableByWindowBackground = false
+                if let win = NSApp.keyWindow ?? NSApp.windows.first {
+                    win.isMovableByWindowBackground = false
+                    win.titlebarAppearsTransparent = true
+                    win.titleVisibility = .hidden
+                    if win.toolbar == nil {
+                        let tb = NSToolbar(identifier: "DuckDevelopTitlebar")
+                        tb.showsBaselineSeparator = false
+                        win.toolbar = tb
+                    }
+                    win.toolbarStyle = .unified
+                }
             }
             if magnifyMonitor == nil {
                 magnifyMonitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { event in
@@ -801,6 +812,30 @@ struct DuckDevelopView: View {
                 .padding(14)
             }
             .clipped()
+
+            Divider()
+
+            // Bottom Reset All Edits button (undo-safe via ⌘Z)
+            HStack(spacing: 8) {
+                Button {
+                    model.resetAll()
+                } label: {
+                    Text("Reset All Edits")
+                        .font(.callout.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(.white.opacity(0.07), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .stroke(.white.opacity(0.10), lineWidth: 0.75)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Reset All Edits (undoable with ⌘Z)")
+                .accessibilityLabel("Reset All Edits")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
         }
         .background(.regularMaterial)
     }
