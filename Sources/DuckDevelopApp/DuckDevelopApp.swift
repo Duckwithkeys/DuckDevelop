@@ -31,6 +31,12 @@ struct DuckDevelopApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") {
+                    DuckDevelopSettingsWindowController.shared.show(model: model, initialTab: .general)
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
             CommandGroup(replacing: .newItem) {
                 Button("Open Photos or Folder…") {
                     model.openPhotoPanel()
@@ -168,7 +174,7 @@ struct DuckDevelopApp: App {
                 .disabled(model.filmstrip.compactMap(\.source.rawURL).count < 2)
 
                 Button("Plugins…") {
-                    model.showExtensionsSheet = true
+                    DuckDevelopSettingsWindowController.shared.show(model: model, initialTab: .plugins)
                 }
             }
         }
