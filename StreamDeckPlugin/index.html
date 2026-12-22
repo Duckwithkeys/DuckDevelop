@@ -1,0 +1,177 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>DuckSort &amp; DuckDevelop</title></head><body><script>
+const PORTS = { ducksort: 47123, duckdevelop: 47124 };
+let ws = null;
+let forcedApp = null; // { app: "ducksort"|"duckdevelop", until: timestampMs }
+const contexts = new Map();
+const imageCache = new Map();
+async function safeFetchJSON(url, opts) { try { const r = await fetch(url, opts); return r.ok ? await r.json() : null; } catch (_) { return null; } }
+async function detectActiveAppAndState() {
+  const [dd, ds] = await Promise.all([
+    safeFetchJSON(`http://127.0.0.1:${PORTS.duckdevelop}/state`),
+    safeFetchJSON(`http://127.0.0.1:${PORTS.ducksort}/state`),
+  ]);
+  if (forcedApp && Date.now() < forcedApp.until) {
+    const targetState = forcedApp.app === "duckdevelop" ? dd : ds;
+    if (targetState) return { app: forcedApp.app, state: targetState };
+  } else {
+    forcedApp = null;
+  }
+  if (ds && !dd) return { app: "ducksort", state: ds };
+  if (dd && !ds) return { app: "duckdevelop", state: dd };
+  if (!ds && !dd) return { app: "ducksort", state: null };
+  if (dd.isActive && !ds.isActive) return { app: "duckdevelop", state: dd };
+  if (ds.isActive && !dd.isActive) return { app: "ducksort", state: ds };
+  return (dd.lastFocusedAt || 0) > (ds.lastFocusedAt || 0)
+    ? { app: "duckdevelop", state: dd }
+    : { app: "ducksort", state: ds };
+}
+async function fetchProfileAndCatalog(app) {
+  const p = PORTS[app];
+  const [profile, catalog] = await Promise.all([
+    safeFetchJSON(`http://127.0.0.1:${p}/profile`),
+    safeFetchJSON(`http://127.0.0.1:${p}/catalog`),
+  ]);
+  return { profile, catalog: catalog || [] };
+}
+function catalogItem(id, catalog) { return catalog.find(x => x.id === id) || null; }
+function titleFor(id, catalog) { const item = catalogItem(id, catalog); return item ? item.title : (id === "none" ? "" : id); }
+function iconNameFor(id, state, app) {
+  if (!id || id === "none") return "none";
+  if (id === "auto_enhance" && app === "duckdevelop" && state && state.autoToneApplied) return "auto_enhance_active";
+  if (id === "flag_pick" && state) {
+    if ((app === "duckdevelop" && state.flag === 1) || (app === "ducksort" && state.pick === 1)) return "flag_pick_active";
+  }
+  if (id === "flag_reject" && state) {
+    if ((app === "duckdevelop" && state.flag === -1) || (app === "ducksort" && state.pick === -1)) return "flag_reject_active";
+  }
+  if (id.startsWith("tag:")) return "tag";
+  if (id.startsWith("reset_")) return "reset_all";
+  return id;
+}
+function formatDialValue(app, id, state, tapTitle) {
+  if (!state) return tapTitle ? ("Tap: " + tapTitle) : "";
+  if (app === "duckdevelop") {
+    const c = state.controls || {};
+    if (id === "exposure" && c.exposure !== undefined) return (c.exposure >= 0 ? "+" : "") + c.exposure.toFixed(2) + " EV";
+    if (id === "temperature" && c.temperature !== undefined) return Math.round(c.temperature) + " K";
+    if (id === "tint" && c.tint !== undefined) return (c.tint >= 0 ? "+" : "") + Math.round(c.tint);
+    if (id === "zoom" && state.zoom !== undefined) return Math.round(state.zoom * 100) + "%";
+    if (id === "brush_size" && state.brushSize !== undefined) return (state.brushSize * 100).toFixed(1) + "%";
+    if (c[id] !== undefined) {
+      const pct = Math.round(c[id] * 100);
+      return (pct > 0 ? "+" : "") + pct;
+    }
+  } else {
+    if (id === "scrub_photo") {
+      const count = state.totalVisible || 0;
+      return state.photo ? `${state.photo} (${count})` : `${count} photos`;
+    }
+    if (id === "scrub_rating") return state.rating ? `${state.rating}★` : "Unrated";
+  }
+  return tapTitle ? ("Tap: " + tapTitle) : "";
+}
+async function loadIconDataURL(name) {
+  if (imageCache.has(name)) return imageCache.get(name);
+  try {
+    const res = await fetch(`images/actions/${name}.png`);
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    const url = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); });
+    imageCache.set(name, url);
+    return url;
+  } catch (_) { return null; }
+}
+async function sendCommand(app, action, delta) {
+  const body = delta === undefined ? { action } : { action, delta };
+  await safeFetchJSON(`http://127.0.0.1:${PORTS[app]}/command`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+function keyIndexFromCoords(c) { return c ? ((c.row || 0) * 4 + (c.column || 0)) : 0; }
+async function refreshAllTitles() {
+  if (!ws || ws.readyState !== 1 || contexts.size === 0) return;
+  const { app, state } = await detectActiveAppAndState();
+  const { profile, catalog } = await fetchProfileAndCatalog(app);
+  if (!profile) return;
+  for (const [ctx, info] of contexts.entries()) {
+    if (info.action === "com.ducksort.streamdeck.key") {
+      const idx = keyIndexFromCoords(info.coordinates) % 8;
+      const actionID = (profile.keys && profile.keys[idx]) || "none";
+      ws.send(JSON.stringify({ event: "setTitle", context: ctx, payload: { title: "", target: 0 } }));
+      const iconName = iconNameFor(actionID, state, app);
+      if (info.lastIcon !== iconName) {
+        const img = (await loadIconDataURL(iconName)) || (await loadIconDataURL("none"));
+        if (img) {
+          ws.send(JSON.stringify({ event: "setImage", context: ctx, payload: { image: img, target: 0 } }));
+          info.lastIcon = iconName;
+        }
+      }
+    } else if (info.action === "com.ducksort.streamdeck.dial") {
+      const idx = (info.coordinates ? info.coordinates.column : 0) % 4;
+      const slot = profile.dials && profile.dials[idx];
+      if (!slot) continue;
+      const mainTitle = titleFor(slot.rotateActionID, catalog) || "Dial " + (idx + 1);
+      const tapTitle = titleFor(slot.touchTapActionID, catalog);
+      const iconName = iconNameFor(slot.rotateActionID !== "none" ? slot.rotateActionID : slot.pressActionID, state, app);
+      const iconURL = await loadIconDataURL(iconName);
+      const value = formatDialValue(app, slot.rotateActionID, state, tapTitle);
+      const payload = { title: mainTitle, value };
+      if (iconURL) payload.icon = iconURL;
+      ws.send(JSON.stringify({ event: "setFeedback", context: ctx, payload }));
+    }
+  }
+}
+function connectElgatoStreamDeckSocket(inPort, inPluginUUID, inRegisterEvent) {
+  ws = new WebSocket(`ws://127.0.0.1:${inPort}`);
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ event: inRegisterEvent, uuid: inPluginUUID }));
+    setInterval(refreshAllTitles, 200);
+  };
+  ws.onmessage = async (evt) => {
+    let msg; try { msg = JSON.parse(evt.data); } catch (_) { return; }
+    const { event, action, context, payload } = msg;
+    if (event === "willAppear") { contexts.set(context, { action, coordinates: payload && payload.coordinates, lastIcon: null }); refreshAllTitles(); return; }
+    if (event === "willDisappear") { contexts.delete(context); return; }
+    const maybeSwitchApp = (id) => {
+      if (id === "open_duckdevelop" || id === "open_flagged_duckdevelop") {
+        forcedApp = { app: "duckdevelop", until: Date.now() + 2500 };
+      } else if (id === "reveal_ducksort") {
+        forcedApp = { app: "ducksort", until: Date.now() + 2500 };
+      }
+    };
+    if (event === "keyDown") {
+      const { app } = await detectActiveAppAndState();
+      const { profile } = await fetchProfileAndCatalog(app);
+      if (!profile) return;
+      const actionID = profile.keys && profile.keys[keyIndexFromCoords(payload && payload.coordinates) % 8];
+      if (actionID && actionID !== "none") {
+        await sendCommand(app, actionID);
+        maybeSwitchApp(actionID);
+        setTimeout(refreshAllTitles, 60);
+      }
+      return;
+    }
+    if (event === "dialRotate" || event === "dialDown" || event === "touchTap") {
+      const { app } = await detectActiveAppAndState();
+      const { profile, catalog } = await fetchProfileAndCatalog(app);
+      if (!profile) return;
+      const slot = profile.dials && profile.dials[((payload && payload.coordinates) ? payload.coordinates.column : 0) % 4];
+      if (!slot) return;
+      if (event === "dialRotate") {
+        const item = catalogItem(slot.rotateActionID, catalog);
+        const step = (item && item.defaultStep) ? item.defaultStep : 0.05;
+        await sendCommand(app, slot.rotateActionID, ((payload && payload.ticks) || 1) * (slot.sensitivity || 1.0) * step);
+      } else if (event === "dialDown") {
+        await sendCommand(app, slot.pressActionID);
+        maybeSwitchApp(slot.pressActionID);
+      } else if (event === "touchTap") {
+        await sendCommand(app, slot.touchTapActionID);
+        maybeSwitchApp(slot.touchTapActionID);
+      }
+      setTimeout(refreshAllTitles, 60);
+    }
+  };
+}
+</script></body></html>

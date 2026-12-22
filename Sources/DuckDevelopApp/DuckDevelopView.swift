@@ -145,6 +145,9 @@ struct DuckDevelopView: View {
         .sheet(isPresented: $model.showExtensionsSheet) {
             ExtensionsSheetView()
         }
+        .sheet(isPresented: $model.showStreamDeckSheet) {
+            StreamDeckSettingsSheet(bridge: model.streamDeck)
+        }
         .onAppear {
             // Stop dragging/pinching inside the canvas from moving the entire window
             // and center macOS traffic lights inside the 52pt toolbar like DuckSort
@@ -237,6 +240,48 @@ struct DuckDevelopView: View {
                             model.selectNextPhoto()
                             return nil
                         }
+                        return event
+                    case 35: // P — Pick Flag
+                        if model.pairedSource != nil {
+                            model.setFlag(.picked)
+                            return nil
+                        }
+                        return event
+                    case 7: // X — Reject Flag
+                        if model.pairedSource != nil {
+                            model.setFlag(.rejected)
+                            return nil
+                        }
+                        return event
+                    case 32: // U — Unflag
+                        if model.pairedSource != nil {
+                            model.setFlag(.none)
+                            return nil
+                        }
+                        return event
+                    case 5: // G — Reveal in DuckSort
+                        if model.pairedSource != nil {
+                            model.revealInDuckSort()
+                            return nil
+                        }
+                        return event
+                    case 29: // 0 — Clear rating
+                        if model.pairedSource != nil { model.setRating(0); return nil }
+                        return event
+                    case 18: // 1
+                        if model.pairedSource != nil { model.setRating(1); return nil }
+                        return event
+                    case 19: // 2
+                        if model.pairedSource != nil { model.setRating(2); return nil }
+                        return event
+                    case 20: // 3
+                        if model.pairedSource != nil { model.setRating(3); return nil }
+                        return event
+                    case 21: // 4
+                        if model.pairedSource != nil { model.setRating(4); return nil }
+                        return event
+                    case 23: // 5
+                        if model.pairedSource != nil { model.setRating(5); return nil }
                         return event
                     default:
                         return event

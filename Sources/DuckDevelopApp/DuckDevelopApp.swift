@@ -126,6 +126,14 @@ struct DuckDevelopApp: App {
 
                 Divider()
 
+                Button("Reveal in DuckSort") {
+                    model.revealInDuckSort()
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(model.pairedSource == nil)
+
+                Divider()
+
                 Button("Toggle Pick Flag") {
                     model.setFlag(.picked)
                 }
@@ -161,6 +169,10 @@ struct DuckDevelopApp: App {
 
                 Button("Plugins…") {
                     model.showExtensionsSheet = true
+                }
+
+                Button("Stream Deck+…") {
+                    model.showStreamDeckSheet = true
                 }
             }
         }

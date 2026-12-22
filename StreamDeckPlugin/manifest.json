@@ -1,0 +1,39 @@
+{
+  "Name": "DuckSort & DuckDevelop",
+  "Description": "Live Stream Deck+ control for DuckSort (127.0.0.1:47123) and DuckDevelop (127.0.0.1:47124). Auto-switches with the focused window.",
+  "Author": "Duckwithkeys",
+  "Version": "0.2.0",
+  "SDKVersion": 2,
+  "CodePath": "index.html",
+  "Category": "DuckSort & DuckDevelop",
+  "CategoryIcon": "images/category",
+  "Icon": "images/plugin",
+  "OS": [{ "Platform": "mac", "MinimumVersion": "14.0" }],
+  "Software": { "MinimumVersion": "6.5" },
+  "Actions": [
+    {
+      "UUID": "com.ducksort.streamdeck.key",
+      "Name": "Duck Key Slot",
+      "Tooltip": "Runs the configured LCD Key slot from DuckSort or DuckDevelop.",
+      "Icon": "images/key",
+      "States": [{ "Image": "images/key", "TitleAlignment": "bottom" }],
+      "Controllers": ["Keypad"]
+    },
+    {
+      "UUID": "com.ducksort.streamdeck.dial",
+      "Name": "Duck Dial / Touch Strip",
+      "Tooltip": "Maps Rotate, Dial In-Press, and Touchscreen Tap to your configured slot.",
+      "Icon": "images/dial",
+      "States": [{ "Image": "images/dial" }],
+      "Controllers": ["Encoder"],
+      "Encoder": {
+        "layout": "$B1",
+        "TriggerDescription": {
+          "Rotate": "Adjust parameter or scrub",
+          "Push": "Dial in-press action",
+          "Touch": "Touchscreen tap action"
+        }
+      }
+    }
+  ]
+}
