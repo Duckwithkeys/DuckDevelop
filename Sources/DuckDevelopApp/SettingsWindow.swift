@@ -242,7 +242,7 @@ private struct SettingsExportPane: View {
                 if model.exportFormat == .jpeg || model.exportFormat == .jxl {
                     LabeledContent("Quality") {
                         HStack(spacing: 10) {
-                            Slider(value: $model.exportQuality, in: 40...100, step: 1)
+                            Slider(value: $model.exportQuality, in: 40...100)
                                 .frame(width: 220)
                             Text("\(Int(model.exportQuality.rounded()))%")
                                 .monospacedDigit()

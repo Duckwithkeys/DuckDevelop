@@ -1102,7 +1102,7 @@ struct ExportOptionsSheet: View {
                         Text("\(Int(model.exportQuality))%")
                             .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     }
-                    Slider(value: $model.exportQuality, in: 50...100, step: 1)
+                    Slider(value: $model.exportQuality, in: 50...100)
                 }
                 .padding(14)
                 .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
