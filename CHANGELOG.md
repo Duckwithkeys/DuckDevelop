@@ -2,6 +2,13 @@
 
 All notable changes to **DuckDevelop** are documented in this file.
 
+## [0.1.5] — 2026-12-21
+
+- **Native macOS Settings Window (`⌘,`)** — added a tabbed `.preference` `NSToolbar` Settings window matching DuckSort's exact Liquid Glass layout and grouped `Form` panes (**General**, **Export**, **AI Models**, **Shortcuts**, **Plugins**, **About**).
+- **Liquid Glass Enabled** — stamped binary `LC_BUILD_VERSION` to `sdk 27.3` (while keeping `minos 15.0` compatibility) so macOS renders native Liquid Glass toolbars and selected-tab pills.
+- **Crop Defaults & Culling Hotkeys** — crop ratio now defaults to `Original` and resets per photo; added `P` (Pick), `X` (Reject), `U` (Unflag), `0–5` (Stars), and `G` / `⇧⌘R` (Reveal in DuckSort) with live XMP sync.
+- **Export Polish** — removed PNG export option (keeping **JPEG**, **TIFF (16-bit)**, and **JPEG XL**) and removed tick-mark dots from the Quality sliders.
+
 ## [0.1.4] — 2026-12-21
 
 - **Rigidly Locked Crop Aspect Ratios** — selecting a fixed ratio (e.g. `3:2`, `16:9`, `1:1`, `4:5`) now locks every corner and edge drag strictly to that exact ratio (keeping the opposite corner/edge anchored) and snaps `draftCrop` immediately when switching ratios.
