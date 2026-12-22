@@ -88,7 +88,6 @@ enum CropOverlayType: String, CaseIterable, Identifiable {
 enum ExportFormat: String, CaseIterable, Identifiable {
     case jpeg = "JPEG"
     case tiff = "TIFF (16-bit)"
-    case png = "PNG"
     case jxl = "JPEG XL"
 
     var id: String { rawValue }
@@ -96,7 +95,6 @@ enum ExportFormat: String, CaseIterable, Identifiable {
         switch self {
         case .jpeg: return "jpg"
         case .tiff: return "tif"
-        case .png: return "png"
         case .jxl: return "jxl"
         }
     }
@@ -2705,7 +2703,6 @@ final class DuckDevelopModel: ObservableObject {
             switch format {
             case .jpeg: return .jpeg
             case .tiff: return .tiff
-            case .png: return .png
             case .jxl: return UTType("public.jpeg-xl") ?? .tiff
             }
         }()

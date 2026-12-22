@@ -1030,7 +1030,6 @@ struct ExportOptionsSheet: View {
         switch fmt {
         case .jpeg: return "Universal • Small file"
         case .tiff: return "Lossless 16-bit • Print"
-        case .png: return "Lossless 8-bit • Web"
         case .jxl: return "Next-gen • High efficiency"
         }
     }
