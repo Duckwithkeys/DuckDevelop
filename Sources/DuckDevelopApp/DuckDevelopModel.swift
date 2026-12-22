@@ -533,7 +533,7 @@ final class DuckDevelopModel: ObservableObject {
     @Published var disabledPanels: Set<String> = []
     private var panelControlSnapshots: [String: [String: Float]] = [:]
     private var panelExtSnapshots: [String: ExtendedState] = [:]
-    @Published var cropAspectRatio: CropAspectRatio = .free
+    @Published var cropAspectRatio: CropAspectRatio = .original
     @Published var cropOverlay: CropOverlayType = .ruleOfThirds
     @Published var spotModeIsClone = false
     @Published var spotRadius: Float = 0.022
@@ -1258,6 +1258,8 @@ final class DuckDevelopModel: ObservableObject {
         guard let editor, let activeURL = pairedSource?.activeURL else { return }
         beforeImage = nil
         customBeforeRecipeJSON = nil
+        cropAspectRatio = .original
+        draftCrop = nil
         isLoading = true
         statusBanner = nil
         let key = editor.ask()
@@ -1430,6 +1432,7 @@ final class DuckDevelopModel: ObservableObject {
         rating = (rating == clamped) ? 0 : clamped
         if let xmp = pairedSource?.xmpSidecarURL {
             XMPRatingFlagStore.write(rating: rating, flag: flag, to: xmp)
+            notifyDuckSortXMPUpdated(xmpURL: xmp)
         }
         recordHistory(rating == 0 ? "Cleared Star Rating" : "Rated \(rating) ★")
     }
@@ -1438,9 +1441,52 @@ final class DuckDevelopModel: ObservableObject {
         flag = (flag == newFlag) ? .none : newFlag
         if let xmp = pairedSource?.xmpSidecarURL {
             XMPRatingFlagStore.write(rating: rating, flag: flag, to: xmp)
+            notifyDuckSortXMPUpdated(xmpURL: xmp)
         }
         let label = flag == .picked ? "Picked" : (flag == .rejected ? "Rejected" : "Unflagged")
         recordHistory("Flag: \(label)")
+    }
+
+    private func notifyDuckSortXMPUpdated(xmpURL: URL) {
+        DistributedNotificationCenter.default().postNotificationName(
+            Notification.Name("com.ducksort.duckdevelop.xmpUpdated"),
+            object: nil,
+            userInfo: [
+                "xmpPath": xmpURL.path,
+                "rating": rating,
+                "pick": flag.rawValue,
+            ],
+            deliverImmediately: true
+        )
+    }
+
+    func revealInDuckSort() {
+        guard let url = pairedSource?.activeURL else { return }
+        DistributedNotificationCenter.default().postNotificationName(
+            Notification.Name("com.ducksort.duckdevelop.reveal"),
+            object: nil,
+            userInfo: ["photoPath": url.path],
+            deliverImmediately: true
+        )
+        if let running = NSWorkspace.shared.runningApplications.first(where: {
+            $0.localizedName == "DuckSort" || $0.bundleIdentifier == "com.oliver.DuckSort"
+        }) {
+            running.unhide()
+            if let appURL = running.bundleURL, appURL.pathExtension == "app" {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+            } else {
+                running.activate()
+            }
+        } else {
+            let appURL = URL(fileURLWithPath: "/Applications/DuckSort.app")
+            if FileManager.default.fileExists(atPath: appURL.path) {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+            }
+        }
     }
 
     // MARK: - Core Sliders, WB, Presets, Profiles, Curve
@@ -1724,7 +1770,7 @@ final class DuckDevelopModel: ObservableObject {
         guard let editor, let key = currentKey else { return }
         if let ext = try? editor.resetCrop(key: key) {
             extended = ext
-            cropAspectRatio = .free
+            cropAspectRatio = .original
             refreshHistoryAndState(label: "Reset Crop")
         }
     }
