@@ -101,7 +101,7 @@ struct StreamDeckConfig: Codable, Hashable, Sendable {
 
     static var defaultProfile: StreamDeckConfig {
         StreamDeckConfig(
-            isEnabled: false,
+            isEnabled: true,
             port: 47124,
             keys: [
                 "auto_enhance", "before_after", "undo", "export",
