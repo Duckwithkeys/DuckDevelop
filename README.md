@@ -2,13 +2,18 @@
 
 A **Develop-only**, native **macOS SwiftUI + Liquid Glass** RAW photo editor built as a companion to [**DuckSort**](https://github.com/Duckwithkeys/DuckSort), powered by [**RAWmakase**](https://github.com/pch/rawmakase)'s Rust + Metal + ONNX engine (`vendor/rawmakase`) via UniFFI.
 
-> **v0.1.3 — Unified Icon + Native macOS Appearance Switching!** Actively evolving — contributions, bug reports, and ideas are very welcome.
+> **v0.1.4 — Locked Crop Ratios & Polished Dock Icon!** Actively evolving — contributions, bug reports, and ideas are very welcome.
 >
 > **100% open source (MIT)** — huge thanks to the [RAWmakase](https://github.com/pch/rawmakase) team and contributors for the fast, cross-platform Rust/Metal developing engine that powers DuckDevelop.
 
 ---
 
-## What's New in v0.1.3
+## What's New in v0.1.4
+
+- **Rigidly Locked Crop Aspect Ratios** — selecting a fixed ratio (e.g. `3:2`, `16:9`, `1:1`, `4:5`) now locks every corner and edge drag strictly to that ratio and snaps the crop box immediately when switching ratios.
+- **Verified Native Dock Icon Packaging** — verified `Assets.car` + `AppIcon.icns` compilation via `actool --output-partial-info-plist` so the DuckDevelop Dock icon matches exact macOS squircle sizing and switches **Light, Dark, Clear, and Tinted** themes natively.
+
+### Earlier in v0.1.3
 
 - **Unified Companion App Icon & Native macOS Theme Switching** — updated DuckDevelop icon using the exact DuckSort duck silhouette with the color wheel dial on a vibrant yellow→orange gradient, compiled into a multi-appearance `Assets.car` (`CFBundleIconName = AppIcon`) so macOS switches **Light, Dark, Clear Light, Clear Dark, and Tinted** icons natively in the Dock, Finder, and Spotlight.
 
@@ -83,7 +88,7 @@ Most photo editors try to do everything in one heavy catalog app. DuckDevelop de
 
 ## Download
 
-Grab the latest macOS release from [GitHub Releases](https://github.com/Duckwithkeys/DuckDevelop/releases) (**`DuckDevelop-v0.1.3.dmg`** — currently **v0.1.3**).
+Grab the latest macOS release from [GitHub Releases](https://github.com/Duckwithkeys/DuckDevelop/releases) (**`DuckDevelop-v0.1.4.dmg`** — currently **v0.1.4**).
 
 - Companion app: [**DuckSort**](https://github.com/Duckwithkeys/DuckSort/releases)
 
@@ -124,7 +129,7 @@ Verified working versions:
 
 | Component | Verified Version | Notes |
 | --- | --- | --- |
-| **DuckDevelop** | `0.1.3` | Reads & writes native RAWmakase `Recipe` JSON |
+| **DuckDevelop** | `0.1.4` | Reads & writes native RAWmakase `Recipe` JSON |
 | **RAWmakase** | `0.14.0` (commit `f3baa37fb`) | Base `schema: 11` (newest supported: `19`) |
 | **DuckSort** | `2.1.3` | Companion culling, XMP tagging & routed export |
 

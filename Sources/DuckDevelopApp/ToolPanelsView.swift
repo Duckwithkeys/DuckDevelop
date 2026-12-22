@@ -137,6 +137,7 @@ struct CropPanelView: View {
         let h: Float = normRatio >= 1 ? Float(1.0 / normRatio) : 1.0
         let l = (1.0 - w) / 2.0
         let t = (1.0 - h) / 2.0
+        model.draftCrop = (l: l, t: t, r: l + w, b: t + h)
         model.setCrop(left: l, top: t, right: l + w, bottom: t + h, held: false)
     }
 }
