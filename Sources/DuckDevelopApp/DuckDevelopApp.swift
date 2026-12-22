@@ -170,10 +170,6 @@ struct DuckDevelopApp: App {
                 Button("Plugins…") {
                     model.showExtensionsSheet = true
                 }
-
-                Button("Stream Deck+…") {
-                    model.showStreamDeckSheet = true
-                }
             }
         }
     }

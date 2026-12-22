@@ -525,8 +525,6 @@ final class DuckDevelopModel: ObservableObject {
     @Published var customBeforeRecipeJSON: String?
     @Published var showMergeSheet = false
     @Published var showExtensionsSheet = false
-    @Published var showStreamDeckSheet = false
-    lazy var streamDeck = StreamDeckBridge(model: self)
     @Published var mergeMode: Int = 0
     @Published var isMerging = false
     @Published var mergeStageText: String = ""
@@ -572,9 +570,6 @@ final class DuckDevelopModel: ObservableObject {
         setupEngine()
         loadInitialCLIArguments()
         registerDuckSortCommandListener()
-        Task { @MainActor [weak self] in
-            _ = self?.streamDeck
-        }
     }
 
     private func registerDuckSortCommandListener() {
