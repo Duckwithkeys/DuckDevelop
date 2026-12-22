@@ -572,6 +572,9 @@ final class DuckDevelopModel: ObservableObject {
         setupEngine()
         loadInitialCLIArguments()
         registerDuckSortCommandListener()
+        Task { @MainActor [weak self] in
+            _ = self?.streamDeck
+        }
     }
 
     private func registerDuckSortCommandListener() {
