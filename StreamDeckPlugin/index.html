@@ -1,6 +1,7 @@
 <!DOCTYPE html><html><head><meta charset="utf-8"><title>DuckSort &amp; DuckDevelop</title></head><body><script>
 const PORTS = { ducksort: 47123, duckdevelop: 47124 };
 let ws = null;
+let forcedApp = null; // { app: "ducksort"|"duckdevelop", until: timestampMs }
 const contexts = new Map();
 const imageCache = new Map();
 async function safeFetchJSON(url, opts) { try { const r = await fetch(url, opts); return r.ok ? await r.json() : null; } catch (_) { return null; } }
@@ -9,6 +10,12 @@ async function detectActiveAppAndState() {
     safeFetchJSON(`http://127.0.0.1:${PORTS.duckdevelop}/state`),
     safeFetchJSON(`http://127.0.0.1:${PORTS.ducksort}/state`),
   ]);
+  if (forcedApp && Date.now() < forcedApp.until) {
+    const targetState = forcedApp.app === "duckdevelop" ? dd : ds;
+    if (targetState) return { app: forcedApp.app, state: targetState };
+  } else {
+    forcedApp = null;
+  }
   if (ds && !dd) return { app: "ducksort", state: ds };
   if (dd && !ds) return { app: "duckdevelop", state: dd };
   if (!ds && !dd) return { app: "ducksort", state: null };
@@ -120,19 +127,30 @@ function connectElgatoStreamDeckSocket(inPort, inPluginUUID, inRegisterEvent) {
   ws = new WebSocket(`ws://127.0.0.1:${inPort}`);
   ws.onopen = () => {
     ws.send(JSON.stringify({ event: inRegisterEvent, uuid: inPluginUUID }));
-    setInterval(refreshAllTitles, 500);
+    setInterval(refreshAllTitles, 200);
   };
   ws.onmessage = async (evt) => {
     let msg; try { msg = JSON.parse(evt.data); } catch (_) { return; }
     const { event, action, context, payload } = msg;
     if (event === "willAppear") { contexts.set(context, { action, coordinates: payload && payload.coordinates, lastIcon: null }); refreshAllTitles(); return; }
     if (event === "willDisappear") { contexts.delete(context); return; }
+    const maybeSwitchApp = (id) => {
+      if (id === "open_duckdevelop" || id === "open_flagged_duckdevelop") {
+        forcedApp = { app: "duckdevelop", until: Date.now() + 2500 };
+      } else if (id === "reveal_ducksort") {
+        forcedApp = { app: "ducksort", until: Date.now() + 2500 };
+      }
+    };
     if (event === "keyDown") {
       const { app } = await detectActiveAppAndState();
       const { profile } = await fetchProfileAndCatalog(app);
       if (!profile) return;
       const actionID = profile.keys && profile.keys[keyIndexFromCoords(payload && payload.coordinates) % 8];
-      if (actionID && actionID !== "none") { await sendCommand(app, actionID); setTimeout(refreshAllTitles, 80); }
+      if (actionID && actionID !== "none") {
+        await sendCommand(app, actionID);
+        maybeSwitchApp(actionID);
+        setTimeout(refreshAllTitles, 60);
+      }
       return;
     }
     if (event === "dialRotate" || event === "dialDown" || event === "touchTap") {
@@ -147,10 +165,12 @@ function connectElgatoStreamDeckSocket(inPort, inPluginUUID, inRegisterEvent) {
         await sendCommand(app, slot.rotateActionID, ((payload && payload.ticks) || 1) * (slot.sensitivity || 1.0) * step);
       } else if (event === "dialDown") {
         await sendCommand(app, slot.pressActionID);
+        maybeSwitchApp(slot.pressActionID);
       } else if (event === "touchTap") {
         await sendCommand(app, slot.touchTapActionID);
+        maybeSwitchApp(slot.touchTapActionID);
       }
-      setTimeout(refreshAllTitles, 80);
+      setTimeout(refreshAllTitles, 60);
     }
   };
 }
