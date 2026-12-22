@@ -1,0 +1,42 @@
+{
+  "Name": "DuckSort & DuckDevelop",
+  "Description": "Native Stream Deck+ control for DuckSort (127.0.0.1:47123) and DuckDevelop (127.0.0.1:47124). Auto-populates LCD keys, rotary dials, dial in-presses, and touchscreen strip taps from your app settings.",
+  "Author": "Duckwithkeys",
+  "Version": "0.1.0",
+  "SDKVersion": 2,
+  "CodePath": "plugin.js",
+  "Category": "Photography",
+  "OS": [
+    {
+      "Platform": "mac",
+      "MinimumVersion": "15.0"
+    }
+  ],
+  "Software": {
+    "MinimumVersion": "6.5"
+  },
+  "Actions": [
+    {
+      "UUID": "com.ducksort.streamdeck.key",
+      "Name": "Duck Key Action",
+      "Tooltip": "Triggers any configured DuckSort or DuckDevelop LCD key slot.",
+      "States": [{}],
+      "Controllers": ["Keypad"]
+    },
+    {
+      "UUID": "com.ducksort.streamdeck.dial",
+      "Name": "Duck Dial / Touch Strip",
+      "Tooltip": "Maps rotary turn, dial in-press, and touchscreen tap directly to your Stream Deck+ slot.",
+      "States": [{}],
+      "Controllers": ["Encoder"],
+      "Encoder": {
+        "layout": "$B1",
+        "TriggerDescription": {
+          "Rotate": "Adjust parameter or scrub",
+          "Push": "Dial in-press action",
+          "Touch": "Touchscreen tap action"
+        }
+      }
+    }
+  ]
+}

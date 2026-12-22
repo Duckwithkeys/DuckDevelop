@@ -145,6 +145,9 @@ struct DuckDevelopView: View {
         .sheet(isPresented: $model.showExtensionsSheet) {
             ExtensionsSheetView()
         }
+        .sheet(isPresented: $model.showStreamDeckSheet) {
+            StreamDeckSettingsSheet(bridge: model.streamDeck)
+        }
         .onAppear {
             // Stop dragging/pinching inside the canvas from moving the entire window
             // and center macOS traffic lights inside the 52pt toolbar like DuckSort
