@@ -143,10 +143,21 @@ final class StreamDeckBridge: ObservableObject {
 
     private var listener: NWListener?
     private weak var model: DuckDevelopModel?
+    private var lastFocusedAt: TimeInterval = Date().timeIntervalSince1970
+    private var focusObserver: NSObjectProtocol?
 
     init(model: DuckDevelopModel) {
         self.model = model
         self.config = StreamDeckConfig.load()
+        self.focusObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.lastFocusedAt = Date().timeIntervalSince1970
+            }
+        }
         if config.isEnabled {
             start()
         }
@@ -249,6 +260,8 @@ final class StreamDeckBridge: ObservableObject {
         if method == "GET", path == "/state" {
             let state: [String: Any] = [
                 "app": "DuckDevelop",
+                "isActive": NSApp.isActive,
+                "lastFocusedAt": lastFocusedAt,
                 "photo": model?.pairedSource?.baseName ?? "",
                 "rating": model?.rating ?? 0,
                 "flag": model?.flag.rawValue ?? 0,
