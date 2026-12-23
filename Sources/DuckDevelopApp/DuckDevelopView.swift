@@ -21,6 +21,7 @@ struct DuckDevelopView: View {
     @State private var scrollMonitor: Any?
     @State private var keyMonitor: Any?
     @State private var magnifyMonitor: Any?
+    @State private var canvasSizeBox = CanvasSizeBox()
     @State private var isFullScreen = false
     @State private var hoveredStar: Int? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -169,10 +170,9 @@ struct DuckDevelopView: View {
                     if event.locationInWindow.x >= win.contentLayoutRect.width - inspectorWidth {
                         return event
                     }
-                    // Smooth incremental zoom (never swaps view identity or jiggles!)
+                    // Smooth incremental zoom anchored at the cursor position
                     let next = min(16.0, max(0.5, model.zoomScale * (1.0 + event.magnification)))
-                    model.zoomScale = next
-                    if next <= 1.01 { model.panOffset = .zero }
+                    applyZoomAroundCursor(next: next, event: event, window: win)
                     return nil
                 }
             }
@@ -189,13 +189,12 @@ struct DuckDevelopView: View {
                 if model.filmstrip.count > 1 && event.locationInWindow.y <= 96 {
                     return event
                 }
-                // Normal mouse wheel (non-precise deltas) zooms smoothly from any zoom level
+                // Normal mouse wheel (non-precise deltas) zooms smoothly around the cursor
                 if !event.hasPreciseScrollingDeltas {
                     guard abs(event.scrollingDeltaY) > 0.01 else { return nil }
                     let factor = pow(1.12, event.scrollingDeltaY)
                     let next = min(16.0, max(0.5, model.zoomScale * factor))
-                    model.zoomScale = next
-                    if next <= 1.01 { model.panOffset = .zero }
+                    applyZoomAroundCursor(next: next, event: event, window: win)
                     return nil
                 }
                 // Trackpad two-finger scroll pans when zoomed in
@@ -619,6 +618,7 @@ struct DuckDevelopView: View {
             let availWidth = max(1, geo.size.width)
             let bottomInset: CGFloat = model.filmstrip.count > 1 ? 96 : 16
             let availRect = CGRect(x: 0, y: 8, width: availWidth, height: max(1, geo.size.height - bottomInset))
+            let _ = { canvasSizeBox.size = geo.size }()
 
             ZStack(alignment: .topLeading) {
                 if let img = model.previewImage {
@@ -809,6 +809,38 @@ struct DuckDevelopView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
         }
+    }
+
+    private func applyZoomAroundCursor(next: CGFloat, event: NSEvent, window: NSWindow) {
+        let oldZoom = model.zoomScale
+        guard oldZoom > 0, next != oldZoom else { return }
+        if next <= 1.01 {
+            model.zoomScale = next
+            model.panOffset = .zero
+            return
+        }
+        let contentH = window.contentLayoutRect.height
+        let inspectorWidth: CGFloat = model.showInspector ? 341 : 0
+        let canvasW = canvasSizeBox.size.width > 0 ? canvasSizeBox.size.width : max(1, window.contentLayoutRect.width - inspectorWidth)
+        let canvasH = canvasSizeBox.size.height > 0 ? canvasSizeBox.size.height : contentH
+        let bottomInset: CGFloat = model.filmstrip.count > 1 ? 96 : 16
+        let availH = max(1, canvasH - bottomInset)
+        let canvasTopY = contentH - canvasH
+        let centerX = canvasW / 2
+        let centerYFromTop = canvasTopY + 8 + availH / 2
+
+        let cursorX = event.locationInWindow.x
+        let cursorYFromTop = contentH - event.locationInWindow.y
+        let dx = cursorX - centerX
+        let dy = cursorYFromTop - centerYFromTop
+
+        let ratio = next / oldZoom
+        let oldPan = model.panOffset
+        model.zoomScale = next
+        model.panOffset = CGSize(
+            width: dx - (dx - oldPan.width) * ratio,
+            height: dy - (dy - oldPan.height) * ratio
+        )
     }
 
     private func fittedRect(for imageSize: NSSize, inside bounds: CGRect, zoom: CGFloat, pan: CGSize) -> CGRect {
@@ -1562,4 +1594,8 @@ struct DuckSortFlagButtonStyle: ButtonStyle {
             .contentShape(Capsule())
             .onHover { isHovered = $0 }
     }
+}
+
+private final class CanvasSizeBox {
+    var size: CGSize = .zero
 }
