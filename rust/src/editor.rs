@@ -144,6 +144,19 @@ pub struct CurvePoint {
     pub y: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct MaskPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct MaskOverlay {
+    pub width: u32,
+    pub height: u32,
+    pub alpha: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct Curve {
     pub points: Vec<CurvePoint>,
@@ -539,23 +552,65 @@ impl Editor {
     // MARK: - Extended Develop State (Crop, HSL, Grading, Lens, Retouch, Red-Eye, Masks)
 
     pub fn extended_state(&self, key: u64) -> Result<ExtendedState> {
+        self.read(key, |c| extract_extended(c.session().recipe()))?
+    }
+
+    pub fn mask_overlay_weights(
+        &self,
+        key: u64,
+        mask_index: u32,
+        max_edge: u32,
+    ) -> Result<Option<MaskOverlay>> {
         self.read(key, |c| {
-            let recipe = c.session().recipe();
-            let mut ext = extract_extended(recipe)?;
-            if !ext.masks.is_empty() {
-                let image = c.image();
-                for m in &mut ext.masks {
-                    if let Some((pw, ph, alpha)) =
-                        image.mask_overlay_weights(recipe, m.index as usize, 480)
-                    {
-                        m.preview_w = pw;
-                        m.preview_h = ph;
-                        m.preview_alpha = alpha;
-                    }
-                }
+            let edge = if max_edge == 0 {
+                0
+            } else {
+                max_edge.clamp(64, 2048)
+            };
+            match c
+                .image()
+                .mask_overlay_weights(c.session().recipe(), mask_index as usize, edge)?
+            {
+                Some((width, height, alpha)) => Ok(Some(MaskOverlay {
+                    width,
+                    height,
+                    alpha,
+                })),
+                None => Ok(None),
             }
-            Ok(ext)
         })?
+    }
+
+    pub fn mask_view_to_image(&self, key: u64, u: f32, v: f32) -> Result<MaskPoint> {
+        self.read(key, |c| {
+            let [x, y] = c.image().view_to_image(c.session().recipe(), u, v);
+            MaskPoint { x, y }
+        })
+    }
+
+    pub fn mask_image_to_view(&self, key: u64, x: f32, y: f32) -> Result<MaskPoint> {
+        self.read(key, |c| {
+            let [u, v] = c.image().image_to_view(c.session().recipe(), x, y);
+            MaskPoint { x: u, y: v }
+        })
+    }
+
+    pub fn mask_view_radius(&self, key: u64, x: f32, y: f32, radius: f32) -> Result<MaskPoint> {
+        self.read(key, |c| {
+            let [rx, ry] = c.image().view_radius(c.session().recipe(), x, y, radius);
+            MaskPoint { x: rx, y: ry }
+        })
+    }
+
+    pub fn mask_view_points_to_image(&self, key: u64, points_uv: Vec<f32>) -> Result<Vec<f32>> {
+        self.read(key, |c| {
+            c.image()
+                .view_points_to_image(c.session().recipe(), &points_uv)
+        })
+    }
+
+    pub fn mask_image_aspect(&self, key: u64) -> Result<f32> {
+        self.read(key, |c| c.image().image_aspect())
     }
 
     pub fn apply_wb_preset(&self, key: u64, preset: String) -> Result<EditorState> {
@@ -1255,7 +1310,39 @@ impl Editor {
         self.edit(key, held, |_photo, recipe| {
             mutate_full(recipe, |full| {
                 if let Some(m) = full.masks.get_mut(index as usize) {
-                    m.adjust = adjust.into();
+                    extended::apply_mask_local_adjust(&mut m.adjust, adjust);
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn rename_mask(&self, key: u64, index: u32, name: String) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m) = full.masks.get_mut(index as usize) {
+                    m.name = name;
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn set_component_invert(
+        &self,
+        key: u64,
+        mask_index: u32,
+        comp_index: u32,
+        invert: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                    if let Some(c) = m.components.get_mut(comp_index as usize) {
+                        c.invert = invert;
+                    }
                 }
                 Ok(())
             })
@@ -1314,12 +1401,13 @@ impl Editor {
         x1: f32,
         y1: f32,
         feather: f32,
+        angle: f32,
         held: bool,
     ) -> Result<ExtendedState> {
         self.edit(key, held, |_photo, recipe| {
             mutate_full(recipe, |full| {
                 if let Some(m) = full.masks.get_mut(index as usize) {
-                    extended::update_mask_geometry(m, x0, y0, x1, y1, feather);
+                    extended::update_mask_geometry(m, x0, y0, x1, y1, feather, angle);
                 }
                 Ok(())
             })
@@ -1334,9 +1422,14 @@ impl Editor {
         points_xy: Vec<f32>,
         radius: f32,
         feather: f32,
+        flow: f32,
+        density: f32,
         erase: bool,
+        auto_mask: bool,
     ) -> Result<ExtendedState> {
-        self.add_component_brush_stroke(key, index, None, points_xy, radius, feather, erase)
+        self.add_component_brush_stroke(
+            key, index, None, points_xy, radius, feather, flow, density, erase, auto_mask,
+        )
     }
 
     pub fn add_component_brush_stroke(
@@ -1347,7 +1440,10 @@ impl Editor {
         points_xy: Vec<f32>,
         radius: f32,
         feather: f32,
+        flow: f32,
+        density: f32,
         erase: bool,
+        auto_mask: bool,
     ) -> Result<ExtendedState> {
         self.edit(key, false, |_photo, recipe| {
             mutate_full(recipe, |full| {
@@ -1358,7 +1454,10 @@ impl Editor {
                         &points_xy,
                         radius,
                         feather,
+                        flow,
+                        density,
                         erase,
+                        auto_mask,
                     );
                 }
                 Ok(())
@@ -1436,12 +1535,22 @@ impl Editor {
         x1: f32,
         y1: f32,
         feather: f32,
+        angle: f32,
         held: bool,
     ) -> Result<ExtendedState> {
         self.edit(key, held, |_photo, recipe| {
             mutate_full(recipe, |full| {
                 if let Some(m) = full.masks.get_mut(mask_index as usize) {
-                    extended::update_component_geometry(m, comp_index as usize, x0, y0, x1, y1, feather);
+                    extended::update_component_geometry(
+                        m,
+                        comp_index as usize,
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        feather,
+                        angle,
+                    );
                 }
                 Ok(())
             })

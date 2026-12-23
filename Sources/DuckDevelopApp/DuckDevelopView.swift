@@ -20,6 +20,7 @@ struct DuckDevelopView: View {
     @State private var panStartOffset: CGSize?
     @State private var scrollMonitor: Any?
     @State private var keyMonitor: Any?
+    @State private var keyUpMonitor: Any?
     @State private var magnifyMonitor: Any?
     @State private var canvasSizeBox = CanvasSizeBox()
     @State private var isFullScreen = false
@@ -213,6 +214,47 @@ struct DuckDevelopView: View {
                     let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
                     guard mods.isEmpty else { return event }
                     switch event.keyCode {
+                    case 53: // Escape — cancel active pickers
+                        if model.isColorRangePickerActive
+                            || model.isWBEyedropperActive
+                            || model.isPointColorPickerActive
+                            || model.isMixerTATActive {
+                            model.isColorRangePickerActive = false
+                            model.isWBEyedropperActive = false
+                            model.isPointColorPickerActive = false
+                            model.isMixerTATActive = false
+                            return nil
+                        }
+                        return event
+                    case 49: // Space — hold to pan on Masks tab when zoomed in
+                        if model.pairedSource != nil
+                            && model.showInspector
+                            && model.activeTab == .masks
+                            && model.zoomScale > 1.01 {
+                            if !model.isSpacePanning {
+                                model.isSpacePanning = true
+                            }
+                            return nil
+                        }
+                        return event
+                    case 31: // O — Toggle Mask Overlay
+                        if model.pairedSource != nil && model.activeTab == .masks {
+                            model.showMaskOverlay.toggle()
+                            return nil
+                        }
+                        return event
+                    case 33: // [ — Shrink Mask Brush Radius
+                        if model.pairedSource != nil && model.activeTab == .masks {
+                            model.maskBrushRadius = max(0.008, model.maskBrushRadius * 0.85)
+                            return nil
+                        }
+                        return event
+                    case 30: // ] — Grow Mask Brush Radius
+                        if model.pairedSource != nil && model.activeTab == .masks {
+                            model.maskBrushRadius = min(0.2, model.maskBrushRadius / 0.85)
+                            return nil
+                        }
+                        return event
                     case 36: // Return
                         if model.activeTab == .crop {
                             model.commitCropAndReturn()
@@ -284,8 +326,18 @@ struct DuckDevelopView: View {
                     }
                 }
             }
+            if keyUpMonitor == nil {
+                keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { event in
+                    if event.keyCode == 49 && model.isSpacePanning {
+                        model.isSpacePanning = false
+                        return nil
+                    }
+                    return event
+                }
+            }
         }
         .onDisappear {
+            model.isSpacePanning = false
             if let monitor = scrollMonitor {
                 NSEvent.removeMonitor(monitor)
                 scrollMonitor = nil
@@ -293,6 +345,10 @@ struct DuckDevelopView: View {
             if let monitor = keyMonitor {
                 NSEvent.removeMonitor(monitor)
                 keyMonitor = nil
+            }
+            if let monitor = keyUpMonitor {
+                NSEvent.removeMonitor(monitor)
+                keyUpMonitor = nil
             }
             if let monitor = magnifyMonitor {
                 NSEvent.removeMonitor(monitor)
@@ -781,13 +837,36 @@ struct DuckDevelopView: View {
                             .allowsHitTesting(false)
                     }
 
-                    CanvasInteractiveOverlay(model: model, imageRect: imgRect)
+                    CanvasInteractiveOverlay(model: model, viewportSize: geo.size, imageRect: imgRect)
+                        .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
                         .onChange(of: model.zoomScale) { _, _ in
                             model.updateViewportRegion(availRect: availRect, imgRect: imgRect)
                         }
                         .onChange(of: model.panOffset) { _, _ in
                             model.updateViewportRegion(availRect: availRect, imgRect: imgRect)
                         }
+
+                    // Space-drag panning overlay when zoomed in on Masks tab
+                    if model.showInspector && model.activeTab == .masks && model.isSpacePanning && model.zoomScale > 1.01 {
+                        Color.black.opacity(0.001)
+                            .contentShape(Rectangle())
+                            .frame(width: availRect.width, height: availRect.height)
+                            .position(x: availRect.midX, y: availRect.midY)
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { val in
+                                        if panStartOffset == nil { panStartOffset = model.panOffset }
+                                        let base = panStartOffset ?? .zero
+                                        model.panOffset = CGSize(
+                                            width: base.width + val.translation.width,
+                                            height: base.height + val.translation.height
+                                        )
+                                    }
+                                    .onEnded { _ in
+                                        panStartOffset = nil
+                                    }
+                            )
+                    }
 
                     // Interactive Repair / Clone painting overlay when Repair tab is active
                     // Strictly viewport-sized (geo.size) so hover, drag, cursor ring, and strokes share ONE exact coordinate space at any zoom!

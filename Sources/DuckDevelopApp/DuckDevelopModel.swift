@@ -45,6 +45,15 @@ enum PhotoFlag: Int, CaseIterable, Sendable {
     case rejected = -1
 }
 
+enum MaskOverlayStyle: String, CaseIterable, Identifiable, Sendable {
+    case ruby = "Ruby Red"
+    case green = "Green"
+    case white = "White"
+    case bw = "B&W Mask"
+
+    var id: String { rawValue }
+}
+
 enum CropAspectRatio: String, CaseIterable, Identifiable {
     case free = "Free"
     case original = "Original"
@@ -445,11 +454,23 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     // Mask overlay & brush state
-    @Published var showMaskOverlay = true
-    @Published var isEditingMaskSlider = false
+    @Published var showMaskOverlay = true {
+        didSet { refreshMaskOverlayIfNeeded() }
+    }
+    @Published var maskOverlayStyle: MaskOverlayStyle = .ruby {
+        didSet { refreshMaskOverlayIfNeeded() }
+    }
+    @Published var maskOverlayImage: NSImage?
+    @Published var isEditingMaskSlider = false {
+        didSet { refreshMaskOverlayIfNeeded() }
+    }
+    @Published var isSpacePanning = false
     @Published var selectedMaskComponentIndex: UInt32?
     @Published var maskBrushRadius: Float = 0.05
     @Published var maskBrushFeather: Float = 0.5
+    @Published var maskBrushFlow: Float = 1.0
+    @Published var maskBrushDensity: Float = 1.0
+    @Published var maskBrushAutoMask = false
     @Published var maskBrushErase = false
 
     // Photo & Render State
@@ -477,7 +498,9 @@ final class DuckDevelopModel: ObservableObject {
     private var bannerDismissTask: Task<Void, Never>?
 
     // Inspector & Navigation
-    @Published var activeTab: DevelopInspectorTab = .edits
+    @Published var activeTab: DevelopInspectorTab = .edits {
+        didSet { refreshMaskOverlayIfNeeded() }
+    }
     @Published var previousTab: DevelopInspectorTab = .edits
     @Published var draftCrop: (l: Float, t: Float, r: Float, b: Float)?
     private var preCropSnapshot: (l: Float, t: Float, r: Float, b: Float)?
@@ -507,7 +530,12 @@ final class DuckDevelopModel: ObservableObject {
     @Published var isAIDenoise = false
 
     // Extended Develop State (Crop, HSL, Grading, Lens, Retouch, Red-Eye, Masks)
-    @Published var extended: ExtendedState?
+    @Published var extended: ExtendedState? {
+        didSet {
+            maskOverlayRevision &+= 1
+            refreshMaskOverlayIfNeeded()
+        }
+    }
 
     // Tool-specific UI state
     @Published var isWBEyedropperActive = false
@@ -542,13 +570,24 @@ final class DuckDevelopModel: ObservableObject {
     @Published var redEyePupilSize: Float = 0.5
     @Published var redEyeDarken: Float = 0.5
     @Published var selectedRedEyeIndex: UInt32?
-    @Published var selectedMaskIndex: UInt32?
+    @Published var selectedMaskIndex: UInt32? {
+        didSet {
+            if selectedMaskIndex != oldValue {
+                maskOverlayImage = nil
+            }
+            refreshMaskOverlayIfNeeded()
+        }
+    }
 
     // Per-Model AI Downloads & Mask Generation
     @Published var modelPacks: [ModelPackStatus] = []
     @Published var pendingModelDownloadPrompt: String? // "subject" | "sky" | "denoise"
     @Published var isGeneratingAIMask = false
     @Published var historyEntries: [HistoryEntry] = []
+
+    private var maskOverlayRevision: UInt64 = 0
+    private var cachedMaskOverlay: (key: UInt64, maskIndex: UInt32, rev: UInt64, overlay: MaskOverlay)?
+    private var maskOverlayTask: Task<Void, Never>?
 
     private var editor: Editor?
     private let relay = FrameRelay()
@@ -1166,6 +1205,12 @@ final class DuckDevelopModel: ObservableObject {
         extended = nil
         selectedMaskIndex = nil
         selectedMaskComponentIndex = nil
+        isEditingMaskSlider = false
+        isColorRangePickerActive = false
+        isSpacePanning = false
+        cachedMaskOverlay = nil
+        maskOverlayImage = nil
+        maskOverlayTask?.cancel()
         draftCrop = nil
         preCropSnapshot = nil
         zoomScale = 1.0
@@ -1205,6 +1250,14 @@ final class DuckDevelopModel: ObservableObject {
         guard idx >= 0, idx < filmstrip.count else { return }
         let source = filmstrip[idx].source
         pairedSource = source
+        selectedMaskIndex = nil
+        selectedMaskComponentIndex = nil
+        isEditingMaskSlider = false
+        isColorRangePickerActive = false
+        isSpacePanning = false
+        cachedMaskOverlay = nil
+        maskOverlayImage = nil
+        maskOverlayTask?.cancel()
         repairStrokes.removeAll()
         repairUndoStack.removeAll()
         appliedRepairOps.removeAll()
@@ -1258,6 +1311,14 @@ final class DuckDevelopModel: ObservableObject {
         customBeforeRecipeJSON = nil
         cropAspectRatio = .original
         draftCrop = nil
+        selectedMaskIndex = nil
+        selectedMaskComponentIndex = nil
+        isEditingMaskSlider = false
+        isColorRangePickerActive = false
+        isSpacePanning = false
+        cachedMaskOverlay = nil
+        maskOverlayImage = nil
+        maskOverlayTask?.cancel()
         isLoading = true
         statusBanner = nil
         let key = editor.ask()
@@ -1290,6 +1351,7 @@ final class DuckDevelopModel: ObservableObject {
                     guard let self, self.currentKey == key else { return }
                     self.apply(state: opened.state)
                     self.extended = ext
+                    self.revalidateMaskSelection()
                     if let notice {
                         self.statusBanner = notice
                     }
@@ -1659,6 +1721,9 @@ final class DuckDevelopModel: ObservableObject {
 
     func enterTab(_ tab: DevelopInspectorTab) {
         guard tab != activeTab else { return }
+        isEditingMaskSlider = false
+        isColorRangePickerActive = false
+        isSpacePanning = false
         if activeTab == .crop {
             commitDraftCrop(switchTo: tab)
             return
@@ -1685,6 +1750,9 @@ final class DuckDevelopModel: ObservableObject {
 
     func cancelCropAndReturn() {
         guard activeTab == .crop else { return }
+        isEditingMaskSlider = false
+        isColorRangePickerActive = false
+        isSpacePanning = false
         if let prev = preCropSnapshot, let editor, let key = currentKey {
             if let ext = try? editor.setCrop(key: key, left: prev.l, top: prev.t, right: prev.r, bottom: prev.b, held: false) {
                 extended = ext
@@ -1696,6 +1764,9 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     private func commitDraftCrop(switchTo targetTab: DevelopInspectorTab) {
+        isEditingMaskSlider = false
+        isColorRangePickerActive = false
+        isSpacePanning = false
         if let box = draftCrop, let editor, let key = currentKey {
             if let ext = try? editor.setCrop(key: key, left: box.l, top: box.t, right: box.r, bottom: box.b, held: false) {
                 extended = ext
@@ -1783,9 +1854,9 @@ final class DuckDevelopModel: ObservableObject {
         }
     }
 
-    func updateMaskGeometry(index: UInt32, x0: Float, y0: Float, x1: Float, y1: Float, feather: Float, held: Bool) {
+    func updateMaskGeometry(index: UInt32, x0: Float, y0: Float, x1: Float, y1: Float, feather: Float, angle: Float = 0, held: Bool) {
         guard let editor, let key = currentKey else { return }
-        if let ext = try? editor.updateMaskGeometry(key: key, index: index, x0: x0, y0: y0, x1: x1, y1: y1, feather: feather, held: held) {
+        if let ext = try? editor.updateMaskGeometry(key: key, index: index, x0: x0, y0: y0, x1: x1, y1: y1, feather: feather, angle: angle, held: held) {
             extended = ext
             if !held { refreshHistoryAndState(label: "Adjusted Mask") }
         }
@@ -2009,15 +2080,201 @@ final class DuckDevelopModel: ObservableObject {
         }
     }
 
+    // MARK: - Mask ViewMapping FFI & On-Demand Overlay
+
+    func maskViewToImage(u: Float, v: Float) -> MaskPoint {
+        guard let editor, let key = currentKey else { return MaskPoint(x: u, y: v) }
+        return (try? editor.maskViewToImage(key: key, u: u, v: v)) ?? MaskPoint(x: u, y: v)
+    }
+
+    func maskImageToView(x: Float, y: Float) -> MaskPoint {
+        guard let editor, let key = currentKey else { return MaskPoint(x: x, y: y) }
+        return (try? editor.maskImageToView(key: key, x: x, y: y)) ?? MaskPoint(x: x, y: y)
+    }
+
+    func maskViewRadius(x: Float, y: Float, radius: Float) -> MaskPoint {
+        guard let editor, let key = currentKey else { return MaskPoint(x: radius, y: radius) }
+        return (try? editor.maskViewRadius(key: key, x: x, y: y, radius: radius)) ?? MaskPoint(x: radius, y: radius)
+    }
+
+    func maskViewPointsToImage(_ pointsUv: [Float]) -> [Float] {
+        guard let editor, let key = currentKey else { return pointsUv }
+        return (try? editor.maskViewPointsToImage(key: key, pointsUv: pointsUv)) ?? pointsUv
+    }
+
+    func maskImageAspect() -> Float {
+        guard let editor, let key = currentKey else { return 1.0 }
+        return (try? editor.maskImageAspect(key: key)) ?? 1.0
+    }
+
+    private func defaultViewCenteredMaskCoords(kind: String) -> (Float, Float, Float, Float) {
+        switch kind {
+        case "linear":
+            let p0 = maskViewToImage(u: 0.5, v: 0.25)
+            let p1 = maskViewToImage(u: 0.5, v: 0.75)
+            return (p0.x, p0.y, p1.x, p1.y)
+        case "radial":
+            let center = maskViewToImage(u: 0.5, v: 0.5)
+            let right = maskViewToImage(u: 0.72, v: 0.5)
+            let bottom = maskViewToImage(u: 0.5, v: 0.72)
+            let aspect = max(0.01, maskImageAspect())
+            let sx: Float = aspect >= 1 ? 1.0 : aspect
+            let sy: Float = aspect >= 1 ? (1.0 / aspect) : 1.0
+            let rx = min(0.6, max(0.04, hypot((right.x - center.x) * sx, (right.y - center.y) * sy)))
+            let ry = min(0.6, max(0.04, hypot((bottom.x - center.x) * sx, (bottom.y - center.y) * sy)))
+            return (center.x, center.y, rx, ry)
+        case "luminance":
+            return (0.5, 0.0, 1.0, 1.0)
+        default:
+            return (0.5, 0.5, 0.5, 0.5)
+        }
+    }
+
+    func refreshMaskOverlayIfNeeded() {
+        guard activeTab == .masks,
+              showMaskOverlay,
+              !isEditingMaskSlider,
+              let editor,
+              let key = currentKey,
+              let maskIdx = selectedMaskIndex,
+              let mask = extended?.masks.first(where: { $0.index == maskIdx }),
+              !mask.hidden else {
+            maskOverlayTask?.cancel()
+            if maskOverlayImage != nil { maskOverlayImage = nil }
+            return
+        }
+
+        let rev = maskOverlayRevision
+        let style = maskOverlayStyle
+
+        if let cached = cachedMaskOverlay,
+           cached.key == key,
+           cached.maskIndex == maskIdx,
+           cached.rev == rev {
+            maskOverlayImage = Self.makeMaskOverlayImage(
+                alpha: cached.overlay.alpha,
+                width: Int(cached.overlay.width),
+                height: Int(cached.overlay.height),
+                style: style
+            )
+            return
+        }
+
+        maskOverlayTask?.cancel()
+        maskOverlayTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let overlay = try? editor.maskOverlayWeights(key: key, maskIndex: maskIdx, maxEdge: 960) else {
+                await MainActor.run { [weak self] in
+                    guard let self, self.currentKey == key, self.selectedMaskIndex == maskIdx, self.maskOverlayRevision == rev else { return }
+                    self.maskOverlayImage = nil
+                }
+                return
+            }
+            if Task.isCancelled { return }
+            let img = Self.makeMaskOverlayImage(
+                alpha: overlay.alpha,
+                width: Int(overlay.width),
+                height: Int(overlay.height),
+                style: style
+            )
+            await MainActor.run { [weak self] in
+                guard let self,
+                      self.currentKey == key,
+                      self.selectedMaskIndex == maskIdx,
+                      self.maskOverlayRevision == rev else { return }
+                self.cachedMaskOverlay = (key: key, maskIndex: maskIdx, rev: rev, overlay: overlay)
+                if self.activeTab == .masks && self.showMaskOverlay && !self.isEditingMaskSlider {
+                    if self.maskOverlayStyle == style {
+                        self.maskOverlayImage = img
+                    } else {
+                        self.maskOverlayImage = Self.makeMaskOverlayImage(
+                            alpha: overlay.alpha,
+                            width: Int(overlay.width),
+                            height: Int(overlay.height),
+                            style: self.maskOverlayStyle
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated static func makeMaskOverlayImage(alpha: Data, width: Int, height: Int, style: MaskOverlayStyle) -> NSImage? {
+        guard width > 0, height > 0, alpha.count >= width * height else { return nil }
+        var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        alpha.withUnsafeBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            switch style {
+            case .ruby:
+                for i in 0..<(width * height) {
+                    let rawA = Int(ptr[i])
+                    guard rawA > 0 else { continue }
+                    // Ruby Red: rgb(235, 38, 48) at 55% peak alpha (140/255)
+                    let a = (rawA * 140) / 255
+                    rgba[i * 4] = UInt8((a * 235) / 255)
+                    rgba[i * 4 + 1] = UInt8((a * 38) / 255)
+                    rgba[i * 4 + 2] = UInt8((a * 48) / 255)
+                    rgba[i * 4 + 3] = UInt8(a)
+                }
+            case .green:
+                for i in 0..<(width * height) {
+                    let rawA = Int(ptr[i])
+                    guard rawA > 0 else { continue }
+                    let a = (rawA * 140) / 255
+                    rgba[i * 4] = UInt8((a * 38) / 255)
+                    rgba[i * 4 + 1] = UInt8((a * 214) / 255)
+                    rgba[i * 4 + 2] = UInt8((a * 96) / 255)
+                    rgba[i * 4 + 3] = UInt8(a)
+                }
+            case .white:
+                for i in 0..<(width * height) {
+                    let rawA = Int(ptr[i])
+                    guard rawA > 0 else { continue }
+                    let a = (rawA * 166) / 255
+                    rgba[i * 4] = UInt8(a)
+                    rgba[i * 4 + 1] = UInt8(a)
+                    rgba[i * 4 + 2] = UInt8(a)
+                    rgba[i * 4 + 3] = UInt8(a)
+                }
+            case .bw:
+                for i in 0..<(width * height) {
+                    let v = ptr[i]
+                    rgba[i * 4] = v
+                    rgba[i * 4 + 1] = v
+                    rgba[i * 4 + 2] = v
+                    rgba[i * 4 + 3] = 255
+                }
+            }
+        }
+        let data = Data(rgba)
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let cg = CGImage(
+            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: width * 4, space: cs,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        ) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: width, height: height))
+    }
+
+    private func revalidateMaskSelection() {
+        let masks = extended?.masks ?? []
+        if let sel = selectedMaskIndex,
+           let mask = masks.first(where: { $0.index == sel }) {
+            if let ci = selectedMaskComponentIndex,
+               mask.components.contains(where: { $0.index == ci }) {
+                return
+            }
+            selectedMaskComponentIndex = mask.components.last?.index
+        } else {
+            selectedMaskIndex = masks.last?.index
+            selectedMaskComponentIndex = masks.last?.components.last?.index
+        }
+    }
+
     func addMaskComponent(maskIndex: UInt32, op: String, kind: String) {
         guard let editor, let key = currentKey else { return }
-        let (x0, y0, x1, y1): (Float, Float, Float, Float)
-        switch kind {
-        case "linear": (x0, y0, x1, y1) = (0.5, 0.2, 0.5, 0.7)
-        case "radial": (x0, y0, x1, y1) = (0.5, 0.5, 0.78, 0.78)
-        case "luminance": (x0, y0, x1, y1) = (0.5, 0.0, 1.0, 1.0)
-        default: (x0, y0, x1, y1) = (0.5, 0.5, 0.5, 0.5)
-        }
+        let (x0, y0, x1, y1) = defaultViewCenteredMaskCoords(kind: kind)
         if let ext = try? editor.addMaskComponent(
             key: key,
             maskIndex: maskIndex,
@@ -2043,6 +2300,10 @@ final class DuckDevelopModel: ObservableObject {
         guard let pack = modelPack(id: packId) else { return }
         if !pack.installed {
             pendingModelDownloadPrompt = packId
+            return
+        }
+        guard pack.runtimeAvailable else {
+            statusBanner = "ONNX Runtime (libonnxruntime.dylib) not found. Install RAWmakase.app or place libonnxruntime.dylib in ~/Library/Application Support/RAWmakase/runtime."
             return
         }
         guard let editor, let key = currentKey, let rgba = latestFrameRGBA else { return }
@@ -2072,11 +2333,19 @@ final class DuckDevelopModel: ObservableObject {
         }
     }
 
-    func updateComponentGeometry(maskIndex: UInt32, compIndex: UInt32, x0: Float, y0: Float, x1: Float, y1: Float, feather: Float, held: Bool) {
+    func updateComponentGeometry(maskIndex: UInt32, compIndex: UInt32, x0: Float, y0: Float, x1: Float, y1: Float, feather: Float, angle: Float = 0, held: Bool) {
         guard let editor, let key = currentKey else { return }
-        if let ext = try? editor.updateComponentGeometry(key: key, maskIndex: maskIndex, compIndex: compIndex, x0: x0, y0: y0, x1: x1, y1: y1, feather: feather, held: held) {
+        if let ext = try? editor.updateComponentGeometry(key: key, maskIndex: maskIndex, compIndex: compIndex, x0: x0, y0: y0, x1: x1, y1: y1, feather: feather, angle: angle, held: held) {
             extended = ext
             if !held { refreshHistoryAndState(label: "Adjusted Mask") }
+        }
+    }
+
+    func setComponentInvert(maskIndex: UInt32, compIndex: UInt32, invert: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.setComponentInvert(key: key, maskIndex: maskIndex, compIndex: compIndex, invert: invert) {
+            extended = ext
+            refreshHistoryAndState(label: invert ? "Inverted Mask Component" : "Uninverted Mask Component")
         }
     }
 
@@ -2084,27 +2353,28 @@ final class DuckDevelopModel: ObservableObject {
         guard let editor, let key = currentKey else { return }
         if let ext = try? editor.removeMaskComponent(key: key, maskIndex: maskIndex, compIndex: compIndex) {
             extended = ext
-            if let m = ext.masks.first(where: { $0.index == maskIndex }) {
-                selectedMaskComponentIndex = m.components.last?.index
-            }
+            revalidateMaskSelection()
             refreshHistoryAndState(label: "Removed Mask Component")
         }
     }
 
-    func addMaskBrushStroke(index: UInt32, pointsXY: [Float]) {
+    func addMaskBrushStroke(index: UInt32, compIndex: UInt32, pointsXY: [Float]) {
         guard let editor, let key = currentKey else { return }
         if let ext = try? editor.addComponentBrushStroke(
             key: key,
             maskIndex: index,
-            compIndex: selectedMaskComponentIndex,
+            compIndex: compIndex,
             pointsXy: pointsXY,
             radius: maskBrushRadius,
             feather: maskBrushFeather,
-            erase: maskBrushErase
+            flow: maskBrushFlow,
+            density: maskBrushDensity,
+            erase: maskBrushErase,
+            autoMask: maskBrushAutoMask
         ) {
             extended = ext
             showMaskOverlay = true
-            refreshHistoryAndState(label: "Painted Mask Brush")
+            refreshHistoryAndState(label: maskBrushErase ? "Erased Mask Brush" : "Painted Mask Brush")
         }
     }
 
@@ -2369,25 +2639,17 @@ final class DuckDevelopModel: ObservableObject {
     func addShapeMask(kind: String) {
         guard let editor, let key = currentKey else { return }
         let title: String
-        let (x0, y0, x1, y1): (Float, Float, Float, Float)
         switch kind {
-        case "linear":
-            title = "Linear Gradient"
-            (x0, y0, x1, y1) = (0.5, 0.15, 0.5, 0.65)
-        case "radial":
-            title = "Radial Gradient"
-            (x0, y0, x1, y1) = (0.5, 0.5, 0.8, 0.8)
-        case "luminance":
-            title = "Luminance Range"
-            (x0, y0, x1, y1) = (0.5, 0.0, 1.0, 1.0)
-        default:
-            title = "Brush Mask"
-            (x0, y0, x1, y1) = (0.5, 0.5, 0.5, 0.5)
+        case "linear": title = "Linear Gradient"
+        case "radial": title = "Radial Gradient"
+        case "luminance": title = "Luminance Range"
+        default: title = "Brush Mask"
         }
+        let (x0, y0, x1, y1) = defaultViewCenteredMaskCoords(kind: kind)
         if let ext = try? editor.addShapeMask(key: key, kind: kind, name: title, x0: x0, y0: y0, x1: x1, y1: y1, radius: maskBrushRadius, feather: maskBrushFeather) {
             extended = ext
             selectedMaskIndex = ext.masks.last?.index
-            selectedMaskComponentIndex = ext.masks.last?.components.first?.index
+            selectedMaskComponentIndex = ext.masks.last?.components.last?.index
             showMaskOverlay = true
             refreshHistoryAndState(label: "Added \(title)")
         }
@@ -2402,8 +2664,8 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     func updateMaskAdjust(index: UInt32, adjust: MaskLocalAdjust, held: Bool) {
-        // Auto-hide red ruby overlay the moment you start adjusting sliders (just like RAWmakase / Lightroom!)
-        showMaskOverlay = false
+        // Turn off the mask overlay completely once editing starts so the photo stays clear after releasing the slider.
+        if showMaskOverlay { showMaskOverlay = false }
         isEditingMaskSlider = held
         guard let editor, let key = currentKey else { return }
         if let ext = try? editor.updateMaskAdjust(key: key, index: index, adjust: adjust, held: held) {
@@ -2412,20 +2674,46 @@ final class DuckDevelopModel: ObservableObject {
         }
     }
 
+    func resetMaskAdjust(index: UInt32) {
+        guard let editor, let key = currentKey else { return }
+        let zero = MaskLocalAdjust(
+            temperature: 0, tint: 0, exposure: 0, contrast: 0,
+            highlights: 0, shadows: 0, whites: 0, blacks: 0,
+            texture: 0, clarity: 0, dehaze: 0, hue: 0,
+            saturation: 0, sharpness: 0, noise: 0
+        )
+        isEditingMaskSlider = false
+        if let mask = extended?.masks.first(where: { $0.index == index }) {
+            _ = try? editor.updateMaskMeta(key: key, index: index, hidden: mask.hidden, invert: mask.invert, amount: 1.0, held: true)
+        }
+        if let ext = try? editor.updateMaskAdjust(key: key, index: index, adjust: zero, held: false) {
+            extended = ext
+            refreshHistoryAndState(label: "Reset Mask Adjustments")
+        }
+    }
+
     func removeMask(index: UInt32) {
         guard let editor, let key = currentKey else { return }
+        isEditingMaskSlider = false
+        isColorRangePickerActive = false
         if let ext = try? editor.removeMask(key: key, index: index) {
             extended = ext
-            selectedMaskIndex = ext.masks.last?.index
+            revalidateMaskSelection()
             refreshHistoryAndState(label: "Removed Mask")
         }
     }
 
     func clearMasks() {
         guard let editor, let key = currentKey else { return }
+        isEditingMaskSlider = false
+        isColorRangePickerActive = false
+        cachedMaskOverlay = nil
+        maskOverlayImage = nil
+        maskOverlayTask?.cancel()
         if let ext = try? editor.clearMasks(key: key) {
             extended = ext
             selectedMaskIndex = nil
+            selectedMaskComponentIndex = nil
             refreshHistoryAndState(label: "Cleared All Masks")
         }
     }
@@ -2438,6 +2726,7 @@ final class DuckDevelopModel: ObservableObject {
             pendingResetSidecarDeletion = false
             apply(state: st)
             refreshExtended()
+            revalidateMaskSelection()
             recordHistory("Undo")
         }
     }
@@ -2447,6 +2736,7 @@ final class DuckDevelopModel: ObservableObject {
         if let st = try? editor.redo(key: key) {
             apply(state: st)
             refreshExtended()
+            revalidateMaskSelection()
             recordHistory("Redo")
         }
     }

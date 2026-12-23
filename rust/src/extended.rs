@@ -10,8 +10,8 @@ use rawmakase_model::model::point_color::{MAX_SWATCHES, PointColor};
 use rawmakase_model::color::hsv::rgb_to_hsv;
 use rawmakase_model::color::srgb_decode;
 use rawmakase_model::model::masks::{
-    BITMAP_SAMPLING, BitmapMask, BrushStroke, ColorSample, LocalAdjust, MaskComponent, MaskGroup,
-    MaskShape,
+    BITMAP_SAMPLING, BitmapMask, BrushStroke, ColorSample, LocalAdjust, MAX_POINTS, MAX_STROKES,
+    MaskComponent, MaskGroup, MaskShape,
 };
 use rawmakase_model::model::recipe::Recipe as FullRecipe;
 use rawmakase_model::model::red_eye::{EyeKind, EyeType, RedEyeOp};
@@ -118,6 +118,9 @@ pub struct MaskComponentItem {
     pub y0: f32,
     pub x1: f32,
     pub y1: f32,
+    pub rx: f32,
+    pub ry: f32,
+    pub angle: f32,
     pub feather: f32,
 }
 
@@ -133,6 +136,9 @@ pub struct MaskItem {
     pub y0: f32,
     pub x1: f32,
     pub y1: f32,
+    pub rx: f32,
+    pub ry: f32,
+    pub angle: f32,
     pub feather: f32,
     pub components: Vec<MaskComponentItem>,
     pub preview_alpha: Vec<u8>,
@@ -209,27 +215,47 @@ impl From<LocalAdjust> for MaskLocalAdjust {
     }
 }
 
-impl From<MaskLocalAdjust> for LocalAdjust {
-    fn from(a: MaskLocalAdjust) -> Self {
-        Self {
-            temperature: a.temperature.clamp(-1.0, 1.0),
-            tint: a.tint.clamp(-1.0, 1.0),
-            exposure: a.exposure.clamp(-4.0, 4.0),
-            contrast: a.contrast.clamp(-1.0, 1.0),
-            highlights: a.highlights.clamp(-1.0, 1.0),
-            shadows: a.shadows.clamp(-1.0, 1.0),
-            whites: a.whites.clamp(-1.0, 1.0),
-            blacks: a.blacks.clamp(-1.0, 1.0),
-            texture: a.texture.clamp(-1.0, 1.0),
-            clarity: a.clarity.clamp(-1.0, 1.0),
-            dehaze: a.dehaze.clamp(-1.0, 1.0),
-            hue: a.hue.clamp(-180.0, 180.0),
-            saturation: a.saturation.clamp(-1.0, 1.0),
-            sharpness: a.sharpness.clamp(-1.0, 1.0),
-            noise: a.noise.clamp(-1.0, 1.0),
-            color: [0.0, 0.0],
-        }
+pub fn apply_mask_local_adjust(dst: &mut LocalAdjust, a: MaskLocalAdjust) {
+    dst.temperature = a.temperature.clamp(-1.0, 1.0);
+    dst.tint = a.tint.clamp(-1.0, 1.0);
+    dst.exposure = a.exposure.clamp(-4.0, 4.0);
+    dst.contrast = a.contrast.clamp(-1.0, 1.0);
+    dst.highlights = a.highlights.clamp(-1.0, 1.0);
+    dst.shadows = a.shadows.clamp(-1.0, 1.0);
+    dst.whites = a.whites.clamp(-1.0, 1.0);
+    dst.blacks = a.blacks.clamp(-1.0, 1.0);
+    dst.texture = a.texture.clamp(-1.0, 1.0);
+    dst.clarity = a.clarity.clamp(-1.0, 1.0);
+    dst.dehaze = a.dehaze.clamp(-1.0, 1.0);
+    dst.hue = a.hue.clamp(-180.0, 180.0);
+    dst.saturation = a.saturation.clamp(-1.0, 1.0);
+    dst.sharpness = a.sharpness.clamp(-1.0, 1.0);
+    dst.noise = a.noise.clamp(-1.0, 1.0);
+    // Preserve dst.color untouched.
+}
+
+fn clamp_pos(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(-4.0, 4.0)
+    } else {
+        0.5
     }
+}
+
+fn clamp_radial_radius(v: f32) -> f32 {
+    if v.is_finite() {
+        v.abs().clamp(0.005, 4.0)
+    } else {
+        0.25
+    }
+}
+
+fn normalize_angle(deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let a = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if a == -180.0 && deg > 0.0 { 180.0 } else { a }
 }
 
 pub fn decode_full(core: &CoreRecipe) -> Result<FullRecipe> {
@@ -342,6 +368,9 @@ pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
             let mut y0 = 0.5f32;
             let mut x1 = 0.5f32;
             let mut y1 = 0.8f32;
+            let mut rx = 0.0f32;
+            let mut ry = 0.0f32;
+            let mut angle = 0.0f32;
             let mut feather = 0.5f32;
             let components: Vec<MaskComponentItem> = m
                 .components
@@ -354,7 +383,8 @@ pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
                         rawmakase_model::model::masks::MaskOp::Intersect => "Intersect",
                     }
                     .to_string();
-                    let (mut cx0, mut cy0, mut cx1, mut cy1, mut cf) = (0.5f32, 0.5f32, 0.5f32, 0.8f32, 0.5f32);
+                    let (mut cx0, mut cy0, mut cx1, mut cy1, mut crx, mut cry, mut cangle, mut cf) =
+                        (0.5f32, 0.5f32, 0.5f32, 0.8f32, 0.0f32, 0.0f32, 0.0f32, 0.5f32);
                     let ckind = match &c.shape {
                         MaskShape::Brush { .. } => "Brush",
                         MaskShape::Linear { from, to } => {
@@ -364,20 +394,33 @@ pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
                             cy1 = to[1];
                             "Linear Gradient"
                         }
-                        MaskShape::Radial { center, radii, feather: f, .. } => {
+                        MaskShape::Radial {
+                            center,
+                            radii,
+                            angle: a,
+                            feather: f,
+                        } => {
                             cx0 = center[0];
                             cy0 = center[1];
-                            cx1 = (center[0] + radii[0]).clamp(0.0, 1.0);
-                            cy1 = (center[1] + radii[1]).clamp(0.0, 1.0);
+                            cx1 = radii[0];
+                            cy1 = radii[1];
+                            crx = radii[0];
+                            cry = radii[1];
+                            cangle = *a;
                             cf = *f;
                             "Radial Gradient"
                         }
-                        MaskShape::LuminanceRange { low, high, .. } => {
+                        MaskShape::LuminanceRange { low, high, falloff } => {
                             cx0 = *low;
+                            cy0 = falloff[0];
                             cx1 = *high;
+                            cy1 = falloff[1];
                             "Luminance Range"
                         }
-                        MaskShape::ColorRange { .. } => "Color Range",
+                        MaskShape::ColorRange { amount, .. } => {
+                            cf = *amount;
+                            "Color Range"
+                        }
                         MaskShape::Bitmap(_) => "AI Mask",
                     }
                     .to_string();
@@ -386,6 +429,9 @@ pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
                         y0 = cy0;
                         x1 = cx1;
                         y1 = cy1;
+                        rx = crx;
+                        ry = cry;
+                        angle = cangle;
                         feather = cf;
                     }
                     MaskComponentItem {
@@ -397,6 +443,9 @@ pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
                         y0: cy0,
                         x1: cx1,
                         y1: cy1,
+                        rx: crx,
+                        ry: cry,
+                        angle: cangle,
                         feather: cf,
                     }
                 })
@@ -406,8 +455,6 @@ pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
                 .first()
                 .map(|c| c.kind.clone())
                 .unwrap_or_else(|| "Mask".to_string());
-            let (preview_w, preview_h, preview_alpha) =
-                rasterize_group_preview(m, r.crop, 224, 160);
 
             MaskItem {
                 index: i as u32,
@@ -424,11 +471,14 @@ pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
                 y0,
                 x1,
                 y1,
+                rx,
+                ry,
+                angle,
                 feather,
                 components,
-                preview_alpha,
-                preview_w,
-                preview_h,
+                preview_alpha: Vec::new(),
+                preview_w: 0,
+                preview_h: 0,
                 adjust: m.adjust.into(),
             }
         })
@@ -582,30 +632,20 @@ pub fn make_shape_mask_group(
     radius: f32,
     feather: f32,
 ) -> Result<MaskGroup> {
+    let _ = radius;
     let shape = match kind {
         "linear" => MaskShape::Linear {
-            from: [x0.clamp(0.0, 1.0), y0.clamp(0.0, 1.0)],
-            to: [x1.clamp(0.0, 1.0), y1.clamp(0.0, 1.0)],
+            from: [clamp_pos(x0), clamp_pos(y0)],
+            to: [clamp_pos(x1), clamp_pos(y1)],
         },
         "radial" => MaskShape::Radial {
-            center: [x0.clamp(0.0, 1.0), y0.clamp(0.0, 1.0)],
-            radii: [
-                (x1 - x0).abs().max(0.05).clamp(0.02, 0.9),
-                (y1 - y0).abs().max(0.05).clamp(0.02, 0.9),
-            ],
+            center: [clamp_pos(x0), clamp_pos(y0)],
+            radii: [clamp_radial_radius(x1), clamp_radial_radius(y1)],
             angle: 0.0,
             feather: feather.clamp(0.0, 1.0),
         },
         "brush" => MaskShape::Brush {
-            strokes: vec![BrushStroke {
-                points: Arc::from([[x0.clamp(0.0, 1.0), y0.clamp(0.0, 1.0)]]),
-                radius: radius.clamp(0.005, 0.25),
-                feather: feather.clamp(0.0, 1.0),
-                flow: 1.0,
-                density: 1.0,
-                erase: false,
-                auto_mask: false,
-            }],
+            strokes: Vec::new(),
         },
         "luminance" => MaskShape::LuminanceRange {
             low: x0.clamp(0.0, 1.0),
@@ -653,39 +693,48 @@ pub fn downsample_alpha(data: &[u8], w: u32, h: u32, max_edge: u32) -> (u32, u32
     (dw, dh, out)
 }
 
-pub fn append_brush_stroke(
-    group: &mut MaskGroup,
-    points_xy: &[f32],
-    radius: f32,
-    feather: f32,
-    erase: bool,
-) {
-    append_brush_stroke_to_component(group, None, points_xy, radius, feather, erase);
-}
-
 pub fn append_brush_stroke_to_component(
     group: &mut MaskGroup,
     comp_index: Option<usize>,
     points_xy: &[f32],
     radius: f32,
     feather: f32,
+    flow: f32,
+    density: f32,
     erase: bool,
+    auto_mask: bool,
 ) {
-    let mut pts = Vec::with_capacity(points_xy.len() / 2);
-    for chunk in points_xy.chunks_exact(2) {
-        pts.push([chunk[0].clamp(0.0, 1.0), chunk[1].clamp(0.0, 1.0)]);
+    let mut pts = Vec::with_capacity((points_xy.len() / 2).min(MAX_POINTS));
+    for chunk in points_xy.chunks_exact(2).take(MAX_POINTS) {
+        pts.push([clamp_pos(chunk[0]), clamp_pos(chunk[1])]);
     }
     if pts.is_empty() {
         return;
     }
     let stroke = BrushStroke {
         points: Arc::from(pts),
-        radius: radius.clamp(0.005, 0.25),
-        feather: feather.clamp(0.0, 1.0),
-        flow: 1.0,
-        density: 1.0,
+        radius: if radius.is_finite() {
+            radius.clamp(0.001, 0.5)
+        } else {
+            0.05
+        },
+        feather: if feather.is_finite() {
+            feather.clamp(0.0, 1.0)
+        } else {
+            0.5
+        },
+        flow: if flow.is_finite() {
+            flow.clamp(0.01, 1.0)
+        } else {
+            1.0
+        },
+        density: if density.is_finite() {
+            density.clamp(0.01, 1.0)
+        } else {
+            1.0
+        },
         erase,
-        auto_mask: false,
+        auto_mask,
     };
     let target = match comp_index {
         Some(idx) => group.components.get_mut(idx),
@@ -697,7 +746,9 @@ pub fn append_brush_stroke_to_component(
     };
     if let Some(comp) = target {
         if let MaskShape::Brush { strokes } = &mut comp.shape {
-            strokes.push(stroke);
+            if strokes.len() < MAX_STROKES {
+                strokes.push(stroke);
+            }
             return;
         }
     }
@@ -724,17 +775,15 @@ pub fn make_component(
     radius: f32,
     feather: f32,
 ) -> Result<MaskComponent> {
+    let _ = radius;
     let shape = match kind {
         "linear" => MaskShape::Linear {
-            from: [x0.clamp(0.0, 1.0), y0.clamp(0.0, 1.0)],
-            to: [x1.clamp(0.0, 1.0), y1.clamp(0.0, 1.0)],
+            from: [clamp_pos(x0), clamp_pos(y0)],
+            to: [clamp_pos(x1), clamp_pos(y1)],
         },
         "radial" => MaskShape::Radial {
-            center: [x0.clamp(0.0, 1.0), y0.clamp(0.0, 1.0)],
-            radii: [
-                (x1 - x0).abs().max(0.05).clamp(0.02, 0.9),
-                (y1 - y0).abs().max(0.05).clamp(0.02, 0.9),
-            ],
+            center: [clamp_pos(x0), clamp_pos(y0)],
+            radii: [clamp_radial_radius(x1), clamp_radial_radius(y1)],
             angle: 0.0,
             feather: feather.clamp(0.0, 1.0),
         },
@@ -747,7 +796,6 @@ pub fn make_component(
             falloff: [0.1, 0.1],
         },
         _ => {
-            let _ = radius;
             return Err(EditorError::Library {
                 kind: Kind::Invalid,
                 message: format!("Unknown mask component kind: {kind}"),
@@ -767,26 +815,23 @@ pub fn update_component_geometry(
     x1: f32,
     y1: f32,
     feather: f32,
+    angle: f32,
 ) {
     if let Some(comp) = group.components.get_mut(comp_index) {
         match &mut comp.shape {
             MaskShape::Linear { from, to } => {
-                *from = [x0.clamp(0.0, 1.0), y0.clamp(0.0, 1.0)];
-                *to = [x1.clamp(0.0, 1.0), y1.clamp(0.0, 1.0)];
+                *from = [clamp_pos(x0), clamp_pos(y0)];
+                *to = [clamp_pos(x1), clamp_pos(y1)];
             }
             MaskShape::Radial {
                 center,
                 radii,
+                angle: a,
                 feather: f,
-                ..
             } => {
-                let cx = x0.clamp(0.0, 1.0);
-                let cy = y0.clamp(0.0, 1.0);
-                *center = [cx, cy];
-                *radii = [
-                    (x1 - cx).abs().clamp(0.02, 0.9),
-                    (y1 - cy).abs().clamp(0.02, 0.9),
-                ];
+                *center = [clamp_pos(x0), clamp_pos(y0)];
+                *radii = [clamp_radial_radius(x1), clamp_radial_radius(y1)];
+                *a = normalize_angle(angle);
                 *f = feather.clamp(0.0, 1.0);
             }
             MaskShape::LuminanceRange { low, high, .. } => {
@@ -798,193 +843,6 @@ pub fn update_component_geometry(
             _ => {}
         }
     }
-}
-
-/// Rasterizes the full composited alpha preview (0..255) for a `MaskGroup` across all
-/// components (AI Bitmap, Brush strokes, Linear & Radial gradients) with Add/Subtract/Intersect.
-pub fn rasterize_group_preview(
-    group: &MaskGroup,
-    crop: [f32; 4],
-    w: u32,
-    h: u32,
-) -> (u32, u32, Vec<u8>) {
-    if group.components.is_empty() {
-        return (0, 0, Vec::new());
-    }
-    let cl = crop[0].clamp(0.0, 0.99);
-    let ct = crop[1].clamp(0.0, 0.99);
-    let cr = crop[2].clamp(cl + 0.01, 1.0);
-    let cb = crop[3].clamp(ct + 0.01, 1.0);
-    let cw = cr - cl;
-    let ch = cb - ct;
-
-    let n = (w as usize) * (h as usize);
-    let mut acc = vec![0.0f32; n];
-
-    for (ci, comp) in group.components.iter().enumerate() {
-        let mut layer = vec![0.0f32; n];
-        match &comp.shape {
-            MaskShape::Bitmap(bm) => {
-                if let Ok(bmp) = rawmakase_model::storage::mask_assets::resolve_coverage(&bm.id) {
-                    let bw = bmp.width.max(1);
-                    let bh = bmp.height.max(1);
-                    for y in 0..h {
-                        let ny = ct + ((y as f32 + 0.5) / h as f32) * ch;
-                        let sy = ((ny * bh as f32) as u32).min(bh - 1);
-                        for x in 0..w {
-                            let nx = cl + ((x as f32 + 0.5) / w as f32) * cw;
-                            let sx = ((nx * bw as f32) as u32).min(bw - 1);
-                            layer[(y * w + x) as usize] =
-                                bmp.data[(sy * bw + sx) as usize] as f32 / 255.0;
-                        }
-                    }
-                }
-            }
-            MaskShape::Linear { from, to } => {
-                let dx = to[0] - from[0];
-                let dy = to[1] - from[1];
-                let len2 = (dx * dx + dy * dy).max(1e-5);
-                for y in 0..h {
-                    let ny = ct + ((y as f32 + 0.5) / h as f32) * ch;
-                    for x in 0..w {
-                        let nx = cl + ((x as f32 + 0.5) / w as f32) * cw;
-                        let t = (((nx - from[0]) * dx + (ny - from[1]) * dy) / len2).clamp(0.0, 1.0);
-                        let smooth = 1.0 - (t * t * (3.0 - 2.0 * t));
-                        layer[(y * w + x) as usize] = smooth;
-                    }
-                }
-            }
-            MaskShape::Radial {
-                center,
-                radii,
-                feather,
-                ..
-            } => {
-                let rx = radii[0].max(0.01);
-                let ry = radii[1].max(0.01);
-                let inner = (1.0 - feather.clamp(0.0, 0.99)).max(0.01);
-                for y in 0..h {
-                    let ny = ct + ((y as f32 + 0.5) / h as f32) * ch;
-                    let dy = (ny - center[1]) / ry;
-                    for x in 0..w {
-                        let nx = cl + ((x as f32 + 0.5) / w as f32) * cw;
-                        let dx = (nx - center[0]) / rx;
-                        let d = (dx * dx + dy * dy).sqrt();
-                        let v = if d <= inner {
-                            1.0
-                        } else if d >= 1.0 {
-                            0.0
-                        } else {
-                            let t = (d - inner) / (1.0 - inner);
-                            1.0 - t * t * (3.0 - 2.0 * t)
-                        };
-                        layer[(y * w + x) as usize] = v;
-                    }
-                }
-            }
-            MaskShape::Brush { strokes } => {
-                for stroke in strokes {
-                    let r = stroke.radius.max(0.004);
-                    let inner = r * (1.0 - stroke.feather.clamp(0.0, 0.95));
-                    let pts = &stroke.points;
-                    if pts.is_empty() {
-                        continue;
-                    }
-                    let (mut min_x, mut min_y, mut max_x, mut max_y) = (1.0f32, 1.0f32, 0.0f32, 0.0f32);
-                    for p in pts.iter() {
-                        min_x = min_x.min(p[0] - r);
-                        max_x = max_x.max(p[0] + r);
-                        min_y = min_y.min(p[1] - r);
-                        max_y = max_y.max(p[1] + r);
-                    }
-                    let x0 = ((((min_x - cl) / cw).max(0.0) * w as f32) as u32).min(w);
-                    let x1 = (((((max_x - cl) / cw).min(1.0) * w as f32).ceil()) as u32).min(w);
-                    let y0 = ((((min_y - ct) / ch).max(0.0) * h as f32) as u32).min(h);
-                    let y1 = (((((max_y - ct) / ch).min(1.0) * h as f32).ceil()) as u32).min(h);
-                    for y in y0..y1 {
-                        let ny = ct + ((y as f32 + 0.5) / h as f32) * ch;
-                        for x in x0..x1 {
-                            let nx = cl + ((x as f32 + 0.5) / w as f32) * cw;
-                            let mut min_d = f32::MAX;
-                            if pts.len() == 1 {
-                                min_d = (nx - pts[0][0]).hypot(ny - pts[0][1]);
-                            } else {
-                                for seg in pts.windows(2) {
-                                    let ax = seg[0][0];
-                                    let ay = seg[0][1];
-                                    let bx = seg[1][0];
-                                    let by = seg[1][1];
-                                    let vx = bx - ax;
-                                    let vy = by - ay;
-                                    let l2 = vx * vx + vy * vy;
-                                    let t = if l2 > 1e-8 {
-                                        (((nx - ax) * vx + (ny - ay) * vy) / l2).clamp(0.0, 1.0)
-                                    } else {
-                                        0.0
-                                    };
-                                    let d = (nx - (ax + t * vx)).hypot(ny - (ay + t * vy));
-                                    if d < min_d {
-                                        min_d = d;
-                                    }
-                                }
-                            }
-                            if min_d < r {
-                                let wgt = if min_d <= inner {
-                                    1.0
-                                } else {
-                                    let t = (min_d - inner) / (r - inner).max(1e-5);
-                                    1.0 - t * t * (3.0 - 2.0 * t)
-                                };
-                                let idx = (y * w + x) as usize;
-                                if stroke.erase {
-                                    layer[idx] = (layer[idx] - wgt).max(0.0);
-                                } else {
-                                    layer[idx] = layer[idx].max(wgt);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            MaskShape::LuminanceRange { .. } | MaskShape::ColorRange { .. } => {
-                // Range masks depend on image pixels; show subtle uniform indicator
-                for v in &mut layer {
-                    *v = 0.5;
-                }
-            }
-        }
-
-        if comp.invert {
-            for v in &mut layer {
-                *v = 1.0 - *v;
-            }
-        }
-        let op_scale = comp.opacity.clamp(0.0, 1.0);
-        for i in 0..n {
-            let v = layer[i] * op_scale;
-            if ci == 0 {
-                acc[i] = v;
-            } else {
-                match comp.op {
-                    rawmakase_model::model::masks::MaskOp::Add => acc[i] = acc[i].max(v),
-                    rawmakase_model::model::masks::MaskOp::Subtract => acc[i] = (acc[i] - v).max(0.0),
-                    rawmakase_model::model::masks::MaskOp::Intersect => acc[i] = acc[i].min(v),
-                }
-            }
-        }
-    }
-
-    if group.invert {
-        for v in &mut acc {
-            *v = 1.0 - *v;
-        }
-    }
-
-    let bytes = acc
-        .into_iter()
-        .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
-        .collect();
-    (w, h, bytes)
 }
 
 pub fn update_mask_geometry(
@@ -994,37 +852,9 @@ pub fn update_mask_geometry(
     x1: f32,
     y1: f32,
     feather: f32,
+    angle: f32,
 ) {
-    if let Some(comp) = group.components.first_mut() {
-        match &mut comp.shape {
-            MaskShape::Linear { from, to } => {
-                *from = [x0.clamp(0.0, 1.0), y0.clamp(0.0, 1.0)];
-                *to = [x1.clamp(0.0, 1.0), y1.clamp(0.0, 1.0)];
-            }
-            MaskShape::Radial {
-                center,
-                radii,
-                feather: f,
-                ..
-            } => {
-                let cx = x0.clamp(0.0, 1.0);
-                let cy = y0.clamp(0.0, 1.0);
-                *center = [cx, cy];
-                *radii = [
-                    (x1 - cx).abs().clamp(0.02, 0.9),
-                    (y1 - cy).abs().clamp(0.02, 0.9),
-                ];
-                *f = feather.clamp(0.0, 1.0);
-            }
-            MaskShape::LuminanceRange { low, high, .. } => {
-                let l = x0.clamp(0.0, 0.95);
-                let h = x1.clamp(l + 0.05, 1.0);
-                *low = l;
-                *high = h;
-            }
-            _ => {}
-        }
-    }
+    update_component_geometry(group, 0, x0, y0, x1, y1, feather, angle);
 }
 
 /// Estimates a horizon straighten angle (degrees, -15..15) from an RGBA preview frame
@@ -1218,5 +1048,92 @@ mod tests {
         assert!(pc.source[0].is_finite());
         assert!(can_add_point_color(0));
         assert!(!can_add_point_color(MAX_SWATCHES));
+    }
+
+    #[test]
+    fn brush_mask_starts_empty_and_accepts_full_params() {
+        let mut group = make_shape_mask_group("brush", "Brush".into(), 0.5, 0.5, 0.5, 0.5, 0.05, 0.5).unwrap();
+        match &group.components[0].shape {
+            MaskShape::Brush { strokes } => assert!(strokes.is_empty()),
+            other => panic!("Expected Brush, got {other:?}"),
+        }
+        append_brush_stroke_to_component(
+            &mut group,
+            Some(0),
+            &[-0.25, 1.3, 0.5, 0.5],
+            0.002,
+            0.7,
+            0.4,
+            0.8,
+            true,
+            true,
+        );
+        match &group.components[0].shape {
+            MaskShape::Brush { strokes } => {
+                assert_eq!(strokes.len(), 1);
+                let s = &strokes[0];
+                assert!((s.points[0][0] - (-0.25)).abs() < 1e-6);
+                assert!((s.points[0][1] - 1.3).abs() < 1e-6);
+                assert!((s.radius - 0.002).abs() < 1e-6);
+                assert!((s.flow - 0.4).abs() < 1e-6);
+                assert!((s.density - 0.8).abs() < 1e-6);
+                assert!(s.erase);
+                assert!(s.auto_mask);
+            }
+            other => panic!("Expected Brush, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn radial_and_linear_preserve_unclamped_coords_long_edge_radii_and_angle() {
+        let mut full = FullRecipe::default();
+        let mut radial = make_shape_mask_group("radial", "R".into(), 1.2, -0.3, 1.5, 0.25, 0.0, 0.4).unwrap();
+        update_component_geometry(&mut radial, 0, 1.2, -0.3, 1.5, 0.25, 0.4, 37.5);
+        let mut linear = make_shape_mask_group("linear", "L".into(), -0.5, 0.2, 1.5, 1.2, 0.0, 0.5).unwrap();
+        update_component_geometry(&mut linear, 0, -0.5, 0.2, 1.5, 1.2, 0.5, 0.0);
+        let color_comp = make_color_range_component("Add", 0.2, 0.5, 0.8, 0.72);
+        let mut lum = make_shape_mask_group("luminance", "Lum".into(), 0.2, 0.0, 0.8, 0.0, 0.0, 0.5).unwrap();
+        update_luminance_range(&mut lum, 0, 0.2, 0.8, 0.12, 0.34);
+        lum.components.push(color_comp);
+        full.masks = vec![radial, linear, lum];
+
+        let core = encode_full(&full).unwrap();
+        let ext = extract_extended(&core).unwrap();
+        assert_eq!(ext.masks.len(), 3);
+
+        let r = &ext.masks[0].components[0];
+        assert!((r.x0 - 1.2).abs() < 1e-5);
+        assert!((r.y0 - (-0.3)).abs() < 1e-5);
+        assert!((r.rx - 1.5).abs() < 1e-5);
+        assert!((r.ry - 0.25).abs() < 1e-5);
+        assert!((r.angle - 37.5).abs() < 1e-5);
+        assert!((r.feather - 0.4).abs() < 1e-5);
+
+        let l = &ext.masks[1].components[0];
+        assert!((l.x0 - (-0.5)).abs() < 1e-5);
+        assert!((l.x1 - 1.5).abs() < 1e-5);
+
+        let lum_c = &ext.masks[2].components[0];
+        assert!((lum_c.x0 - 0.2).abs() < 1e-5);
+        assert!((lum_c.x1 - 0.8).abs() < 1e-5);
+        assert!((lum_c.y0 - 0.12).abs() < 1e-5);
+        assert!((lum_c.y1 - 0.34).abs() < 1e-5);
+
+        let col_c = &ext.masks[2].components[1];
+        assert!((col_c.feather - 0.72).abs() < 1e-5);
+    }
+
+    #[test]
+    fn apply_mask_local_adjust_preserves_color_swatch() {
+        let mut dst = LocalAdjust {
+            color: [0.35, 0.65],
+            ..LocalAdjust::default()
+        };
+        let mut mla: MaskLocalAdjust = dst.into();
+        mla.exposure = 1.25;
+        apply_mask_local_adjust(&mut dst, mla);
+        assert!((dst.exposure - 1.25).abs() < 1e-6);
+        assert!((dst.color[0] - 0.35).abs() < 1e-6);
+        assert!((dst.color[1] - 0.65).abs() < 1e-6);
     }
 }

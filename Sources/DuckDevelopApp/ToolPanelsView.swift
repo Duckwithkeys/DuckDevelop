@@ -243,9 +243,21 @@ struct MaskingPanelView: View {
 
             // Mask Stack + Multi-Component Add / Subtract / Intersect
             section("Masks (\(masks.count))") {
-                Toggle("Show Red Overlay", isOn: $model.showMaskOverlay)
+                HStack(spacing: 6) {
+                    Toggle("Overlay (O)", isOn: $model.showMaskOverlay)
+                        .controlSize(.small)
+                        .font(.system(size: 11, weight: .medium))
+                    Spacer()
+                    Picker("Overlay Style", selection: $model.maskOverlayStyle) {
+                        ForEach(MaskOverlayStyle.allCases) { style in
+                            Text(style.rawValue).tag(style)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
                     .controlSize(.small)
-                    .font(.system(size: 11, weight: .medium))
+                    .frame(width: 96)
+                }
 
                 if masks.isEmpty {
                     Text("Create a Subject, Sky, Brush, or Gradient mask above. You can stack multiple masks and Add or Subtract components inside each.")
@@ -314,9 +326,21 @@ struct MaskingPanelView: View {
                                             .font(.system(size: 11, weight: .bold, design: .monospaced))
                                             .foregroundStyle(comp.op == "Subtract" ? .orange : (comp.op == "Intersect" ? .purple : .green))
                                             .frame(width: 12)
-                                        Text(comp.kind)
+                                        Text(comp.invert ? "\(comp.kind) • Inv" : comp.kind)
                                             .font(.system(size: 10, weight: isCompSel ? .semibold : .regular))
                                         Spacer()
+                                        Button {
+                                            model.setComponentInvert(maskIndex: m.index, compIndex: comp.index, invert: !comp.invert)
+                                        } label: {
+                                            Image(systemName: "circle.lefthalf.filled")
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(comp.invert ? Color.accentColor : .secondary)
+                                                .frame(width: 20, height: 20)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Invert Component")
+                                        .accessibilityLabel("Invert \(comp.kind) component")
                                         if m.components.count > 1 {
                                             Button {
                                                 model.removeMaskComponent(maskIndex: m.index, compIndex: comp.index)
@@ -363,13 +387,26 @@ struct MaskingPanelView: View {
                                 .strokeBorder(isSel ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 1)
                         )
                     }
+
+                    if masks.count > 1 {
+                        Button(role: .destructive) {
+                            model.clearMasks()
+                        } label: {
+                            Label("Clear All Masks", systemImage: "trash")
+                                .font(.system(size: 10, weight: .medium))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
             }
 
             // Brush settings when active component is a Brush
             if let comp = selectedComp, comp.kind == "Brush" {
-                section(comp.op == "Subtract" ? "Subtract Brush" : "Add Brush") {
-                    Text("Move pointer over photo to preview brush size; click & drag to \(comp.op == "Subtract" ? "subtract from" : "paint into") the mask.")
+                let effectiveErase = (comp.op == "Subtract") || model.maskBrushErase
+                section(effectiveErase ? "Erase / Subtract Brush" : "Add Brush") {
+                    Text("Move pointer over photo to preview brush ([ / ] to resize, Space-drag to pan when zoomed).")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                     FloatSliderRow(
@@ -388,6 +425,72 @@ struct MaskingPanelView: View {
                         format: { "\(Int($0 * 100))%" },
                         onChange: { v, _ in model.maskBrushFeather = v }
                     )
+                    FloatSliderRow(
+                        label: "Flow",
+                        value: model.maskBrushFlow,
+                        range: 0.05...1.0,
+                        defaultValue: 1.0,
+                        format: { "\(Int($0 * 100))%" },
+                        onChange: { v, _ in model.maskBrushFlow = v }
+                    )
+                    FloatSliderRow(
+                        label: "Density",
+                        value: model.maskBrushDensity,
+                        range: 0.05...1.0,
+                        defaultValue: 1.0,
+                        format: { "\(Int($0 * 100))%" },
+                        onChange: { v, _ in model.maskBrushDensity = v }
+                    )
+                    HStack(spacing: 12) {
+                        Toggle("Auto-Mask", isOn: $model.maskBrushAutoMask)
+                            .controlSize(.small)
+                            .font(.system(size: 11))
+                        Toggle("Erase", isOn: $model.maskBrushErase)
+                            .controlSize(.small)
+                            .font(.system(size: 11))
+                    }
+                }
+            }
+
+            // Radial Gradient settings
+            if let mask = selectedMask, let comp = selectedComp, comp.kind == "Radial Gradient" {
+                section("Radial Gradient") {
+                    FloatSliderRow(
+                        label: "Feather",
+                        value: comp.feather,
+                        range: 0...1,
+                        defaultValue: 0.5,
+                        format: { "\(Int($0 * 100))%" },
+                        onChange: { v, held in
+                            model.updateComponentGeometry(
+                                maskIndex: mask.index,
+                                compIndex: comp.index,
+                                x0: comp.x0, y0: comp.y0,
+                                x1: comp.rx, y1: comp.ry,
+                                feather: v,
+                                angle: comp.angle,
+                                held: held
+                            )
+                        }
+                    )
+                    FloatSliderRow(
+                        label: "Angle",
+                        value: comp.angle,
+                        range: -180...180,
+                        defaultValue: 0,
+                        format: { String(format: "%.0f°", $0) },
+                        onChange: { v, held in
+                            model.updateComponentGeometry(
+                                maskIndex: mask.index,
+                                compIndex: comp.index,
+                                x0: comp.x0, y0: comp.y0,
+                                x1: comp.rx, y1: comp.ry,
+                                feather: comp.feather,
+                                angle: v,
+                                held: held
+                            )
+                        }
+                    )
                 }
             }
 
@@ -396,7 +499,7 @@ struct MaskingPanelView: View {
                 section("Color Range") {
                     FloatSliderRow(
                         label: "Refine",
-                        value: comp.feather > 0 ? comp.feather : 0.35,
+                        value: comp.feather,
                         range: 0.05...1.0,
                         defaultValue: 0.35,
                         format: { "\(Int($0 * 100))%" },
@@ -417,7 +520,15 @@ struct MaskingPanelView: View {
                         defaultValue: 0.5,
                         format: { "\(Int($0 * 100))%" },
                         onChange: { v, held in
-                            model.updateLuminanceRange(maskIndex: mask.index, compIndex: comp.index, low: v, high: max(v + 0.05, comp.x1), held: held)
+                            model.updateLuminanceRange(
+                                maskIndex: mask.index,
+                                compIndex: comp.index,
+                                low: v,
+                                high: max(v + 0.05, comp.x1),
+                                falloffLow: comp.y0,
+                                falloffHigh: comp.y1,
+                                held: held
+                            )
                         }
                     )
                     FloatSliderRow(
@@ -427,15 +538,70 @@ struct MaskingPanelView: View {
                         defaultValue: 1.0,
                         format: { "\(Int($0 * 100))%" },
                         onChange: { v, held in
-                            model.updateLuminanceRange(maskIndex: mask.index, compIndex: comp.index, low: min(comp.x0, v - 0.05), high: v, held: held)
+                            model.updateLuminanceRange(
+                                maskIndex: mask.index,
+                                compIndex: comp.index,
+                                low: min(comp.x0, v - 0.05),
+                                high: v,
+                                falloffLow: comp.y0,
+                                falloffHigh: comp.y1,
+                                held: held
+                            )
+                        }
+                    )
+                    FloatSliderRow(
+                        label: "Falloff Low",
+                        value: comp.y0,
+                        range: 0...0.5,
+                        defaultValue: 0.1,
+                        format: { "\(Int($0 * 100))%" },
+                        onChange: { v, held in
+                            model.updateLuminanceRange(
+                                maskIndex: mask.index,
+                                compIndex: comp.index,
+                                low: comp.x0,
+                                high: comp.x1,
+                                falloffLow: v,
+                                falloffHigh: comp.y1,
+                                held: held
+                            )
+                        }
+                    )
+                    FloatSliderRow(
+                        label: "Falloff High",
+                        value: comp.y1,
+                        range: 0...0.5,
+                        defaultValue: 0.1,
+                        format: { "\(Int($0 * 100))%" },
+                        onChange: { v, held in
+                            model.updateLuminanceRange(
+                                maskIndex: mask.index,
+                                compIndex: comp.index,
+                                low: comp.x0,
+                                high: comp.x1,
+                                falloffLow: comp.y0,
+                                falloffHigh: v,
+                                held: held
+                            )
                         }
                     )
                 }
             }
 
-            // Local Adjustments (automatically hides red overlay as soon as you drag!)
+            // Local Adjustments (auto-hides overlay while actively dragging, re-shows on release!)
             if let mask = selectedMask {
                 section("Local Adjustments — \(mask.name)") {
+                    HStack {
+                        Spacer()
+                        Button {
+                            model.resetMaskAdjust(index: mask.index)
+                        } label: {
+                            Label("Reset Local Adjustments", systemImage: "arrow.counterclockwise")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
                     FloatSliderRow(
                         label: "Amount",
                         value: mask.amount,
@@ -443,7 +609,7 @@ struct MaskingPanelView: View {
                         defaultValue: 1.0,
                         format: { "\(Int($0 * 100))%" },
                         onChange: { v, held in
-                            model.showMaskOverlay = false
+                            model.isEditingMaskSlider = held
                             model.updateMaskMeta(index: mask.index, hidden: mask.hidden, invert: mask.invert, amount: v, held: held)
                         }
                     )
@@ -470,6 +636,9 @@ struct MaskingPanelView: View {
                     }
                     maskSlider("Tint", value: mask.adjust.tint, range: -1...1) { v, held in
                         var a = mask.adjust; a.tint = v; model.updateMaskAdjust(index: mask.index, adjust: a, held: held)
+                    }
+                    maskSlider("Hue", value: mask.adjust.hue, range: -180...180, fmt: { String(format: "%.0f°", $0) }) { v, held in
+                        var a = mask.adjust; a.hue = v; model.updateMaskAdjust(index: mask.index, adjust: a, held: held)
                     }
                     maskSlider("Saturation", value: mask.adjust.saturation, range: -1...1) { v, held in
                         var a = mask.adjust; a.saturation = v; model.updateMaskAdjust(index: mask.index, adjust: a, held: held)
@@ -504,6 +673,7 @@ struct MaskingPanelView: View {
             Button("Luminance Range") { model.addMaskComponent(maskIndex: maskIndex, op: op, kind: "luminance") }
             Divider()
             Button("AI Subject") { model.addAIMaskComponent(maskIndex: maskIndex, op: op, kind: "subject") }
+            Button("AI Background") { model.addAIMaskComponent(maskIndex: maskIndex, op: op, kind: "background") }
             Button("AI Sky") { model.addAIMaskComponent(maskIndex: maskIndex, op: op, kind: "sky") }
         } label: {
             Text(title)

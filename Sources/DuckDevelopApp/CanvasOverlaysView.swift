@@ -18,6 +18,7 @@ import SwiftUI
 
 struct CanvasInteractiveOverlay: View {
     @ObservedObject var model: DuckDevelopModel
+    var viewportSize: CGSize = .zero
     let imageRect: CGRect
     @State private var tatChannel: UInt8?
     @State private var tatStartValue: Float = 0
@@ -27,8 +28,45 @@ struct CanvasInteractiveOverlay: View {
     @State private var tatDidChange = false
 
     var body: some View {
-        ZStack {
-            // 1. White Balance Eyedropper
+        let pickerActive = model.isWBEyedropperActive
+            || model.isPointColorPickerActive
+            || model.isColorRangePickerActive
+            || model.isMixerTATActive
+
+        ZStack(alignment: .topLeading) {
+            // 1. Interactive Crop Box & Guides (photo stays uncropped & rock-solid underneath!)
+            if model.showInspector && model.activeTab == .crop {
+                let box = model.draftCrop ?? (
+                    l: model.extended?.crop.left ?? 0,
+                    t: model.extended?.crop.top ?? 0,
+                    r: model.extended?.crop.right ?? 1,
+                    b: model.extended?.crop.bottom ?? 1
+                )
+                let lockedNormRatio: Float? = {
+                    guard let info = model.photoInfo, info.width > 0, info.height > 0 else { return nil }
+                    let origAspect = CGFloat(info.width) / CGFloat(info.height)
+                    return model.cropAspectRatio.ratio(originalAspect: origAspect).map { Float($0 / origAspect) }
+                }()
+                CropBoxOverlay(
+                    boxTuple: box,
+                    overlayType: model.cropOverlay,
+                    lockedNormRatio: lockedNormRatio,
+                    imageRect: imageRect,
+                    onUpdate: { l, t, r, b in
+                        model.draftCrop = (l: l, t: t, r: r, b: b)
+                    },
+                    onCommit: { model.commitCropAndReturn() }
+                )
+                .allowsHitTesting(!pickerActive)
+            }
+
+            // 2. Masking Overlay (On-Demand Mask Overlay + Live Brush Cursor + Exact Gradient Handles)
+            if model.showInspector && model.activeTab == .masks {
+                MaskCanvasOverlay(model: model, viewportSize: viewportSize, imageRect: imageRect)
+                    .allowsHitTesting(!pickerActive && !model.isSpacePanning)
+            }
+
+            // 3. White Balance Eyedropper (above Crop & Masks so clicks are never intercepted!)
             if model.isWBEyedropperActive {
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())
@@ -48,7 +86,7 @@ struct CanvasInteractiveOverlay: View {
                     }
             }
 
-            // 1b. Point Color Eyedropper
+            // 3b. Point Color Eyedropper
             if model.isPointColorPickerActive {
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())
@@ -68,7 +106,7 @@ struct CanvasInteractiveOverlay: View {
                     }
             }
 
-            // 1b2. Color Range Mask Eyedropper
+            // 3c. Color Range Mask Eyedropper (above MaskCanvasOverlay so Brush never steals the click!)
             if model.isColorRangePickerActive {
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())
@@ -89,7 +127,7 @@ struct CanvasInteractiveOverlay: View {
                     }
             }
 
-            // 1c. Color Mixer Targeted Adjustment Tool (lightweight drag up/down on any color)
+            // 3d. Color Mixer Targeted Adjustment Tool (lightweight drag up/down on any color)
             if model.isMixerTATActive {
                 let names = ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"]
                 let compName = model.mixerTATComponent == 0 ? "Hue" : (model.mixerTATComponent == 1 ? "Saturation" : "Luminance")
@@ -191,37 +229,12 @@ struct CanvasInteractiveOverlay: View {
                         .padding(.top, 64)
                 }
             }
-
-            // 2. Interactive Crop Box & Guides (photo stays uncropped & rock-solid underneath!)
-            if model.showInspector && model.activeTab == .crop {
-                let box = model.draftCrop ?? (
-                    l: model.extended?.crop.left ?? 0,
-                    t: model.extended?.crop.top ?? 0,
-                    r: model.extended?.crop.right ?? 1,
-                    b: model.extended?.crop.bottom ?? 1
-                )
-                let lockedNormRatio: Float? = {
-                    guard let info = model.photoInfo, info.width > 0, info.height > 0 else { return nil }
-                    let origAspect = CGFloat(info.width) / CGFloat(info.height)
-                    return model.cropAspectRatio.ratio(originalAspect: origAspect).map { Float($0 / origAspect) }
-                }()
-                CropBoxOverlay(
-                    boxTuple: box,
-                    overlayType: model.cropOverlay,
-                    lockedNormRatio: lockedNormRatio,
-                    imageRect: imageRect,
-                    onUpdate: { l, t, r, b in
-                        model.draftCrop = (l: l, t: t, r: r, b: b)
-                    },
-                    onCommit: { model.commitCropAndReturn() }
-                )
-            }
-
-            // 3. Masking Overlay (Composited Ruby Overlay + Live Brush Cursor + Gradient Handles)
-            if model.showInspector && model.activeTab == .masks {
-                MaskCanvasOverlay(model: model, imageRect: imageRect)
-            }
         }
+        .frame(
+            width: viewportSize.width > 0 ? viewportSize.width : nil,
+            height: viewportSize.height > 0 ? viewportSize.height : nil,
+            alignment: .topLeading
+        )
     }
 }
 
@@ -517,10 +530,82 @@ struct CropGuidePath: Shape {
 
 struct MaskCanvasOverlay: View {
     @ObservedObject var model: DuckDevelopModel
+    var viewportSize: CGSize = .zero
     let imageRect: CGRect
 
-    @State private var activeStroke: [CGPoint] = []
+    /// Active brush stroke stored in view-normalized `[0, 1]²` coordinates so zoom/pan cannot corrupt it.
+    @State private var activeStrokeUV: [CGPoint] = []
+    @State private var lastStrokeScreenPt: CGPoint?
     @State private var hoverPoint: CGPoint?
+
+    private func imageToScreen(_ x: Float, _ y: Float) -> CGPoint {
+        let vp = model.maskImageToView(x: x, y: y)
+        return CGPoint(
+            x: imageRect.minX + CGFloat(vp.x) * imageRect.width,
+            y: imageRect.minY + CGFloat(vp.y) * imageRect.height
+        )
+    }
+
+    private func screenToViewUV(_ pt: CGPoint) -> CGPoint {
+        CGPoint(
+            x: (pt.x - imageRect.minX) / max(1, imageRect.width),
+            y: (pt.y - imageRect.minY) / max(1, imageRect.height)
+        )
+    }
+
+    private func screenToImage(_ pt: CGPoint) -> MaskPoint {
+        let uv = screenToViewUV(pt)
+        return model.maskViewToImage(u: Float(uv.x), v: Float(uv.y))
+    }
+
+    private func viewUVToScreen(_ uv: CGPoint) -> CGPoint {
+        CGPoint(
+            x: imageRect.minX + uv.x * imageRect.width,
+            y: imageRect.minY + uv.y * imageRect.height
+        )
+    }
+
+    private func radialEllipsePath(cx: Float, cy: Float, rx: Float, ry: Float, angleDeg: Float, sx: Float, sy: Float) -> Path {
+        let rad = angleDeg * .pi / 180.0
+        let cosA = cos(rad)
+        let sinA = sin(rad)
+        let steps = 72
+        var path = Path()
+        for i in 0..<steps {
+            let theta = Float(i) * (2.0 * .pi / Float(steps))
+            let lx = cos(theta) * rx
+            let ly = sin(theta) * ry
+            let dxLE = cosA * lx - sinA * ly
+            let dyLE = sinA * lx + cosA * ly
+            let ix = cx + dxLE / sx
+            let iy = cy + dyLE / sy
+            let pt = imageToScreen(ix, iy)
+            if i == 0 {
+                path.move(to: pt)
+            } else {
+                path.addLine(to: pt)
+            }
+        }
+        path.closeSubpath()
+        return path
+    }
+
+    private func brushPreviewColor(isSubtract: Bool) -> Color {
+        let opacity = 0.36 * Double(max(0.15, model.maskBrushFlow * model.maskBrushDensity))
+        if isSubtract || model.maskBrushErase {
+            return Color.orange.opacity(opacity)
+        }
+        switch model.maskOverlayStyle {
+        case .ruby:
+            return Color(red: 235.0 / 255.0, green: 38.0 / 255.0, blue: 48.0 / 255.0).opacity(opacity)
+        case .green:
+            return Color(red: 38.0 / 255.0, green: 214.0 / 255.0, blue: 96.0 / 255.0).opacity(opacity)
+        case .white:
+            return Color.white.opacity(opacity * 1.15)
+        case .bw:
+            return Color.white.opacity(0.65 * Double(max(0.2, model.maskBrushFlow * model.maskBrushDensity)))
+        }
+    }
 
     var body: some View {
         let masks = model.extended?.masks ?? []
@@ -529,11 +614,11 @@ struct MaskCanvasOverlay: View {
             model.selectedMaskComponentIndex.flatMap { ci in m.components.first(where: { $0.index == ci }) } ?? m.components.last
         }
 
-        ZStack {
+        ZStack(alignment: .topLeading) {
             if let mask = selected, !mask.hidden {
-                // 1. Exact Composited Ruby-Red Mask Overlay (auto-hides when editing sliders!)
+                // 1. On-Demand Composited Mask Overlay (auto-hides when editing sliders!)
                 if model.showMaskOverlay && !model.isEditingMaskSlider,
-                   let img = Self.makeRubyMaskImage(alpha: mask.previewAlpha, width: Int(mask.previewW), height: Int(mask.previewH)) {
+                   let img = model.maskOverlayImage {
                     Image(nsImage: img)
                         .resizable()
                         .interpolation(.high)
@@ -542,121 +627,185 @@ struct MaskCanvasOverlay: View {
                         .allowsHitTesting(false)
                 }
 
-                // Crop mapping: RAWmakase masks live in full-frame [0, 1]² space,
-                // while `imageRect` displays the active crop [cl..cr, ct..cb].
-                let cl = model.extended?.crop.left ?? 0
-                let ct = model.extended?.crop.top ?? 0
-                let cw = max(0.01, (model.extended?.crop.right ?? 1) - cl)
-                let ch = max(0.01, (model.extended?.crop.bottom ?? 1) - ct)
-
-                // 2. Interactive Handles for Selected Linear Gradient Component
+                // 2. Interactive Handles for Selected Linear Gradient Component (Exact ViewMapping, unclamped)
                 if let comp = selectedComp, comp.kind == "Linear Gradient" {
-                    let p0 = CGPoint(x: imageRect.minX + CGFloat((comp.x0 - cl) / cw) * imageRect.width,
-                                     y: imageRect.minY + CGFloat((comp.y0 - ct) / ch) * imageRect.height)
-                    let p1 = CGPoint(x: imageRect.minX + CGFloat((comp.x1 - cl) / cw) * imageRect.width,
-                                     y: imageRect.minY + CGFloat((comp.y1 - ct) / ch) * imageRect.height)
+                    let p0 = imageToScreen(comp.x0, comp.y0)
+                    let p1 = imageToScreen(comp.x1, comp.y1)
                     Path { p in p.move(to: p0); p.addLine(to: p1) }
                         .stroke(Color.white, lineWidth: 1.5)
                         .allowsHitTesting(false)
 
                     maskPin(at: p0, color: comp.op == "Subtract" ? .orange : .red) { nx, ny, ended in
-                        model.updateComponentGeometry(maskIndex: mask.index, compIndex: comp.index, x0: nx, y0: ny, x1: comp.x1, y1: comp.y1, feather: comp.feather, held: !ended)
+                        model.updateComponentGeometry(
+                            maskIndex: mask.index,
+                            compIndex: comp.index,
+                            x0: nx, y0: ny,
+                            x1: comp.x1, y1: comp.y1,
+                            feather: comp.feather,
+                            angle: comp.angle,
+                            held: !ended
+                        )
                     }
                     maskPin(at: p1, color: .white) { nx, ny, ended in
-                        model.updateComponentGeometry(maskIndex: mask.index, compIndex: comp.index, x0: comp.x0, y0: comp.y0, x1: nx, y1: ny, feather: comp.feather, held: !ended)
+                        model.updateComponentGeometry(
+                            maskIndex: mask.index,
+                            compIndex: comp.index,
+                            x0: comp.x0, y0: comp.y0,
+                            x1: nx, y1: ny,
+                            feather: comp.feather,
+                            angle: comp.angle,
+                            held: !ended
+                        )
                     }
                 }
 
-                // 3. Interactive Handles for Selected Radial Gradient Component
+                // 3. Interactive Handles for Selected Radial Gradient Component (Exact LongEdge + Angle + ViewMapping)
                 if let comp = selectedComp, comp.kind == "Radial Gradient" {
-                    let center = CGPoint(x: imageRect.minX + CGFloat((comp.x0 - cl) / cw) * imageRect.width,
-                                         y: imageRect.minY + CGFloat((comp.y0 - ct) / ch) * imageRect.height)
-                    let rx = max(12, CGFloat(abs(comp.x1 - comp.x0) / cw) * imageRect.width)
-                    let ry = max(12, CGFloat(abs(comp.y1 - comp.y0) / ch) * imageRect.height)
-                    Ellipse()
-                        .strokeBorder(Color.white, style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
-                        .frame(width: rx * 2, height: ry * 2)
-                        .position(center)
+                    let aspect = max(0.01, model.maskImageAspect())
+                    let sx: Float = aspect >= 1 ? 1.0 : aspect
+                    let sy: Float = aspect >= 1 ? (1.0 / aspect) : 1.0
+                    let rad = comp.angle * .pi / 180.0
+                    let cosA = cos(rad)
+                    let sinA = sin(rad)
+                    let cx = comp.x0
+                    let cy = comp.y0
+                    let rx = max(0.005, comp.rx)
+                    let ry = max(0.005, comp.ry)
+
+                    // Outer dashed ellipse sitting 100% flush on the rendered mask
+                    radialEllipsePath(cx: cx, cy: cy, rx: rx, ry: ry, angleDeg: comp.angle, sx: sx, sy: sy)
+                        .stroke(Color.white.opacity(0.92), style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
                         .allowsHitTesting(false)
 
-                    maskPin(at: center, color: comp.op == "Subtract" ? .orange : .red) { nx, ny, ended in
-                        let dx = comp.x1 - comp.x0
-                        let dy = comp.y1 - comp.y0
-                        model.updateComponentGeometry(maskIndex: mask.index, compIndex: comp.index, x0: nx, y0: ny, x1: nx + dx, y1: ny + dy, feather: comp.feather, held: !ended)
+                    // Subtle inner feather ring
+                    if comp.feather > 0.02 {
+                        let innerScale = max(0.01, 1.0 - comp.feather)
+                        radialEllipsePath(
+                            cx: cx, cy: cy,
+                            rx: rx * innerScale, ry: ry * innerScale,
+                            angleDeg: comp.angle, sx: sx, sy: sy
+                        )
+                        .stroke(Color.white.opacity(0.45), style: StrokeStyle(lineWidth: 1.0, dash: [2, 3]))
+                        .allowsHitTesting(false)
                     }
-                    maskPin(at: CGPoint(x: center.x + rx, y: center.y + ry), color: .white) { nx, ny, ended in
-                        model.updateComponentGeometry(maskIndex: mask.index, compIndex: comp.index, x0: comp.x0, y0: comp.y0, x1: nx, y1: ny, feather: comp.feather, held: !ended)
+
+                    let centerPt = imageToScreen(cx, cy)
+                    let posRxPt = imageToScreen(cx + cosA * rx / sx, cy + sinA * rx / sy)
+                    let negRxPt = imageToScreen(cx - cosA * rx / sx, cy - sinA * rx / sy)
+                    let posRyPt = imageToScreen(cx - sinA * ry / sx, cy + cosA * ry / sy)
+                    let negRyPt = imageToScreen(cx + sinA * ry / sx, cy - cosA * ry / sy)
+
+                    // Center pin moves the entire radial mask (rx, ry stay constant!)
+                    maskPin(at: centerPt, color: comp.op == "Subtract" ? .orange : Color(red: 0.92, green: 0.15, blue: 0.19)) { nx, ny, ended in
+                        model.updateComponentGeometry(
+                            maskIndex: mask.index,
+                            compIndex: comp.index,
+                            x0: nx, y0: ny,
+                            x1: rx, y1: ry,
+                            feather: comp.feather,
+                            angle: comp.angle,
+                            held: !ended
+                        )
                     }
+
+                    // +rx and -rx edge handles
+                    let onDragRx: (Float, Float, Bool) -> Void = { nx, ny, ended in
+                        let dxLE = (nx - cx) * sx
+                        let dyLE = (ny - cy) * sy
+                        let newRx = min(4.0, max(0.01, abs(dxLE * cosA + dyLE * sinA)))
+                        model.updateComponentGeometry(
+                            maskIndex: mask.index,
+                            compIndex: comp.index,
+                            x0: cx, y0: cy,
+                            x1: newRx, y1: ry,
+                            feather: comp.feather,
+                            angle: comp.angle,
+                            held: !ended
+                        )
+                    }
+                    maskPin(at: posRxPt, color: .white, onDrag: onDragRx)
+                    maskPin(at: negRxPt, color: .white, onDrag: onDragRx)
+
+                    // +ry and -ry edge handles
+                    let onDragRy: (Float, Float, Bool) -> Void = { nx, ny, ended in
+                        let dxLE = (nx - cx) * sx
+                        let dyLE = (ny - cy) * sy
+                        let newRy = min(4.0, max(0.01, abs(-dxLE * sinA + dyLE * cosA)))
+                        model.updateComponentGeometry(
+                            maskIndex: mask.index,
+                            compIndex: comp.index,
+                            x0: cx, y0: cy,
+                            x1: rx, y1: newRy,
+                            feather: comp.feather,
+                            angle: comp.angle,
+                            held: !ended
+                        )
+                    }
+                    maskPin(at: posRyPt, color: .white, onDrag: onDragRy)
+                    maskPin(at: negRyPt, color: .white, onDrag: onDragRy)
                 }
 
-                // 4. Interactive Brush Painting + Live Circular Pointer Cursor!
+                // 4. Interactive Brush Painting + Live Circular Pointer Cursor (Viewport-Sized!)
                 if let comp = selectedComp, comp.kind == "Brush" {
-                    let isSubtract = (comp.op == "Subtract")
-                    let longEdge = max(imageRect.width, imageRect.height)
-                    let outerDiam = max(12, CGFloat(model.maskBrushRadius) * longEdge * 2)
-                    let innerDiam = max(4, outerDiam * CGFloat(1.0 - model.maskBrushFeather * 0.85))
+                    let isSubtract = (comp.op == "Subtract") || model.maskBrushErase
+                    let refImgPt: MaskPoint = {
+                        if let hp = hoverPoint {
+                            return screenToImage(hp)
+                        }
+                        return model.maskViewToImage(u: 0.5, v: 0.5)
+                    }()
+                    let vr = model.maskViewRadius(x: refImgPt.x, y: refImgPt.y, radius: model.maskBrushRadius)
+                    let outerW = max(4, CGFloat(vr.x) * imageRect.width * 2)
+                    let outerH = max(4, CGFloat(vr.y) * imageRect.height * 2)
+                    let outerDiam = (outerW + outerH) * 0.5
+                    let featherFactor = CGFloat(max(0.05, 1.0 - model.maskBrushFeather * 0.95))
+                    let innerW = max(2, outerW * featherFactor)
+                    let innerH = max(2, outerH * featherFactor)
 
-                    Color.black.opacity(0.001)
-                        .frame(width: imageRect.width, height: imageRect.height)
-                        .contentShape(Rectangle())
-                        .onContinuousHover { phase in
-                            switch phase {
-                            case .active(let loc):
-                                hoverPoint = CGPoint(x: imageRect.minX + loc.x, y: imageRect.minY + loc.y)
-                            case .ended:
-                                hoverPoint = nil
+                    // Live in-flight stroke preview (clipped to imageRect, filled circle for single-click dabs!)
+                    if !activeStrokeUV.isEmpty {
+                        let tint = brushPreviewColor(isSubtract: isSubtract)
+                        Canvas { ctx, _ in
+                            ctx.clip(to: Path(imageRect))
+                            let mapped = activeStrokeUV.map(viewUVToScreen)
+                            if mapped.count == 1 {
+                                let p = mapped[0]
+                                let rect = CGRect(
+                                    x: p.x - outerW * 0.5,
+                                    y: p.y - outerH * 0.5,
+                                    width: outerW,
+                                    height: outerH
+                                )
+                                ctx.fill(Path(ellipseIn: rect), with: .color(tint))
+                            } else {
+                                var path = Path()
+                                path.move(to: mapped[0])
+                                for p in mapped.dropFirst() {
+                                    path.addLine(to: p)
+                                }
+                                ctx.stroke(
+                                    path,
+                                    with: .color(tint),
+                                    style: StrokeStyle(lineWidth: outerDiam, lineCap: .round, lineJoin: .round)
+                                )
                             }
                         }
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { val in
-                                    hoverPoint = CGPoint(x: imageRect.minX + val.location.x, y: imageRect.minY + val.location.y)
-                                    activeStroke.append(val.location)
-                                }
-                                .onEnded { _ in
-                                    var flat: [Float] = []
-                                    flat.reserveCapacity(activeStroke.count * 2)
-                                    for pt in activeStroke {
-                                        let sx = Float(pt.x / max(1, imageRect.width)).clamped(to: 0...1)
-                                        let sy = Float(pt.y / max(1, imageRect.height)).clamped(to: 0...1)
-                                        flat.append((cl + sx * cw).clamped(to: 0...1))
-                                        flat.append((ct + sy * ch).clamped(to: 0...1))
-                                    }
-                                    activeStroke.removeAll()
-                                    if !flat.isEmpty {
-                                        model.addMaskBrushStroke(index: mask.index, pointsXY: flat)
-                                    }
-                                }
-                        )
-                        .position(x: imageRect.midX, y: imageRect.midY)
-
-                    // Live in-flight stroke preview
-                    if !activeStroke.isEmpty {
-                        Path { p in
-                            for (i, pt) in activeStroke.enumerated() {
-                                let absPt = CGPoint(x: imageRect.minX + pt.x, y: imageRect.minY + pt.y)
-                                if i == 0 { p.move(to: absPt) } else { p.addLine(to: absPt) }
-                            }
-                        }
-                        .stroke(
-                            isSubtract ? Color.cyan.opacity(0.45) : Color.red.opacity(0.48),
-                            style: StrokeStyle(lineWidth: outerDiam, lineCap: .round, lineJoin: .round)
-                        )
+                        .frame(width: viewportSize.width, height: viewportSize.height)
                         .allowsHitTesting(false)
                     }
 
-                    // Live circular brush cursor following the pointer!
+                    // Live circular/elliptical brush cursor following the pointer!
                     if let cursor = hoverPoint {
                         ZStack {
-                            Circle()
+                            Ellipse()
                                 .strokeBorder(
-                                    (isSubtract ? Color.orange : Color.white).opacity(0.85),
+                                    (isSubtract ? Color.orange : Color.white).opacity(0.88),
                                     style: StrokeStyle(lineWidth: 1.2, dash: [4, 3])
                                 )
-                                .frame(width: outerDiam, height: outerDiam)
-                            Circle()
+                                .frame(width: outerW, height: outerH)
+                            Ellipse()
                                 .strokeBorder(isSubtract ? Color.orange : Color.white, lineWidth: 1.5)
-                                .frame(width: innerDiam, height: innerDiam)
+                                .frame(width: innerW, height: innerH)
                             Text(isSubtract ? "−" : "+")
                                 .font(.system(size: 12, weight: .bold, design: .monospaced))
                                 .foregroundStyle(isSubtract ? Color.orange : Color.white)
@@ -665,60 +814,80 @@ struct MaskCanvasOverlay: View {
                         .position(cursor)
                         .allowsHitTesting(false)
                     }
+
+                    // Viewport-sized hit & hover layer (never expands ZStack when zoomed in!)
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .frame(width: viewportSize.width, height: viewportSize.height)
+                        .onContinuousHover { phase in
+                            switch phase {
+                            case .active(let loc):
+                                hoverPoint = imageRect.contains(loc) ? loc : nil
+                            case .ended:
+                                hoverPoint = nil
+                            }
+                        }
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { val in
+                                    let loc = val.location
+                                    hoverPoint = loc
+                                    if let last = lastStrokeScreenPt,
+                                       hypot(loc.x - last.x, loc.y - last.y) < 2.0 {
+                                        return
+                                    }
+                                    lastStrokeScreenPt = loc
+                                    activeStrokeUV.append(screenToViewUV(loc))
+                                }
+                                .onEnded { val in
+                                    if activeStrokeUV.isEmpty {
+                                        activeStrokeUV.append(screenToViewUV(val.location))
+                                    }
+                                    var flatUV: [Float] = []
+                                    flatUV.reserveCapacity(activeStrokeUV.count * 2)
+                                    for uv in activeStrokeUV {
+                                        flatUV.append(Float(uv.x))
+                                        flatUV.append(Float(uv.y))
+                                    }
+                                    activeStrokeUV.removeAll()
+                                    lastStrokeScreenPt = nil
+                                    if !flatUV.isEmpty {
+                                        let flatImg = model.maskViewPointsToImage(flatUV)
+                                        model.addMaskBrushStroke(index: mask.index, compIndex: comp.index, pointsXY: flatImg)
+                                    }
+                                }
+                        )
                 }
             }
         }
+        .frame(
+            width: viewportSize.width > 0 ? viewportSize.width : nil,
+            height: viewportSize.height > 0 ? viewportSize.height : nil,
+            alignment: .topLeading
+        )
     }
 
     private func maskPin(at point: CGPoint, color: Color, onDrag: @escaping (Float, Float, Bool) -> Void) -> some View {
-        let cl = model.extended?.crop.left ?? 0
-        let ct = model.extended?.crop.top ?? 0
-        let cw = max(0.01, (model.extended?.crop.right ?? 1) - cl)
-        let ch = max(0.01, (model.extended?.crop.bottom ?? 1) - ct)
-        return Circle()
-            .fill(color)
-            .overlay(Circle().strokeBorder(Color.black.opacity(0.7), lineWidth: 1.5))
-            .frame(width: 14, height: 14)
-            .position(point)
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { val in
-                        let sx = Float((val.location.x - imageRect.minX) / max(1, imageRect.width)).clamped(to: 0...1)
-                        let sy = Float((val.location.y - imageRect.minY) / max(1, imageRect.height)).clamped(to: 0...1)
-                        onDrag((cl + sx * cw).clamped(to: 0...1), (ct + sy * ch).clamped(to: 0...1), false)
-                    }
-                    .onEnded { val in
-                        let sx = Float((val.location.x - imageRect.minX) / max(1, imageRect.width)).clamped(to: 0...1)
-                        let sy = Float((val.location.y - imageRect.minY) / max(1, imageRect.height)).clamped(to: 0...1)
-                        onDrag((cl + sx * cw).clamped(to: 0...1), (ct + sy * ch).clamped(to: 0...1), true)
-                    }
-            )
-    }
-
-    private static func makeRubyMaskImage(alpha: Data, width: Int, height: Int) -> NSImage? {
-        guard width > 0, height > 0, alpha.count >= width * height else { return nil }
-        var rgba = [UInt8](repeating: 0, count: width * height * 4)
-        alpha.withUnsafeBytes { raw in
-            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
-            for i in 0..<(width * height) {
-                let rawA = ptr[i]
-                let a = UInt8((Int(rawA) * 125) / 255)
-                rgba[i * 4] = a
-                rgba[i * 4 + 1] = a / 6
-                rgba[i * 4 + 2] = a / 6
-                rgba[i * 4 + 3] = a
-            }
+        ZStack {
+            Circle()
+                .fill(color)
+                .overlay(Circle().strokeBorder(Color.black.opacity(0.75), lineWidth: 1.5))
+                .frame(width: 14, height: 14)
         }
-        let data = Data(rgba)
-        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
-        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let cg = CGImage(
-            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
-            bytesPerRow: width * 4, space: cs,
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
-        ) else { return nil }
-        return NSImage(cgImage: cg, size: NSSize(width: width, height: height))
+        .frame(width: 28, height: 28)
+        .contentShape(Rectangle())
+        .position(point)
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { val in
+                    let pt = screenToImage(val.location)
+                    onDrag(pt.x, pt.y, false)
+                }
+                .onEnded { val in
+                    let pt = screenToImage(val.location)
+                    onDrag(pt.x, pt.y, true)
+                }
+        )
     }
 }
 
