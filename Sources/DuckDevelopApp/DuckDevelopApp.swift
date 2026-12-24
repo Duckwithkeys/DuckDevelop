@@ -111,7 +111,6 @@ struct DuckDevelopApp: App {
                 Button("Cycle Before / After") {
                     model.cycleBeforeAfter()
                 }
-                .keyboardShortcut("\\", modifiers: [])
                 .disabled(model.pairedSource == nil)
 
                 Toggle("Show Scope HUD", isOn: $model.showScopeHUD)

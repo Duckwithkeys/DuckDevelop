@@ -239,10 +239,10 @@ private struct SettingsExportPane: View {
                 }
                 .pickerStyle(.menu)
 
-                if model.exportFormat == .jpeg || model.exportFormat == .jxl {
+                if model.exportFormat == .jpeg || model.exportFormat == .heif || model.exportFormat == .jxl {
                     LabeledContent("Quality") {
                         HStack(spacing: 10) {
-                            Slider(value: $model.exportQuality, in: 40...100)
+                            Slider(value: $model.exportQuality, in: 50...100)
                                 .frame(width: 220)
                             Text("\(Int(model.exportQuality.rounded()))%")
                                 .monospacedDigit()
@@ -254,7 +254,7 @@ private struct SettingsExportPane: View {
             } header: {
                 Text("Output")
             } footer: {
-                Text("Supported export formats are JPEG, TIFF (16-bit), and JPEG XL. Existing PNG, HEIC, and HIF files can still be opened and edited.")
+                Text("Supported export formats are JPEG, HEIF (.heic), TIFF (16-bit), and JPEG XL. Existing PNG, HEIC, and HIF files can still be opened and edited.")
             }
 
             Section {
@@ -376,15 +376,20 @@ private struct SettingsShortcutsPane: View {
             Section("Editing") {
                 shortcutRow("Undo", "⌘Z")
                 shortcutRow("Redo", "⇧⌘Z")
+                shortcutRow("White Balance Eyedropper", "W")
                 shortcutRow("Cycle Before / After", "\\")
+                shortcutRow("Toggle Mask Overlay (Masks tab)", "O")
+                shortcutRow("Shrink / Grow Mask Brush", "[  /  ]")
+                shortcutRow("Apply Crop / Cancel Tool", "Return  /  Esc")
                 shortcutRow("Save .duckdevelop recipe", "⌘S")
                 shortcutRow("Export photo", "⇧⌘E")
             }
 
             Section("Navigation & View") {
-                shortcutRow("Previous / Next photo", "⌘←  /  ⌘→")
+                shortcutRow("Previous / Next photo", "←  /  →  (or ⌘←  /  ⌘→)")
                 shortcutRow("Zoom In / Out / Fit", "⌘+  /  ⌘-  /  ⌘0")
                 shortcutRow("Zoom canvas", "Scroll Wheel")
+                shortcutRow("Pan while zoomed (Masks tab)", "Hold Space + Drag")
                 shortcutRow("Show / Hide Inspector", "⌥⌘I")
                 shortcutRow("Open Settings", "⌘,")
             }
@@ -405,7 +410,7 @@ private struct SettingsShortcutsPane: View {
 
 private struct SettingsPluginsPane: View {
     var body: some View {
-        ExtensionsSheetView()
+        ExtensionsSheetView(isEmbeddedInSettings: true)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
@@ -414,7 +419,7 @@ private struct SettingsPluginsPane: View {
 
 private struct SettingsAboutPane: View {
     private var versionString: String {
-        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.1"
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.2"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
         return "v\(short) (Build \(build))"
     }
@@ -440,8 +445,8 @@ private struct SettingsAboutPane: View {
 
                 HStack {
                     Button("Reveal App Support") {
-                        let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                            .appendingPathComponent("DuckDevelop", isDirectory: true)
+                        guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
+                        let url = base.appendingPathComponent("DuckDevelop", isDirectory: true)
                         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
                         NSWorkspace.shared.open(url)
                     }

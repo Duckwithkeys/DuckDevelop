@@ -2,9 +2,8 @@
 //  DuckGlassStyle.swift
 //  DuckDevelop
 //
-//  Matches DuckSort's macOS 26 Liquid Glass design language with native
-//  `.glassEffect(...)` on macOS 26+ and translucent material + specular
-//  hairline rim fallback on macOS 15.
+//  Matches DuckSort's macOS 27 Liquid Glass design language with native
+//  `.glassEffect(...)` and Reduce Transparency / Increase Contrast fallbacks.
 //
 
 import SwiftUI
@@ -22,24 +21,16 @@ private struct DuckGlassCapsuleModifier: ViewModifier {
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            if interactive {
-                content.glassEffect(.regular.interactive(), in: .capsule)
-            } else {
-                content.glassEffect(.regular, in: .capsule)
-            }
-        } else {
-            let strokeOpacity: Double = colorSchemeContrast == .increased ? 0.55 : 0.22
+        if reduceTransparency {
+            let strokeOpacity: Double = colorSchemeContrast == .increased ? 0.85 : 0.52
             let strokeWidth: CGFloat = colorSchemeContrast == .increased ? 1.25 : 0.75
-            if reduceTransparency {
-                content
-                    .background(Color(nsColor: .windowBackgroundColor), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color(nsColor: .separatorColor).opacity(strokeOpacity + 0.3), lineWidth: strokeWidth))
-            } else {
-                content
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().strokeBorder(.white.opacity(strokeOpacity), lineWidth: strokeWidth))
-            }
+            content
+                .background(Color(nsColor: .windowBackgroundColor), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color(nsColor: .separatorColor).opacity(strokeOpacity), lineWidth: strokeWidth))
+        } else if interactive {
+            content.glassEffect(.regular.interactive(), in: .capsule)
+        } else {
+            content.glassEffect(.regular, in: .capsule)
         }
     }
 }
@@ -50,25 +41,18 @@ private struct DuckGlassPanelModifier: ViewModifier {
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
+        if reduceTransparency {
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            let strokeOpacity: Double = colorSchemeContrast == .increased ? 0.85 : 0.48
+            let strokeWidth: CGFloat = colorSchemeContrast == .increased ? 1.25 : 0.75
+            content
+                .background(Color(nsColor: .windowBackgroundColor), in: shape)
+                .overlay(shape.strokeBorder(Color(nsColor: .separatorColor).opacity(strokeOpacity), lineWidth: strokeWidth))
+                .shadow(color: .black.opacity(0.32), radius: 16, y: 6)
+        } else {
             content
                 .glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
                 .shadow(color: .black.opacity(0.28), radius: 16, y: 6)
-        } else {
-            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            let strokeOpacity: Double = colorSchemeContrast == .increased ? 0.55 : 0.18
-            let strokeWidth: CGFloat = colorSchemeContrast == .increased ? 1.25 : 0.75
-            if reduceTransparency {
-                content
-                    .background(Color(nsColor: .windowBackgroundColor), in: shape)
-                    .overlay(shape.strokeBorder(Color(nsColor: .separatorColor).opacity(strokeOpacity + 0.3), lineWidth: strokeWidth))
-                    .shadow(color: .black.opacity(0.32), radius: 16, y: 6)
-            } else {
-                content
-                    .background(.regularMaterial, in: shape)
-                    .overlay(shape.strokeBorder(.white.opacity(strokeOpacity), lineWidth: strokeWidth))
-                    .shadow(color: .black.opacity(0.32), radius: 16, y: 6)
-            }
         }
     }
 }
@@ -79,14 +63,12 @@ private struct DuckGlassTintedCapsuleModifier: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            if interactive {
-                content.glassEffect(.regular.tint(tint).interactive(), in: .capsule)
-            } else {
-                content.glassEffect(.regular.tint(tint), in: .capsule)
-            }
+        if reduceTransparency {
+            content.background(tint, in: Capsule())
+        } else if interactive {
+            content.glassEffect(.regular.tint(tint).interactive(), in: .capsule)
         } else {
-            content.background(reduceTransparency ? tint : tint.opacity(0.92), in: Capsule())
+            content.glassEffect(.regular.tint(tint), in: .capsule)
         }
     }
 }

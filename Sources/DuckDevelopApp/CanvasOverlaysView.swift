@@ -783,104 +783,118 @@ struct CropBoxOverlay: View {
                 .position(x: box.midX, y: box.midY)
                 .allowsHitTesting(false)
 
-            handle(at: CGPoint(x: box.minX, y: box.minY), isCorner: true) { s, dx, dy in
+            handle(at: CGPoint(x: box.minX, y: box.minY), kind: .corner) { s, dx, dy in
                 guard let k = lockedNormRatio, k > 0 else {
                     onUpdate((s.l + dx).clamped(to: 0...(s.r - 0.06)), (s.t + dy).clamped(to: 0...(s.b - 0.06)), s.r, s.b)
                     return
                 }
-                let minH = max(0.06, 0.06 / k)
-                let maxH = max(minH, min(s.b, s.r / k))
+                let availMaxH = min(s.b, s.r / k)
+                guard availMaxH > 1e-4 else { return }
+                let minH = min(availMaxH, max(0.06, 0.06 / k))
                 let rawH = max(s.b - (s.t + dy), (s.r - (s.l + dx)) / k)
-                let h = rawH.clamped(to: minH...maxH)
+                let h = rawH.clamped(to: minH...availMaxH)
                 let w = h * k
-                onUpdate(s.r - w, s.b - h, s.r, s.b)
+                onUpdate((s.r - w).clamped(to: 0...1), (s.b - h).clamped(to: 0...1), s.r, s.b)
             }
-            handle(at: CGPoint(x: box.maxX, y: box.minY), isCorner: true) { s, dx, dy in
+            handle(at: CGPoint(x: box.maxX, y: box.minY), kind: .corner) { s, dx, dy in
                 guard let k = lockedNormRatio, k > 0 else {
                     onUpdate(s.l, (s.t + dy).clamped(to: 0...(s.b - 0.06)), (s.r + dx).clamped(to: (s.l + 0.06)...1), s.b)
                     return
                 }
-                let minH = max(0.06, 0.06 / k)
-                let maxH = max(minH, min(s.b, (1 - s.l) / k))
+                let availMaxH = min(s.b, (1 - s.l) / k)
+                guard availMaxH > 1e-4 else { return }
+                let minH = min(availMaxH, max(0.06, 0.06 / k))
                 let rawH = max(s.b - (s.t + dy), ((s.r + dx) - s.l) / k)
-                let h = rawH.clamped(to: minH...maxH)
+                let h = rawH.clamped(to: minH...availMaxH)
                 let w = h * k
-                onUpdate(s.l, s.b - h, s.l + w, s.b)
+                onUpdate(s.l, (s.b - h).clamped(to: 0...1), (s.l + w).clamped(to: 0...1), s.b)
             }
-            handle(at: CGPoint(x: box.minX, y: box.maxY), isCorner: true) { s, dx, dy in
+            handle(at: CGPoint(x: box.minX, y: box.maxY), kind: .corner) { s, dx, dy in
                 guard let k = lockedNormRatio, k > 0 else {
                     onUpdate((s.l + dx).clamped(to: 0...(s.r - 0.06)), s.t, s.r, (s.b + dy).clamped(to: (s.t + 0.06)...1))
                     return
                 }
-                let minH = max(0.06, 0.06 / k)
-                let maxH = max(minH, min(1 - s.t, s.r / k))
+                let availMaxH = min(1 - s.t, s.r / k)
+                guard availMaxH > 1e-4 else { return }
+                let minH = min(availMaxH, max(0.06, 0.06 / k))
                 let rawH = max((s.b + dy) - s.t, (s.r - (s.l + dx)) / k)
-                let h = rawH.clamped(to: minH...maxH)
+                let h = rawH.clamped(to: minH...availMaxH)
                 let w = h * k
-                onUpdate(s.r - w, s.t, s.r, s.t + h)
+                onUpdate((s.r - w).clamped(to: 0...1), s.t, s.r, (s.t + h).clamped(to: 0...1))
             }
-            handle(at: CGPoint(x: box.maxX, y: box.maxY), isCorner: true) { s, dx, dy in
+            handle(at: CGPoint(x: box.maxX, y: box.maxY), kind: .corner) { s, dx, dy in
                 guard let k = lockedNormRatio, k > 0 else {
                     onUpdate(s.l, s.t, (s.r + dx).clamped(to: (s.l + 0.06)...1), (s.b + dy).clamped(to: (s.t + 0.06)...1))
                     return
                 }
-                let minH = max(0.06, 0.06 / k)
-                let maxH = max(minH, min(1 - s.t, (1 - s.l) / k))
+                let availMaxH = min(1 - s.t, (1 - s.l) / k)
+                guard availMaxH > 1e-4 else { return }
+                let minH = min(availMaxH, max(0.06, 0.06 / k))
                 let rawH = max((s.b + dy) - s.t, ((s.r + dx) - s.l) / k)
-                let h = rawH.clamped(to: minH...maxH)
+                let h = rawH.clamped(to: minH...availMaxH)
                 let w = h * k
-                onUpdate(s.l, s.t, s.l + w, s.t + h)
+                onUpdate(s.l, s.t, (s.l + w).clamped(to: 0...1), (s.t + h).clamped(to: 0...1))
             }
 
-            handle(at: CGPoint(x: box.midX, y: box.minY), isCorner: false) { s, _, dy in
+            handle(at: CGPoint(x: box.midX, y: box.minY), kind: .horizontalEdge) { s, _, dy in
                 guard let k = lockedNormRatio, k > 0 else {
                     onUpdate(s.l, (s.t + dy).clamped(to: 0...(s.b - 0.06)), s.r, s.b)
                     return
                 }
                 let midX = (s.l + s.r) * 0.5
-                let minH = max(0.06, 0.06 / k)
-                let maxH = max(minH, min(s.b, min(midX, 1 - midX) * 2 / k))
-                let h = (s.b - (s.t + dy)).clamped(to: minH...maxH)
+                let availMaxH = min(s.b, min(midX, 1 - midX) * 2 / k)
+                guard availMaxH > 1e-4 else { return }
+                let minH = min(availMaxH, max(0.06, 0.06 / k))
+                let h = (s.b - (s.t + dy)).clamped(to: minH...availMaxH)
                 let w = h * k
-                onUpdate(midX - w * 0.5, s.b - h, midX + w * 0.5, s.b)
+                onUpdate((midX - w * 0.5).clamped(to: 0...1), (s.b - h).clamped(to: 0...1), (midX + w * 0.5).clamped(to: 0...1), s.b)
             }
-            handle(at: CGPoint(x: box.midX, y: box.maxY), isCorner: false) { s, _, dy in
+            handle(at: CGPoint(x: box.midX, y: box.maxY), kind: .horizontalEdge) { s, _, dy in
                 guard let k = lockedNormRatio, k > 0 else {
                     onUpdate(s.l, s.t, s.r, (s.b + dy).clamped(to: (s.t + 0.06)...1))
                     return
                 }
                 let midX = (s.l + s.r) * 0.5
-                let minH = max(0.06, 0.06 / k)
-                let maxH = max(minH, min(1 - s.t, min(midX, 1 - midX) * 2 / k))
-                let h = ((s.b + dy) - s.t).clamped(to: minH...maxH)
+                let availMaxH = min(1 - s.t, min(midX, 1 - midX) * 2 / k)
+                guard availMaxH > 1e-4 else { return }
+                let minH = min(availMaxH, max(0.06, 0.06 / k))
+                let h = ((s.b + dy) - s.t).clamped(to: minH...availMaxH)
                 let w = h * k
-                onUpdate(midX - w * 0.5, s.t, midX + w * 0.5, s.t + h)
+                onUpdate((midX - w * 0.5).clamped(to: 0...1), s.t, (midX + w * 0.5).clamped(to: 0...1), (s.t + h).clamped(to: 0...1))
             }
-            handle(at: CGPoint(x: box.minX, y: box.midY), isCorner: false) { s, dx, _ in
+            handle(at: CGPoint(x: box.minX, y: box.midY), kind: .verticalEdge) { s, dx, _ in
                 guard let k = lockedNormRatio, k > 0 else {
                     onUpdate((s.l + dx).clamped(to: 0...(s.r - 0.06)), s.t, s.r, s.b)
                     return
                 }
                 let midY = (s.t + s.b) * 0.5
-                let minW = max(0.06, 0.06 * k)
-                let maxW = max(minW, min(s.r, min(midY, 1 - midY) * 2 * k))
-                let w = (s.r - (s.l + dx)).clamped(to: minW...maxW)
+                let availMaxW = min(s.r, min(midY, 1 - midY) * 2 * k)
+                guard availMaxW > 1e-4 else { return }
+                let minW = min(availMaxW, max(0.06, 0.06 * k))
+                let w = (s.r - (s.l + dx)).clamped(to: minW...availMaxW)
                 let h = w / k
-                onUpdate(s.r - w, midY - h * 0.5, s.r, midY + h * 0.5)
+                onUpdate((s.r - w).clamped(to: 0...1), (midY - h * 0.5).clamped(to: 0...1), s.r, (midY + h * 0.5).clamped(to: 0...1))
             }
-            handle(at: CGPoint(x: box.maxX, y: box.midY), isCorner: false) { s, dx, _ in
+            handle(at: CGPoint(x: box.maxX, y: box.midY), kind: .verticalEdge) { s, dx, _ in
                 guard let k = lockedNormRatio, k > 0 else {
                     onUpdate(s.l, s.t, (s.r + dx).clamped(to: (s.l + 0.06)...1), s.b)
                     return
                 }
                 let midY = (s.t + s.b) * 0.5
-                let minW = max(0.06, 0.06 * k)
-                let maxW = max(minW, min(1 - s.l, min(midY, 1 - midY) * 2 * k))
-                let w = ((s.r + dx) - s.l).clamped(to: minW...maxW)
+                let availMaxW = min(1 - s.l, min(midY, 1 - midY) * 2 * k)
+                guard availMaxW > 1e-4 else { return }
+                let minW = min(availMaxW, max(0.06, 0.06 * k))
+                let w = ((s.r + dx) - s.l).clamped(to: minW...availMaxW)
                 let h = w / k
-                onUpdate(s.l, midY - h * 0.5, s.l + w, midY + h * 0.5)
+                onUpdate(s.l, (midY - h * 0.5).clamped(to: 0...1), (s.l + w).clamped(to: 0...1), (midY + h * 0.5).clamped(to: 0...1))
             }
         }
+    }
+
+    private enum HandleKind {
+        case corner
+        case horizontalEdge
+        case verticalEdge
     }
 
     private func captureStart() -> (l: Float, t: Float, r: Float, b: Float) {
@@ -891,14 +905,18 @@ struct CropBoxOverlay: View {
 
     private func handle(
         at point: CGPoint,
-        isCorner: Bool,
+        kind: HandleKind,
         onDrag: @escaping ((l: Float, t: Float, r: Float, b: Float), Float, Float) -> Void
     ) -> some View {
-        RoundedRectangle(cornerRadius: isCorner ? 3 : 2)
+        let isCorner = (kind == .corner)
+        let visualW: CGFloat = kind == .corner ? 14 : (kind == .horizontalEdge ? 18 : 6)
+        let visualH: CGFloat = kind == .corner ? 14 : (kind == .horizontalEdge ? 6 : 18)
+        return RoundedRectangle(cornerRadius: isCorner ? 3 : 2)
             .fill(Color.white)
             .overlay(RoundedRectangle(cornerRadius: isCorner ? 3 : 2).strokeBorder(Color.black.opacity(0.65), lineWidth: 1.2))
-            .frame(width: isCorner ? 14 : 18, height: isCorner ? 14 : 6)
-            .contentShape(Rectangle().size(width: 28, height: 28))
+            .frame(width: visualW, height: visualH)
+            .frame(width: 28, height: 28)
+            .contentShape(Rectangle())
             .position(point)
             .gesture(
                 DragGesture(minimumDistance: 0)

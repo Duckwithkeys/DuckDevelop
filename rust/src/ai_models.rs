@@ -174,20 +174,21 @@ pub fn download_pack(id: &str) -> Result<(), String> {
     if is_pack_installed(id) {
         return Ok(());
     }
-    if id == "lensfun" {
-        let dir = lensfun_dir();
-        let prog = lensfun::Progress::default();
-        return lensfun::install(&dir, &lensfun::Source::Lensfun, &prog)
-            .map(|_| ())
-            .map_err(|e| e.to_string());
-    }
-
-    let dir = pack_dir(id).ok_or_else(|| format!("Unknown model pack: {id}"))?;
-    let files = pack_files(id).ok_or_else(|| format!("Unknown model pack: {id}"))?;
-    let total: u64 = files.iter().map(|f| f.size_bytes).sum();
+    let total: u64 = if id == "lensfun" {
+        1
+    } else {
+        pack_files(id)
+            .ok_or_else(|| format!("Unknown model pack: {id}"))?
+            .iter()
+            .map(|f| f.size_bytes)
+            .sum()
+    };
     let prog = Arc::new(ModelProgress::default());
     {
         let mut map = active_downloads().lock().unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(id) {
+            return Err(format!("Download already in progress for {id}"));
+        }
         map.insert(
             id.to_string(),
             ActiveDownload {
@@ -196,12 +197,28 @@ pub fn download_pack(id: &str) -> Result<(), String> {
             },
         );
     }
-    let res = install_models(&dir, &files, None, &prog).map_err(|e| e.to_string());
-    active_downloads()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(id);
-    res
+    struct ActiveGuard<'a>(&'a str);
+    impl Drop for ActiveGuard<'_> {
+        fn drop(&mut self) {
+            active_downloads()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(self.0);
+        }
+    }
+    let _guard = ActiveGuard(id);
+
+    if id == "lensfun" {
+        let dir = lensfun_dir();
+        let lf_prog = lensfun::Progress::default();
+        return lensfun::install(&dir, &lensfun::Source::Lensfun, &lf_prog)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+    }
+
+    let dir = pack_dir(id).ok_or_else(|| format!("Unknown model pack: {id}"))?;
+    let files = pack_files(id).ok_or_else(|| format!("Unknown model pack: {id}"))?;
+    install_models(&dir, &files, None, &prog).map_err(|e| e.to_string())
 }
 
 /// Runs Subject (or inverted Background) or Sky ONNX segmentation on an 8-bit
@@ -214,7 +231,10 @@ pub fn generate_mask_bitmap(
     height: u32,
     crop: [f32; 4],
 ) -> Result<(String, u32, u32), String> {
-    let expected = (width as usize) * (height as usize) * 4;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Frame dimensions overflow".to_string())?;
     if width == 0 || height == 0 || rgba.len() < expected {
         return Err("Invalid frame dimensions for AI mask".into());
     }
@@ -280,10 +300,18 @@ pub fn generate_mask_bitmap(
         _ => {}
     }
 
-    let cl = crop[0].clamp(0.0, 0.99);
-    let ct = crop[1].clamp(0.0, 0.99);
-    let cr = crop[2].clamp(cl + 0.01, 1.0);
-    let cb = crop[3].clamp(ct + 0.01, 1.0);
+    if cov_w == 0 || cov_h == 0 || cov_data.len() < cov_w.saturating_mul(cov_h) {
+        return Err("AI mask model returned empty coverage".into());
+    }
+
+    let c0 = if crop[0].is_finite() { crop[0] } else { 0.0 };
+    let c1 = if crop[1].is_finite() { crop[1] } else { 0.0 };
+    let c2 = if crop[2].is_finite() { crop[2] } else { 1.0 };
+    let c3 = if crop[3].is_finite() { crop[3] } else { 1.0 };
+    let cl = c0.clamp(0.0, 0.99);
+    let ct = c1.clamp(0.0, 0.99);
+    let cr = c2.clamp(cl + 0.01, 1.0);
+    let cb = c3.clamp(ct + 0.01, 1.0);
     let is_cropped = cl > 0.0005 || ct > 0.0005 || cr < 0.9995 || cb < 0.9995;
 
     let (bw, bh, final_data) = if is_cropped {

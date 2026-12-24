@@ -119,6 +119,14 @@ struct FilmstripItem: Identifiable, Equatable {
     var thumbnail: NSImage?
     var rating: Int = 0
     var flag: PhotoFlag = .none
+    var hasEditSidecar: Bool = false
+}
+
+enum HistoryDomain: Sendable, Equatable {
+    case engine(steps: Int)
+    case fx
+    case repair
+    case metadata
 }
 
 struct HistoryEntry: Identifiable, Sendable {
@@ -126,11 +134,13 @@ struct HistoryEntry: Identifiable, Sendable {
     let title: String
     let timestamp: Date
     let fxSnapshot: DevelopFXSidecar?
+    let domain: HistoryDomain
 
-    init(title: String, timestamp: Date, fxSnapshot: DevelopFXSidecar? = nil) {
+    init(title: String, timestamp: Date, fxSnapshot: DevelopFXSidecar? = nil, domain: HistoryDomain = .engine(steps: 1)) {
         self.title = title
         self.timestamp = timestamp
         self.fxSnapshot = fxSnapshot
+        self.domain = domain
     }
 }
 
@@ -256,10 +266,14 @@ enum XMPRatingFlagStore {
             labelVal = ""
         }
         if var text = try? String(contentsOf: xmpURL, encoding: .utf8), text.contains("rdf:Description") {
+            text = ensureXmlns(in: text, prefix: "xmp", uri: "http://ns.adobe.com/xap/1.0/")
+            text = ensureXmlns(in: text, prefix: "digiKam", uri: "http://www.digikam.org/ns/1.0/")
             text = replaceOrInsertAttr(in: text, key: "xmp:Rating", value: "\(rating)")
             text = replaceOrInsertAttr(in: text, key: "digiKam:PickLabel", value: "\(pickVal)")
             if !labelVal.isEmpty {
                 text = replaceOrInsertAttr(in: text, key: "xmp:Label", value: labelVal)
+            } else {
+                text = removeAttr(in: text, key: "xmp:Label")
             }
             try? text.write(to: xmpURL, atomically: true, encoding: .utf8)
             return
@@ -285,6 +299,26 @@ enum XMPRatingFlagStore {
               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               let range = Range(match.range(at: 1), in: text) else { return nil }
         return Int(text[range])
+    }
+
+    private static func ensureXmlns(in text: String, prefix: String, uri: String) -> String {
+        if text.contains("xmlns:\(prefix)=") { return text }
+        if let range = text.range(of: "<rdf:Description") {
+            var copy = text
+            copy.insert(contentsOf: " xmlns:\(prefix)=\"\(uri)\"", at: range.upperBound)
+            return copy
+        }
+        return text
+    }
+
+    private static func removeAttr(in text: String, key: String) -> String {
+        let pattern = #"\s*"# + NSRegularExpression.escapedPattern(for: key) + #"="[^"]*""#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        return regex.stringByReplacingMatches(
+            in: text,
+            range: NSRange(text.startIndex..., in: text),
+            withTemplate: ""
+        )
     }
 
     private static func replaceOrInsertAttr(in text: String, key: String, value: String) -> String {
@@ -401,6 +435,25 @@ final class DuckDevelopModel: ObservableObject {
     func saveFXSidecar() {
         guard let url = pairedSource?.activeURL else { return }
         try? currentFXSidecar.save(for: url)
+        refreshCurrentFilmstripSidecarBadge()
+    }
+
+    private func refreshCurrentFilmstripSidecarBadge() {
+        guard currentFilmstripIndex >= 0, currentFilmstripIndex < filmstrip.count else { return }
+        let src = filmstrip[currentFilmstripIndex].source
+        filmstrip[currentFilmstripIndex].hasEditSidecar = Self.hasEditSidecarOnDisk(for: src)
+    }
+
+    nonisolated static func hasEditSidecarOnDisk(for source: PairedPhotoSource) -> Bool {
+        let fm = FileManager.default
+        if let sidecar = source.recipeSidecarURL, fm.fileExists(atPath: sidecar.path) {
+            return true
+        }
+        if let active = source.activeURL,
+           fm.fileExists(atPath: DevelopFXSidecar.sidecarURL(for: active).path) {
+            return true
+        }
+        return false
     }
 
     func loadFXSidecar(for source: PairedPhotoSource) {
@@ -455,7 +508,7 @@ final class DuckDevelopModel: ObservableObject {
 
     // MARK: - Phase 3 Depth Engine Actions
 
-    private func makeRustDepthParams(_ fx: DepthEffectsFX) -> DepthEffectsParams {
+    nonisolated static func makeRustDepthParams(_ fx: DepthEffectsFX) -> DepthEffectsParams {
         DepthEffectsParams(
             blurEnabled: fx.blurEnabled,
             focalDepth: fx.focalDepth,
@@ -507,7 +560,7 @@ final class DuckDevelopModel: ObservableObject {
         isDepthFocusPickerActive = false
         recompositePreviewFX()
         saveFXSidecar()
-        recordHistory("Reset Depth Effects")
+        recordHistory("Reset Depth Effects", domain: .fx)
     }
 
     func pickDepthFocusAtNormalizedPoint(_ nx: CGFloat, _ ny: CGFloat) {
@@ -528,9 +581,10 @@ final class DuckDevelopModel: ObservableObject {
     func scheduleDepthEffectsRender(held: Bool) {
         guard depthFX.isActive,
               let base = baseRenderedCG,
+              let expectedKey = currentKey,
               let modelURL = AIModelPack.depthAnythingV2.onnxModelURL else { return }
         let fxSnapshot = depthFX
-        let rustParams = makeRustDepthParams(fxSnapshot)
+        let rustParams = Self.makeRustDepthParams(fxSnapshot)
         let existingDepth = cachedDepthMap
         let baseW = UInt32(base.width)
         let baseH = UInt32(base.height)
@@ -577,7 +631,7 @@ final class DuckDevelopModel: ObservableObject {
                     height: Int(processed.height)
                 )
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.currentKey == expectedKey, !Task.isCancelled else { return }
                     self.isEstimatingDepth = false
                     self.cachedDepthMap = depthMap
                     self.cachedDepthEffectsCG = outCG
@@ -588,8 +642,9 @@ final class DuckDevelopModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.isEstimatingDepth = false
-                    self?.statusBanner = "Depth engine failed: \(Self.friendlyMessage(error))"
+                    guard let self, self.currentKey == expectedKey else { return }
+                    self.isEstimatingDepth = false
+                    self.statusBanner = "Depth engine failed: \(Self.friendlyMessage(error))"
                 }
             }
         }
@@ -617,7 +672,7 @@ final class DuckDevelopModel: ObservableObject {
                     height: frame.height
                 )
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.currentKey == key else { return }
                     self.isEstimatingDepth = false
                     self.cachedMaskSpaceDepthMap = depthMap
                     self.statusBanner = "Adjust Far/Near sliders or click photo to center depth band"
@@ -627,9 +682,10 @@ final class DuckDevelopModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.isEstimatingDepth = false
-                    self?.isDepthRangePreviewActive = false
-                    self?.statusBanner = "Depth preview failed: \(Self.friendlyMessage(error))"
+                    guard let self, self.currentKey == key else { return }
+                    self.isEstimatingDepth = false
+                    self.isDepthRangePreviewActive = false
+                    self.statusBanner = "Depth preview failed: \(Self.friendlyMessage(error))"
                 }
             }
         }
@@ -737,7 +793,7 @@ final class DuckDevelopModel: ObservableObject {
                     coverage: mask.coverage
                 )
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.currentKey == key else { return }
                     self.isGeneratingAIMask = false
                     self.cachedMaskSpaceDepthMap = depthMap
                     self.extended = ext
@@ -755,8 +811,9 @@ final class DuckDevelopModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.isGeneratingAIMask = false
-                    self?.statusBanner = "Depth mask failed: \(Self.friendlyMessage(error))"
+                    guard let self, self.currentKey == key else { return }
+                    self.isGeneratingAIMask = false
+                    self.statusBanner = "Depth mask failed: \(Self.friendlyMessage(error))"
                 }
             }
         }
@@ -777,7 +834,7 @@ final class DuckDevelopModel: ObservableObject {
             if cubeLUTIntensity <= 0.01 { cubeLUTIntensity = 1.0 }
             saveFXSidecar()
             recompositePreviewFX()
-            recordHistory("Applied LUT: \(parsed.title)")
+            recordHistory("Applied LUT: \(parsed.title)", domain: .fx)
             statusBanner = "Loaded 3D LUT “\(parsed.title)” (\(parsed.dimension)³)"
         } catch {
             statusBanner = "LUT error: \(error.localizedDescription)"
@@ -789,7 +846,7 @@ final class DuckDevelopModel: ObservableObject {
         activeCubeLUTPath = nil
         saveFXSidecar()
         recompositePreviewFX()
-        recordHistory("Cleared 3D LUT")
+        recordHistory("Cleared 3D LUT", domain: .fx)
     }
 
     func setCubeLUTIntensity(_ value: Float, held: Bool) {
@@ -899,18 +956,21 @@ final class DuckDevelopModel: ObservableObject {
         setControl(id: "transform_scale", value: sol.scale, held: false)
         isGuidedPerspectiveActive = false
         perspectiveGuides = []
-        recordHistory("Guided Perspective (Upright)")
         statusBanner = "Applied Guided Perspective"
     }
 
     func resetPerspectiveTransform() {
+        guard let editor, let key = currentKey else { return }
         perspectiveGuides = []
         isGuidedPerspectiveActive = false
-        resetControl(id: "transform_vertical")
-        resetControl(id: "transform_horizontal")
-        resetControl(id: "transform_rotate")
-        resetControl(id: "transform_scale")
-        recordHistory("Reset Perspective")
+        _ = try? editor.setParameter(key: key, name: "transform_vertical", value: 0, held: true)
+        _ = try? editor.setParameter(key: key, name: "transform_horizontal", value: 0, held: true)
+        _ = try? editor.setParameter(key: key, name: "transform_rotate", value: 0, held: true)
+        if let updated = try? editor.setParameter(key: key, name: "transform_scale", value: 1.0, held: false) {
+            controls[updated.id] = updated
+        }
+        refreshExtended()
+        refreshHistoryAndState(label: "Reset Perspective")
     }
 
     func addSkinRetouchStroke(pointsXY: [Float]) {
@@ -923,7 +983,7 @@ final class DuckDevelopModel: ObservableObject {
         ))
         scheduleRetouchFXRender()
         saveFXSidecar()
-        recordHistory("Skin Retouch")
+        recordHistory("Skin Retouch", domain: .fx)
     }
 
     func updateSkinRetouchSettings(held: Bool) {
@@ -935,7 +995,7 @@ final class DuckDevelopModel: ObservableObject {
         scheduleRetouchFXRender()
         if !held {
             saveFXSidecar()
-            recordHistory("Skin Retouch Adjust")
+            recordHistory("Skin Retouch Adjust", domain: .fx)
         }
     }
 
@@ -944,7 +1004,7 @@ final class DuckDevelopModel: ObservableObject {
         skinRetouchStrokes.removeLast()
         scheduleRetouchFXRender()
         saveFXSidecar()
-        recordHistory("Undo Skin Retouch")
+        recordHistory("Undo Skin Retouch", domain: .fx)
     }
 
     func clearSkinRetouchStrokes() {
@@ -954,7 +1014,7 @@ final class DuckDevelopModel: ObservableObject {
         isComparingSkinRetouch = false
         scheduleRetouchFXRender()
         saveFXSidecar()
-        recordHistory("Clear Skin Retouch")
+        recordHistory("Clear Skin Retouch", domain: .fx)
     }
 
     func scheduleRetouchFXRender() {
@@ -964,7 +1024,7 @@ final class DuckDevelopModel: ObservableObject {
             recompositePreviewFX()
             return
         }
-        guard let base = baseRenderedCG else { return }
+        guard let base = baseRenderedCG, let expectedKey = currentKey else { return }
         let skin = skinRetouchStrokes.map {
             SkinRetouchStrokeFfi(radius: $0.radius, strength: $0.strength, texturePreserve: $0.texturePreserve, pointsXy: $0.pointsXY)
         }
@@ -978,13 +1038,14 @@ final class DuckDevelopModel: ObservableObject {
                 if Task.isCancelled { return }
                 let outCG = OnnxImageHelpers.makeCGImage(rgba: res.rgba, width: Int(bw), height: Int(bh))
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.currentKey == expectedKey, !Task.isCancelled else { return }
                     self.cachedRetouchFXCG = outCG
                     self.recompositePreviewFX()
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.statusBanner = "Retouch error: \(Self.friendlyMessage(error))"
+                    guard let self, self.currentKey == expectedKey else { return }
+                    self.statusBanner = "Retouch error: \(Self.friendlyMessage(error))"
                 }
             }
         }
@@ -1005,9 +1066,8 @@ final class DuckDevelopModel: ObservableObject {
                     width: Int(latestFrameWidth),
                     height: Int(latestFrameHeight),
                     rgba: rgba,
-                    revision: shownRevision &+ 1
+                    revision: allocateTextureRevision()
                 )
-                shownRevision &+= 1
             } else {
                 previewBuffer = nil
             }
@@ -1050,6 +1110,7 @@ final class DuckDevelopModel: ObservableObject {
     @Published var canUndoRepair = false
     private var repairUndoStack: [NSImage] = []
     private var appliedRepairOps: [AppliedRepairOp] = []
+    private var repairRedoOps: [AppliedRepairOp] = []
 
     var hasRepairStrokes: Bool {
         repairStrokes.contains { !$0.erase && !$0.points.isEmpty }
@@ -1074,6 +1135,7 @@ final class DuckDevelopModel: ObservableObject {
     func applyRepairStroke() {
         guard let img = previewImage,
               let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let expectedKey = currentKey,
               hasRepairStrokes else { return }
 
         let beforeImage = img
@@ -1089,7 +1151,8 @@ final class DuckDevelopModel: ObservableObject {
             statusBanner = "Running LaMa AI Object Removal..."
         }
 
-        Task.detached(priority: .userInitiated) {
+        repairReplayTask?.cancel()
+        repairReplayTask = Task.detached(priority: .userInitiated) {
             do {
                 let resultCG: CGImage
                 switch mode {
@@ -1102,8 +1165,9 @@ final class DuckDevelopModel: ObservableObject {
                 case .clone:
                     guard let src = srcPt else {
                         await MainActor.run { [weak self] in
-                            self?.isApplyingRepair = false
-                            self?.statusBanner = "⌥-click on the photo first to set a Clone source point."
+                            guard let self, self.currentKey == expectedKey else { return }
+                            self.isApplyingRepair = false
+                            self.statusBanner = "⌥-click on the photo first to set a Clone source point."
                         }
                         return
                     }
@@ -1116,6 +1180,7 @@ final class DuckDevelopModel: ObservableObject {
                         opacity: opacity
                     )
                 }
+                if Task.isCancelled { return }
                 let op = AppliedRepairOp(
                     mode: mode,
                     strokes: strokes,
@@ -1126,10 +1191,11 @@ final class DuckDevelopModel: ObservableObject {
                 )
                 let outImage = NSImage(cgImage: resultCG, size: NSSize(width: resultCG.width, height: resultCG.height))
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.currentKey == expectedKey, !Task.isCancelled else { return }
                     self.repairUndoStack.append(beforeImage)
                     if self.repairUndoStack.count > 12 { self.repairUndoStack.removeFirst() }
                     self.appliedRepairOps.append(op)
+                    self.repairRedoOps.removeAll()
                     self.canUndoRepair = true
                     self.previewImage = outImage
                     self.previewBuffer = nil
@@ -1143,15 +1209,16 @@ final class DuckDevelopModel: ObservableObject {
                     }
                     self.repairStrokes.removeAll()
                     self.isApplyingRepair = false
-                    self.recordHistory(mode == .aiRemove ? "AI Remove (LaMa)" : "Clone Stamp")
+                    self.recordHistory(mode == .aiRemove ? "AI Remove (LaMa)" : "Clone Stamp", domain: .repair)
                     if mode == .aiRemove {
                         self.statusBanner = "AI Remove applied"
                     }
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.isApplyingRepair = false
-                    self?.statusBanner = "Repair failed: \(error.localizedDescription)"
+                    guard let self, self.currentKey == expectedKey else { return }
+                    self.isApplyingRepair = false
+                    self.statusBanner = "Repair failed: \(error.localizedDescription)"
                 }
             }
         }
@@ -1389,13 +1456,14 @@ final class DuckDevelopModel: ObservableObject {
                     )
                 }
                 await MainActor.run { [weak self] in
-                    guard let self, self.isObjectSelectActive else { return }
+                    guard let self, self.currentKey == key, self.isObjectSelectActive else { return }
                     self.samPreviewMask = mask
                     self.samPreviewImage = preview
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.statusBanner = "SAM predict failed: \(Self.friendlyMessage(error))"
+                    guard let self, self.currentKey == key else { return }
+                    self.statusBanner = "SAM predict failed: \(Self.friendlyMessage(error))"
                 }
             }
         }
@@ -1519,7 +1587,7 @@ final class DuckDevelopModel: ObservableObject {
                     coverage: mask.coverage
                 )
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.currentKey == key else { return }
                     self.isGeneratingAIMask = false
                     self.extended = ext
                     let mIdx = addToMask ?? (ext.masks.last?.index ?? 0)
@@ -1536,8 +1604,9 @@ final class DuckDevelopModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.isGeneratingAIMask = false
-                    self?.statusBanner = "BiRefNet failed: \(Self.friendlyMessage(error))"
+                    guard let self, self.currentKey == key else { return }
+                    self.isGeneratingAIMask = false
+                    self.statusBanner = "BiRefNet failed: \(Self.friendlyMessage(error))"
                 }
             }
         }
@@ -1592,7 +1661,7 @@ final class DuckDevelopModel: ObservableObject {
                     )
                 }
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.currentKey == key else { return }
                     self.isGeneratingAIMask = false
                     self.extended = ext
                     let mIdx = target?.maskIndex ?? addToMask ?? (ext.masks.last?.index ?? 0)
@@ -1613,8 +1682,9 @@ final class DuckDevelopModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.isGeneratingAIMask = false
-                    self?.statusBanner = "Portrait mask failed: \(Self.friendlyMessage(error))"
+                    guard let self, self.currentKey == key else { return }
+                    self.isGeneratingAIMask = false
+                    self.statusBanner = "Portrait mask failed: \(Self.friendlyMessage(error))"
                 }
             }
         }
@@ -1800,15 +1870,23 @@ final class DuckDevelopModel: ObservableObject {
     private let relay = FrameRelay()
     var currentKey: UInt64?
     private var shownRevision: UInt64 = 0
+    private var nextTextureRevision: UInt64 = 1
     private var latestFrameRGBA: Data?
     private var latestFrameWidth: UInt32 = 0
     private var latestFrameHeight: UInt32 = 0
-    private var downloadPollTimer: Timer?
+    nonisolated(unsafe) private var downloadPollTimer: Timer?
+    nonisolated(unsafe) private var duckSortObserver: NSObjectProtocol?
     private var autoSaveTask: Task<Void, Never>?
     private var pendingResetSidecarDeletion = false
     private var viewportRegionTask: Task<Void, Never>?
     private var repairReplayTask: Task<Void, Never>?
     private var isInRegionView = false
+
+    private func allocateTextureRevision() -> UInt64 {
+        nextTextureRevision &+= 1
+        if nextTextureRevision == .max { nextTextureRevision = 1 }
+        return nextTextureRevision
+    }
 
     init() {
         setupEngine()
@@ -1816,8 +1894,15 @@ final class DuckDevelopModel: ObservableObject {
         registerDuckSortCommandListener()
     }
 
+    deinit {
+        if let observer = duckSortObserver {
+            DistributedNotificationCenter.default().removeObserver(observer)
+        }
+        downloadPollTimer?.invalidate()
+    }
+
     private func registerDuckSortCommandListener() {
-        DistributedNotificationCenter.default().addObserver(
+        duckSortObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.ducksort.duckdevelop.command"),
             object: nil,
             queue: .main
@@ -1857,36 +1942,30 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     func batchExportToDirectory(_ outDir: URL, format: ExportFormat, quality: UInt8) {
-        guard let editor, !filmstrip.isEmpty else { return }
+        guard !filmstrip.isEmpty else { return }
         if history?.unsaved == true { saveRecipe() }
         let items = filmstrip.map { $0.source }
         isExporting = true
         statusBanner = "Exporting \(items.count) photos for DuckSort..."
-        Task.detached(priority: .userInitiated) {
-            var done = 0
-            for src in items {
-                guard let photoURL = src.activeURL else { continue }
-                let sidecar = src.recipeSidecarURL
-                let recipePath = sidecar.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0.path : nil }
-                let destURL = outDir.appendingPathComponent("\(src.baseName).\(format.fileExtension)")
-                do {
-                    let key = editor.ask()
-                    _ = try editor.open(key: key, path: photoURL.path, recipePath: recipePath)
-                    let snap = try editor.snapshot(key: key)
-                    _ = try snap.exportWithQuality(path: destURL.path, quality: quality)
-                    done += 1
-                    let progressDone = done
-                    await MainActor.run { [weak self] in
-                        self?.statusBanner = "Exported \(progressDone) / \(items.count)..."
-                    }
-                } catch {}
+        let onProgress: @Sendable (Int, Int) -> Void = { [weak self] done, total in
+            Task { @MainActor in
+                self?.statusBanner = "Exported \(done) / \(total)..."
             }
-            let finalDone = done
-            await MainActor.run { [weak self] in
+        }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = await Self.runBatchExport(
+                sources: items,
+                outDir: outDir,
+                format: format,
+                quality: quality,
+                onProgress: onProgress
+            )
+            await MainActor.run {
                 self?.isExporting = false
-                self?.statusBanner = "Exported \(finalDone) of \(items.count) photos to \(outDir.lastPathComponent)"
-                if let idx = self?.currentFilmstripIndex {
-                    self?.loadFilmstripItem(at: idx)
+                if result.failed > 0 {
+                    self?.statusBanner = "Exported \(result.succeeded) of \(items.count) photos (\(result.failed) failed)"
+                } else {
+                    self?.statusBanner = "Exported \(result.succeeded) of \(items.count) photos to \(outDir.lastPathComponent)"
                 }
             }
         }
@@ -1956,7 +2035,7 @@ final class DuckDevelopModel: ObservableObject {
                     let fw = CGFloat(info.width)
                     let fh = CGFloat(info.height)
                     self.regionImage = image
-                    self.regionBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: rev)
+                    self.regionBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: self.allocateTextureRevision())
                     self.regionRectNormalized = CGRect(
                         x: CGFloat(reg[0]) / fw,
                         y: CGFloat(reg[1]) / fh,
@@ -1987,7 +2066,7 @@ final class DuckDevelopModel: ObservableObject {
                         // Show the updated edit frame immediately when LaMa is in the stack so dragging sliders stays 60fps!
                         if hasAI {
                             self.previewImage = image
-                            self.previewBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: rev)
+                            self.previewBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: self.allocateTextureRevision())
                         }
                         self.repairReplayTask?.cancel()
                         self.repairReplayTask = Task.detached(priority: .userInitiated) {
@@ -2035,7 +2114,7 @@ final class DuckDevelopModel: ObservableObject {
                     } else {
                         self.repairReplayTask?.cancel()
                         self.previewImage = image
-                        self.previewBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: rev)
+                        self.previewBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: self.allocateTextureRevision())
                     }
                     if hasRetouchFX {
                         self.scheduleRetouchFXRender()
@@ -2394,22 +2473,14 @@ final class DuckDevelopModel: ObservableObject {
                     source: pair,
                     thumbnail: nil,
                     rating: xmpMeta?.rating ?? 0,
-                    flag: xmpMeta?.flag ?? .none
+                    flag: xmpMeta?.flag ?? .none,
+                    hasEditSidecar: Self.hasEditSidecarOnDisk(for: pair)
                 ))
             }
         }
         guard !items.isEmpty else {
             statusBanner = "No supported RAW or JPEG photos found."
             return
-        }
-        // Automatically clean up any empty/unedited .duckdevelop sidecars on open
-        for item in items {
-            if let sidecar = item.source.recipeSidecarURL,
-               FileManager.default.fileExists(atPath: sidecar.path),
-               Self.isRecipeFileUnedited(sidecar) {
-                try? FileManager.default.removeItem(at: sidecar)
-                notifyDuckSortEdited(sidecarURL: sidecar, removed: true)
-            }
         }
         filmstrip = items
         currentFilmstripIndex = 0
@@ -2499,13 +2570,15 @@ final class DuckDevelopModel: ObservableObject {
         repairStrokes.removeAll()
         repairUndoStack.removeAll()
         appliedRepairOps.removeAll()
+        repairRedoOps.removeAll()
+        repairReplayTask?.cancel()
         canUndoRepair = false
         cloneSourcePoint = nil
         loadFXSidecar(for: source)
         let key = source.recipeSidecarURL?.path ?? source.activeURL?.path
         isAutoToneApplied = key.map { autoToneAppliedKeys.contains($0) } ?? false
         loadFlagsAndRating()
-        historyEntries = [HistoryEntry(title: "Opened \(source.baseName)", timestamp: Date(), fxSnapshot: currentFXSidecar)]
+        historyEntries = [HistoryEntry(title: "Opened \(source.baseName)", timestamp: Date(), fxSnapshot: currentFXSidecar, domain: .metadata)]
         currentHistoryIndex = 0
         loadActiveSource()
     }
@@ -2541,7 +2614,7 @@ final class DuckDevelopModel: ObservableObject {
         if kind == .jpeg, src.jpegURL == nil { return }
         src.active = kind
         pairedSource = src
-        recordHistory("Switched to \(kind.rawValue)")
+        recordHistory("Switched to \(kind.rawValue)", domain: .metadata)
         loadActiveSource()
     }
 
@@ -2680,14 +2753,24 @@ final class DuckDevelopModel: ObservableObject {
         viewportRegionTask?.cancel()
         guard let editor, let info = photoInfo, info.width > 0, info.height > 0 else { return }
 
-        // Only use 1:1 View::Region when uncropped & unrotated so coordinates match 100.00% pixel-for-pixel,
+        // Only use 1:1 View::Region when uncropped, unrotated, and untransformed so coordinates match 100.00% pixel-for-pixel,
         // and never while Repair ops/strokes are active.
         let isUncroppedAndUnrotated: Bool = {
-            guard let crop = extended?.crop else { return true }
-            let defaultBox = abs(crop.left) < 0.001 && abs(crop.top) < 0.001
-                && abs(crop.right - 1.0) < 0.001 && abs(crop.bottom - 1.0) < 0.001
-            let noRot = abs(crop.straighten) < 0.01 && crop.rotation == 0 && !crop.flipX && !crop.flipY
-            return defaultBox && noRot
+            if let crop = extended?.crop {
+                let defaultBox = abs(crop.left) < 0.001 && abs(crop.top) < 0.001
+                    && abs(crop.right - 1.0) < 0.001 && abs(crop.bottom - 1.0) < 0.001
+                let noRot = abs(crop.straighten) < 0.01 && crop.rotation == 0 && !crop.flipX && !crop.flipY
+                if !(defaultBox && noRot) { return false }
+            }
+            let transformZeroControls = [
+                "transform_vertical", "transform_horizontal", "transform_rotate",
+                "transform_aspect", "transform_offset_x", "transform_offset_y"
+            ]
+            for cid in transformZeroControls {
+                if let c = controls[cid], abs(c.value) > 0.01 { return false }
+            }
+            if let sc = controls["transform_scale"], abs(sc.value - 1.0) > 0.001 { return false }
+            return true
         }()
 
         if zoomScale <= 1.2 || !appliedRepairOps.isEmpty || !isUncroppedAndUnrotated || hasRepairStrokes || hasActivePostStageFX {
@@ -2752,7 +2835,7 @@ final class DuckDevelopModel: ObservableObject {
             XMPRatingFlagStore.write(rating: rating, flag: flag, to: xmp)
             notifyDuckSortXMPUpdated(xmpURL: xmp)
         }
-        recordHistory(rating == 0 ? "Cleared Star Rating" : "Rated \(rating) ★")
+        recordHistory(rating == 0 ? "Cleared Star Rating" : "Rated \(rating) ★", domain: .metadata)
     }
 
     func setFlag(_ newFlag: PhotoFlag) {
@@ -2765,7 +2848,7 @@ final class DuckDevelopModel: ObservableObject {
             notifyDuckSortXMPUpdated(xmpURL: xmp)
         }
         let label = flag == .picked ? "Picked" : (flag == .rejected ? "Rejected" : "Unflagged")
-        recordHistory("Flag: \(label)")
+        recordHistory("Flag: \(label)", domain: .metadata)
     }
 
     private func notifyDuckSortXMPUpdated(xmpURL: URL) {
@@ -2811,24 +2894,12 @@ final class DuckDevelopModel: ObservableObject {
             return
         }
 
-        let appURL = URL(fileURLWithPath: "/Applications/DuckSort.app")
+        let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.oliver.DuckSort")
+            ?? URL(fileURLWithPath: "/Applications/DuckSort.app")
         if FileManager.default.fileExists(atPath: appURL.path) {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             NSWorkspace.shared.openApplication(at: appURL, configuration: config)
-            return
-        }
-
-        let fallbackBins = [
-            "/Users/oliver/Documents/Projects/DuckSort/DuckSort/DuckSort/.build/out/Products/Release/DuckSort",
-            "/Users/oliver/Documents/Projects/DuckSort/DuckSort/DuckSort/.build/arm64-apple-macosx/release/DuckSort",
-            "/Users/oliver/Documents/Projects/DuckSort/DuckSort/DuckSort/.build/release/DuckSort",
-            "/Users/oliver/Documents/Projects/DuckSort/DuckSort/DuckSort/.build/debug/DuckSort"
-        ]
-        if let bin = fallbackBins.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: bin)
-            try? proc.run()
         } else {
             statusBanner = "DuckSort app not found."
         }
@@ -2870,24 +2941,27 @@ final class DuckDevelopModel: ObservableObject {
             let saved = preAutoToneValues
             clearAutoToneBadge()
             if !saved.isEmpty {
+                let toRestore = saved.filter { id, prevVal in
+                    guard let cur = controls[id] else { return false }
+                    return abs(cur.value - prevVal) > 1e-4
+                }
                 var changed = false
-                for (id, prevVal) in saved {
-                    if let cur = controls[id], abs(cur.value - prevVal) > 1e-4 {
-                        if let updated = try? editor.setParameter(key: key, name: id, value: prevVal, held: false) {
-                            controls[updated.id] = updated
-                            changed = true
-                        }
+                for (idx, pair) in toRestore.enumerated() {
+                    let isLast = (idx == toRestore.count - 1)
+                    if let updated = try? editor.setParameter(key: key, name: pair.key, value: pair.value, held: !isLast) {
+                        controls[updated.id] = updated
+                        changed = true
                     }
                 }
                 if changed {
                     history = editor.history()
-                    recordHistory("Auto Tone Off")
+                    recordHistory("Auto Tone Off", domain: .engine(steps: 1))
                     scheduleAutoSave()
                     statusBanner = "Auto Enhance off"
                 }
             } else if let st = try? editor.undo(key: key) {
                 apply(state: st)
-                recordHistory("Auto Tone Off")
+                recordHistory("Auto Tone Off", domain: .metadata)
                 scheduleAutoSave()
                 statusBanner = "Auto Enhance off"
             }
@@ -4238,41 +4312,84 @@ final class DuckDevelopModel: ObservableObject {
 
     func undo() {
         guard let editor, let key = currentKey else { return }
-        var didStep = false
-        if let st = try? editor.undo(key: key) {
-            pendingResetSidecarDeletion = false
-            apply(state: st)
+        guard currentHistoryIndex > 0, historyEntries.indices.contains(currentHistoryIndex) else {
+            // Fallback if Rust engine has undo entries outside Swift's history list
+            if let st = try? editor.undo(key: key) {
+                pendingResetSidecarDeletion = false
+                apply(state: st)
+                refreshExtended()
+                revalidateMaskSelection()
+                history = editor.history()
+            }
+            return
+        }
+        let steppedEntry = historyEntries[currentHistoryIndex]
+        switch steppedEntry.domain {
+        case .engine(let steps):
+            for _ in 0..<max(1, steps) {
+                if let st = try? editor.undo(key: key) {
+                    pendingResetSidecarDeletion = false
+                    apply(state: st)
+                }
+            }
             refreshExtended()
             revalidateMaskSelection()
-            didStep = true
+        case .repair:
+            if let prevImg = repairUndoStack.popLast() {
+                previewImage = prevImg
+                previewBuffer = nil
+            }
+            if let poppedOp = appliedRepairOps.popLast() {
+                repairRedoOps.append(poppedOp)
+            }
+            canUndoRepair = !repairUndoStack.isEmpty
+        case .fx, .metadata:
+            break
         }
-        if currentHistoryIndex > 0 {
-            currentHistoryIndex -= 1
+        currentHistoryIndex -= 1
+        if steppedEntry.domain == .fx {
             restoreFXSnapshot(historyEntries[currentHistoryIndex].fxSnapshot)
-            didStep = true
         }
-        if didStep {
-            history = editor.history()
-        }
+        history = editor.history()
     }
 
     func redo() {
         guard let editor, let key = currentKey else { return }
-        var didStep = false
-        if let st = try? editor.redo(key: key) {
-            apply(state: st)
+        guard currentHistoryIndex < historyEntries.count - 1 else {
+            if let st = try? editor.redo(key: key) {
+                apply(state: st)
+                refreshExtended()
+                revalidateMaskSelection()
+                history = editor.history()
+            }
+            return
+        }
+        currentHistoryIndex += 1
+        let steppedEntry = historyEntries[currentHistoryIndex]
+        switch steppedEntry.domain {
+        case .engine(let steps):
+            for _ in 0..<max(1, steps) {
+                if let st = try? editor.redo(key: key) {
+                    apply(state: st)
+                }
+            }
             refreshExtended()
             revalidateMaskSelection()
-            didStep = true
+        case .repair:
+            if let redoOp = repairRedoOps.popLast() {
+                if let curImg = previewImage {
+                    repairUndoStack.append(curImg)
+                }
+                appliedRepairOps.append(redoOp)
+                canUndoRepair = !repairUndoStack.isEmpty
+                recompositePreviewFX()
+            }
+        case .fx:
+            restoreFXSnapshot(steppedEntry.fxSnapshot)
+        case .metadata:
+            break
         }
-        if currentHistoryIndex < historyEntries.count - 1 {
-            currentHistoryIndex += 1
-            restoreFXSnapshot(historyEntries[currentHistoryIndex].fxSnapshot)
-            didStep = true
-        }
-        if didStep {
-            history = editor.history()
-        }
+        history = editor.history()
     }
 
     func jumpToHistoryIndex(_ targetIndex: Int) {
@@ -4306,18 +4423,9 @@ final class DuckDevelopModel: ObservableObject {
         }
         do {
             try editor.saveEdit(key: key, path: dest.path)
-            if Self.isRecipeFileUnedited(dest) {
-                try? FileManager.default.removeItem(at: dest)
-                notifyDuckSortEdited(sidecarURL: dest, removed: true)
-                history = editor.history()
-            saveFXSidecar()
-                if !silent {
-                    statusBanner = "No edits to save"
-                }
-                return
-            }
             history = editor.history()
             saveFXSidecar()
+            refreshCurrentFilmstripSidecarBadge()
             notifyDuckSortEdited(sidecarURL: dest, removed: false)
             if !silent {
                 statusBanner = "Saved \(dest.lastPathComponent)"
@@ -4451,7 +4559,7 @@ final class DuckDevelopModel: ObservableObject {
         let runDepth = exportDepthFX.isActive && AIModelPack.depthAnythingV2.onnxModelURL != nil
         let depthModelURL = AIModelPack.depthAnythingV2.onnxModelURL
         let exportCachedDepth = cachedDepthMap
-        let exportDepthParams = makeRustDepthParams(exportDepthFX)
+        let exportDepthParams = Self.makeRustDepthParams(exportDepthFX)
         let exportSkin = skinRetouchStrokes.map {
             SkinRetouchStrokeFfi(radius: $0.radius, strength: $0.strength, texturePreserve: $0.texturePreserve, pointsXy: $0.pointsXY)
         }
@@ -4688,7 +4796,7 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     func exportAllFilmstrip(format: ExportFormat, quality: UInt8) {
-        guard let editor, !filmstrip.isEmpty else { return }
+        guard !filmstrip.isEmpty else { return }
         if history?.unsaved == true { saveRecipe() }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -4700,36 +4808,198 @@ final class DuckDevelopModel: ObservableObject {
         let items = filmstrip.map { $0.source }
         isExporting = true
         statusBanner = "Batch exporting \(items.count) photos..."
-        Task.detached(priority: .userInitiated) {
-            var done = 0
-            for src in items {
-                guard let photoURL = src.activeURL else { continue }
-                let sidecar = src.recipeSidecarURL
-                let recipePath = sidecar.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0.path : nil }
-                let destURL = outDir.appendingPathComponent("\(src.baseName).\(format.fileExtension)")
-                do {
-                    let key = editor.ask()
-                    _ = try editor.open(key: key, path: photoURL.path, recipePath: recipePath)
-                    let snap = try editor.snapshot(key: key)
-                    _ = try snap.exportWithQuality(path: destURL.path, quality: quality)
-                    done += 1
-                    let progressDone = done
-                    await MainActor.run { [weak self] in
-                        self?.statusBanner = "Exported \(progressDone) / \(items.count)..."
-                    }
-                } catch {
-                    // Continue exporting remaining photos
-                }
+        let onProgress: @Sendable (Int, Int) -> Void = { [weak self] done, total in
+            Task { @MainActor in
+                self?.statusBanner = "Exported \(done) / \(total)..."
             }
-            let finalDone = done
-            await MainActor.run { [weak self] in
+        }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = await Self.runBatchExport(
+                sources: items,
+                outDir: outDir,
+                format: format,
+                quality: quality,
+                onProgress: onProgress
+            )
+            await MainActor.run {
                 self?.isExporting = false
-                self?.statusBanner = "Batch exported \(finalDone) of \(items.count) photos to \(outDir.lastPathComponent)"
-                if let idx = self?.currentFilmstripIndex {
-                    self?.loadFilmstripItem(at: idx)
+                if result.failed > 0 {
+                    self?.statusBanner = "Batch exported \(result.succeeded) of \(items.count) photos (\(result.failed) failed)"
+                } else {
+                    self?.statusBanner = "Batch exported \(result.succeeded) of \(items.count) photos to \(outDir.lastPathComponent)"
                 }
             }
         }
+    }
+
+    private final class BatchNullFrameSink: FrameSink, @unchecked Sendable {
+        func frame(frame _: Frame) {}
+        func failed(revision _: UInt64, message _: String) {}
+    }
+
+    /// Shared FX-aware atomic export pipeline used by batch and headless exports.
+    /// Runs on its own dedicated `Editor` instance so it never mutates live preview state.
+    nonisolated static func exportSingleWithSidecarFX(
+        editor: Editor,
+        photoURL: URL,
+        recipePath: String?,
+        isRAW: Bool,
+        destURL: URL,
+        format: ExportFormat,
+        quality: UInt8
+    ) async throws {
+        let fx = DevelopFXSidecar.load(for: photoURL)
+        let lut: ParsedCubeLUT? = {
+            guard let path = fx?.lutPath, !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return nil }
+            return try? CubeLUTParser.parse(url: URL(fileURLWithPath: path))
+        }()
+        let lutStr = fx?.lutIntensity ?? 1.0
+        let runJPEGDenoise = !isRAW && (fx?.jpegDenoiseEnabled == true) && (fx?.jpegDenoiseStrength ?? 0) > 0.001
+        let jpegDenoiseStr = fx?.jpegDenoiseStrength ?? 0.75
+        let depthFX = fx?.depthEffects ?? DepthEffectsFX()
+        let depthModelURL = AIModelPack.depthAnythingV2.onnxModelURL
+        let runDepth = depthFX.isActive && depthModelURL != nil
+        let skinStrokes = (fx?.skinRetouchStrokes ?? []).map {
+            SkinRetouchStrokeFfi(radius: $0.radius, strength: $0.strength, texturePreserve: $0.texturePreserve, pointsXy: $0.pointsXY)
+        }
+
+        let needsPostPass = format == .heif
+            || !skinStrokes.isEmpty
+            || runJPEGDenoise
+            || runDepth
+            || (lut != nil && lutStr > 0.001)
+
+        let key = editor.ask()
+        _ = try editor.open(key: key, path: photoURL.path, recipePath: recipePath)
+        let snap = try editor.snapshot(key: key)
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        let intermediateURL = needsPostPass
+            ? fm.temporaryDirectory.appendingPathComponent("dd-batch-\(UUID().uuidString).tif")
+            : fm.temporaryDirectory.appendingPathComponent("dd-batch-\(UUID().uuidString).\(format.fileExtension)")
+        defer { try? fm.removeItem(at: intermediateURL) }
+
+        _ = try snap.exportWithQuality(path: intermediateURL.path, quality: quality)
+
+        if !needsPostPass {
+            if fm.fileExists(atPath: destURL.path) {
+                _ = try fm.replaceItemAt(destURL, withItemAt: intermediateURL)
+            } else {
+                try fm.moveItem(at: intermediateURL, to: destURL)
+            }
+            return
+        }
+
+        let loaded: (cg: CGImage, metadata: [CFString: Any]?) = try {
+            guard let srcImg = CGImageSourceCreateWithURL(intermediateURL as CFURL, nil),
+                  let decoded = CGImageSourceCreateImageAtIndex(srcImg, 0, nil) else {
+                throw NSError(domain: "DuckDevelopExport", code: -1, userInfo: [
+                    NSLocalizedDescriptionKey: "Could not read intermediate TIFF for post-processing."
+                ])
+            }
+            var props = CGImageSourceCopyPropertiesAtIndex(srcImg, 0, nil) as? [CFString: Any]
+            props?.removeValue(forKey: kCGImagePropertyOrientation)
+            return (decoded, props)
+        }()
+        var cg = loaded.cg
+
+        if !skinStrokes.isEmpty, let rgba = OnnxImageHelpers.extractRGBA(from: cg) {
+            let res = try applySkinRetouchStrokes(rgba: rgba, width: UInt32(cg.width), height: UInt32(cg.height), strokes: skinStrokes)
+            if let outCG = OnnxImageHelpers.makeCGImage(rgba: res.rgba, width: Int(res.width), height: Int(res.height)) {
+                cg = outCG
+            }
+        }
+        if runJPEGDenoise {
+            cg = try await JPEGDenoiseService.denoise(image: cg, strength: jpegDenoiseStr)
+        }
+        if runDepth, let depthModelURL, let rgba = OnnxImageHelpers.extractRGBA(from: cg) {
+            let depthMap = try estimateDepthMap(
+                modelPath: depthModelURL.path,
+                rgba: rgba,
+                width: UInt32(cg.width),
+                height: UInt32(cg.height)
+            )
+            let res = try applyDepthEffects(
+                rgba: rgba,
+                depth: depthMap.depth,
+                width: UInt32(cg.width),
+                height: UInt32(cg.height),
+                depthWidth: depthMap.width,
+                depthHeight: depthMap.height,
+                params: Self.makeRustDepthParams(depthFX)
+            )
+            if let depthCG = OnnxImageHelpers.makeCGImage(rgba: res.rgba, width: Int(res.width), height: Int(res.height)) {
+                cg = depthCG
+            }
+        }
+        if let lut, lutStr > 0.001 {
+            cg = CubeLUTFilter.apply(to: cg, lut: lut, intensity: lutStr)
+        }
+
+        let finalDest = (format == .jxl)
+            ? destURL.deletingPathExtension().appendingPathExtension("tiff")
+            : destURL
+        let outFormat: ExportFormat = (format == .jxl) ? .tiff : format
+        try Self.writeCGImage(cg, to: finalDest, format: outFormat, quality: quality, metadata: loaded.metadata)
+    }
+
+    private nonisolated static func runBatchExport(
+        sources: [PairedPhotoSource],
+        outDir: URL,
+        format: ExportFormat,
+        quality: UInt8,
+        onProgress: @escaping @Sendable (Int, Int) -> Void
+    ) async -> (succeeded: Int, failed: Int) {
+        let fm = FileManager.default
+        guard let appSupportBase = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+              let cachesBase = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return (0, sources.count)
+        }
+        let appSupport = appSupportBase.appendingPathComponent("DuckDevelop", isDirectory: true)
+        let caches = cachesBase.appendingPathComponent("DuckDevelop", isDirectory: true)
+        try? fm.createDirectory(at: appSupport, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: caches, withIntermediateDirectories: true)
+
+        let cfg = Config(
+            dataDir: appSupport.path,
+            cacheDir: caches.path,
+            buildId: "duckdevelop-batch",
+            gpu: true
+        )
+        guard let batchEditor = try? Editor(config: cfg, sink: BatchNullFrameSink()) else {
+            return (0, sources.count)
+        }
+
+        var succeeded = 0
+        var failed = 0
+        for src in sources {
+            guard let photoURL = src.activeURL else {
+                failed += 1
+                continue
+            }
+            let sidecar = src.recipeSidecarURL
+            let recipePath = sidecar.flatMap { fm.fileExists(atPath: $0.path) ? $0.path : nil }
+            let destURL = outDir.appendingPathComponent("\(src.baseName).\(format.fileExtension)")
+            let isRAW = (src.active == .raw && src.rawURL != nil)
+            do {
+                try await exportSingleWithSidecarFX(
+                    editor: batchEditor,
+                    photoURL: photoURL,
+                    recipePath: recipePath,
+                    isRAW: isRAW,
+                    destURL: destURL,
+                    format: format,
+                    quality: quality
+                )
+                succeeded += 1
+                onProgress(succeeded, sources.count)
+            } catch {
+                failed += 1
+            }
+        }
+        return (succeeded, failed)
     }
 
     // MARK: - Helpers
@@ -4748,7 +5018,7 @@ final class DuckDevelopModel: ObservableObject {
         return error.localizedDescription
     }
 
-    private func recordHistory(_ title: String) {
+    private func recordHistory(_ title: String, domain: HistoryDomain = .engine(steps: 1)) {
         if title != "Reset All Edits" && title != "Undo" && title != "Redo" {
             pendingResetSidecarDeletion = false
         }
@@ -4765,7 +5035,7 @@ final class DuckDevelopModel: ObservableObject {
         if currentHistoryIndex >= 0 && currentHistoryIndex < historyEntries.count - 1 {
             historyEntries.removeSubrange((currentHistoryIndex + 1)...)
         }
-        historyEntries.append(HistoryEntry(title: title, timestamp: Date(), fxSnapshot: currentFXSidecar))
+        historyEntries.append(HistoryEntry(title: title, timestamp: Date(), fxSnapshot: currentFXSidecar, domain: domain))
         if historyEntries.count > 100 {
             historyEntries.removeFirst(historyEntries.count - 100)
         }

@@ -38,7 +38,11 @@ pub fn apply_skin_retouch_strokes(
 ) -> Result<ProcessedRgbaImage, EditorError> {
     let w = width as usize;
     let h = height as usize;
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+    let expected = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| err(Kind::Invalid, "Skin Retouch dimensions overflow"))?;
+    if w == 0 || h == 0 || rgba.len() < expected {
         return Err(err(Kind::Invalid, "Invalid RGBA dimensions for Skin Retouch"));
     }
     if strokes.is_empty() {
@@ -52,29 +56,47 @@ pub fn apply_skin_retouch_strokes(
     let n = w * h;
     let min_dim = w.min(h) as f32;
 
-    // 1. Rasterize combined soft brush weight mask + average texture preservation
+    // 1. Rasterize combined soft brush weight mask + bounding box of painted pixels
     let mut mask = vec![0.0f32; n];
     let mut tex_preserve_sum = 0.0f32;
     let mut active_strokes = 0usize;
+    let mut bbox_min_x = w;
+    let mut bbox_min_y = h;
+    let mut bbox_max_x = 0usize;
+    let mut bbox_max_y = 0usize;
 
     for stroke in &strokes {
         let n_pts = stroke.points_xy.len() / 2;
-        if n_pts == 0 || stroke.strength <= 0.001 {
+        if n_pts == 0 || !stroke.strength.is_finite() || stroke.strength <= 0.001 {
             continue;
         }
+        let rad_frac = if stroke.radius.is_finite() { stroke.radius } else { 0.03 };
+        let tex_p = if stroke.texture_preserve.is_finite() { stroke.texture_preserve } else { 0.5 };
         active_strokes += 1;
-        tex_preserve_sum += stroke.texture_preserve.clamp(0.0, 1.0);
-        let rad = (stroke.radius.clamp(0.004, 0.25) * min_dim).max(2.0);
+        tex_preserve_sum += tex_p.clamp(0.0, 1.0);
+        let rad = (rad_frac.clamp(0.004, 0.25) * min_dim).max(2.0);
         let rad_sq = rad * rad;
         let strength = stroke.strength.clamp(0.0, 1.0);
 
         for p in 0..n_pts {
-            let cx = stroke.points_xy[p * 2] * w as f32;
-            let cy = stroke.points_xy[p * 2 + 1] * h as f32;
-            let min_x = (cx - rad).floor().max(0.0) as usize;
-            let max_x = (cx + rad).ceil().min((w - 1) as f32) as usize;
-            let min_y = (cy - rad).floor().max(0.0) as usize;
-            let max_y = (cy + rad).ceil().min((h - 1) as f32) as usize;
+            let px_n = stroke.points_xy[p * 2];
+            let py_n = stroke.points_xy[p * 2 + 1];
+            if !px_n.is_finite() || !py_n.is_finite() {
+                continue;
+            }
+            let cx = px_n * w as f32;
+            let cy = py_n * h as f32;
+            let min_x = (cx - rad).floor().max(0.0).min((w - 1) as f32) as usize;
+            let max_x = (cx + rad).ceil().max(0.0).min((w - 1) as f32) as usize;
+            let min_y = (cy - rad).floor().max(0.0).min((h - 1) as f32) as usize;
+            let max_y = (cy + rad).ceil().max(0.0).min((h - 1) as f32) as usize;
+            if min_x > max_x || min_y > max_y {
+                continue;
+            }
+            bbox_min_x = bbox_min_x.min(min_x);
+            bbox_min_y = bbox_min_y.min(min_y);
+            bbox_max_x = bbox_max_x.max(max_x);
+            bbox_max_y = bbox_max_y.max(max_y);
 
             for y in min_y..=max_y {
                 let dy = y as f32 - cy;
@@ -95,7 +117,7 @@ pub fn apply_skin_retouch_strokes(
         }
     }
 
-    if active_strokes == 0 {
+    if active_strokes == 0 || bbox_min_x > bbox_max_x || bbox_min_y > bbox_max_y {
         return Ok(ProcessedRgbaImage {
             width,
             height,
@@ -105,38 +127,51 @@ pub fn apply_skin_retouch_strokes(
 
     let tex_preserve = (tex_preserve_sum / active_strokes as f32).clamp(0.0, 1.0);
 
-    // 2. Frequency Separation:
-    //    - Fine radius (~0.3% of min_dim) separates high-frequency pores from mid/low tones.
-    //    - Broad radius (~1.8% of min_dim) smooths blotchy low-frequency skin tone cleanly.
+    // 2. Frequency Separation restricted to padded stroke bounding box (2 * broad_r margin)
     let fine_r = ((min_dim * 0.003).round() as usize).clamp(2, 8);
     let broad_r = ((min_dim * 0.018).round() as usize).clamp(6, 36);
+    let pad = broad_r * 2;
+    let rx0 = bbox_min_x.saturating_sub(pad);
+    let ry0 = bbox_min_y.saturating_sub(pad);
+    let rx1 = (bbox_max_x + pad).min(w - 1);
+    let ry1 = (bbox_max_y + pad).min(h - 1);
+    let rw = rx1 - rx0 + 1;
+    let rh = ry1 - ry0 + 1;
 
     let mut out = rgba[..n * 4].to_vec();
     for c in 0..3 {
-        let mut ch = vec![0.0f32; n];
-        for i in 0..n {
-            ch[i] = rgba[i * 4 + c] as f32 / 255.0;
-        }
-        // Two-pass box filter approximates Gaussian cleanly in O(N)
-        let fine_blur = box_filter_f32(&box_filter_f32(&ch, w, h, fine_r), w, h, fine_r);
-        let broad_blur = box_filter_f32(&box_filter_f32(&ch, w, h, broad_r), w, h, broad_r);
-
-        for i in 0..n {
-            let m = mask[i];
-            if m <= 0.001 {
-                continue;
+        let mut ch = vec![0.0f32; rw * rh];
+        for ly in 0..rh {
+            let sy = ry0 + ly;
+            let dst_row = ly * rw;
+            for lx in 0..rw {
+                let sx = rx0 + lx;
+                ch[dst_row + lx] = rgba[(sy * w + sx) * 4 + c] as f32 / 255.0;
             }
-            let orig = ch[i];
-            let high_freq = orig - fine_blur[i];
-            // Edge-aware guard: protect strong color/brightness edges (eyes, lips, hair)
-            // while letting mid-contrast skin blemishes & uneven tone smooth cleanly.
-            let edge_diff = (orig - broad_blur[i]).abs();
-            let edge_guard = (-edge_diff * edge_diff * 22.0).exp();
-            let eff_m = m * edge_guard;
+        }
+        let fine_blur = box_filter_f32(&box_filter_f32(&ch, rw, rh, fine_r), rw, rh, fine_r);
+        let broad_blur = box_filter_f32(&box_filter_f32(&ch, rw, rh, broad_r), rw, rh, broad_r);
 
-            let smoothed = broad_blur[i] + high_freq * (0.15 + 0.85 * tex_preserve);
-            let blended = orig * (1.0 - eff_m) + smoothed * eff_m;
-            out[i * 4 + c] = (blended.clamp(0.0, 1.0) * 255.0).round() as u8;
+        for sy in bbox_min_y..=bbox_max_y {
+            let ly = sy - ry0;
+            let local_row = ly * rw;
+            let full_row = sy * w;
+            for sx in bbox_min_x..=bbox_max_x {
+                let m = mask[full_row + sx];
+                if m <= 0.001 {
+                    continue;
+                }
+                let li = local_row + (sx - rx0);
+                let orig = ch[li];
+                let high_freq = orig - fine_blur[li];
+                let edge_diff = (orig - broad_blur[li]).abs();
+                let edge_guard = (-edge_diff * edge_diff * 22.0).exp();
+                let eff_m = m * edge_guard;
+
+                let smoothed = broad_blur[li] + high_freq * (0.15 + 0.85 * tex_preserve);
+                let blended = orig * (1.0 - eff_m) + smoothed * eff_m;
+                out[(full_row + sx) * 4 + c] = (blended.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
         }
     }
 

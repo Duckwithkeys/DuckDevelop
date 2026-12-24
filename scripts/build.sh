@@ -1,10 +1,15 @@
 #!/bin/sh
-# Builds the Rust UniFFI bridge for macOS (Apple Silicon / Intel) and generates
-# the Swift bindings + XCFramework into build/DuckDevelopFFI.xcframework.
+# Builds the Rust UniFFI bridge for the host macOS architecture (arm64 or x86_64)
+# and atomically updates Swift bindings + build/DuckDevelopFFI.xcframework.
 set -eu
 cd "$(dirname "$0")/.."
 
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
+
+if [ ! -f "vendor/rawmakase/Cargo.toml" ]; then
+    echo "$0: vendor/rawmakase submodule is not initialized. Run: git submodule update --init --recursive" >&2
+    exit 1
+fi
 
 case "$(uname -m)" in
 arm64) target=aarch64-apple-darwin ;;
@@ -21,17 +26,26 @@ fi
 
 cargo build --manifest-path rust/Cargo.toml --lib $flag --target "$target"
 
-rm -rf build/generated build/headers build/DuckDevelopFFI.xcframework
+staging="$(mktemp -d "${TMPDIR:-/tmp}/duckdevelop-ffi.XXXXXX")"
+trap 'rm -rf "$staging"' EXIT
+
 (cd rust && cargo run --features bindgen --bin uniffi-bindgen -- generate \
     --library "target/$target/$profile/libduckdevelop_ffi.a" \
-    --language swift --out-dir ../build/generated)
+    --language swift --out-dir "$staging/generated")
 
-mkdir -p Sources/DuckDevelopBinding build/headers
-mv build/generated/duckdevelop_ffi.swift Sources/DuckDevelopBinding/
-mv build/generated/duckdevelop_ffiFFI.h build/headers/
-mv build/generated/duckdevelop_ffiFFI.modulemap build/headers/module.modulemap
+mkdir -p "$staging/headers"
+cp "$staging/generated/duckdevelop_ffiFFI.h" "$staging/headers/"
+cp "$staging/generated/duckdevelop_ffiFFI.modulemap" "$staging/headers/module.modulemap"
 
 xcodebuild -create-xcframework \
     -library "rust/target/$target/$profile/libduckdevelop_ffi.a" \
-    -headers build/headers \
-    -output build/DuckDevelopFFI.xcframework
+    -headers "$staging/headers" \
+    -output "$staging/DuckDevelopFFI.xcframework"
+
+# Swap outputs only after bindgen and xcodebuild both succeed
+mkdir -p Sources/DuckDevelopBinding build/headers
+cp "$staging/generated/duckdevelop_ffi.swift" Sources/DuckDevelopBinding/duckdevelop_ffi.swift
+cp "$staging/headers/duckdevelop_ffiFFI.h" build/headers/duckdevelop_ffiFFI.h
+cp "$staging/headers/module.modulemap" build/headers/module.modulemap
+rm -rf build/DuckDevelopFFI.xcframework
+mv "$staging/DuckDevelopFFI.xcframework" build/DuckDevelopFFI.xcframework

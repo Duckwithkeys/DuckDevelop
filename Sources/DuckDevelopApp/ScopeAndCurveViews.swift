@@ -65,6 +65,7 @@ struct InteractiveToneCurveView: View {
     var onToggleTAT: (() -> Void)? = nil
 
     @State private var draggingIndex: UInt32? = nil
+    @State private var didRemoveOnDown = false
 
     private var activePoint: CurvePoint? {
         guard let idx = draggingIndex.map(Int.init), curve.points.indices.contains(idx) else { return nil }
@@ -249,6 +250,7 @@ struct InteractiveToneCurveView: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { drag in
+                            guard !didRemoveOnDown else { return }
                             let nx = Float(min(max((drag.location.x - pad) / w, 0), 1))
                             let ny = Float(min(max(1.0 - (drag.location.y - pad) / h, 0), 1))
                             if draggingIndex == nil {
@@ -263,6 +265,7 @@ struct InteractiveToneCurveView: View {
                                 }
                                 if let hit = bestIdx {
                                     if NSEvent.modifierFlags.contains(.option), hit > 0, hit < curve.points.count - 1 {
+                                        didRemoveOnDown = true
                                         onRemove(UInt32(hit))
                                         return
                                     }
@@ -276,12 +279,13 @@ struct InteractiveToneCurveView: View {
                             }
                         }
                         .onEnded { drag in
-                            if let idx = draggingIndex {
+                            if !didRemoveOnDown, let idx = draggingIndex {
                                 let nx = Float(min(max((drag.location.x - pad) / w, 0), 1))
                                 let ny = Float(min(max(1.0 - (drag.location.y - pad) / h, 0), 1))
                                 onMove(idx, nx, ny, false)
                             }
                             draggingIndex = nil
+                            didRemoveOnDown = false
                         }
                 )
             }

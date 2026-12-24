@@ -129,7 +129,10 @@ enum AIModelPack: String, CaseIterable, Identifiable, Sendable {
             return "85d0d672cf5b7fe763edcde429e5533e62f674af4b15c7d688b7673b0ef00bf7"
         case .mediapipePortrait:
             return "a198470a4edec350a33b8182c149e417effc5e61c0506b947f226e7a81b9a08e"
-        case .lamaRepair, .depthAnythingV2:
+        case .depthAnythingV2:
+            return "2df6223f206b5164e21f664ace61dabeb9bb6a49b8b5a3e00510b4807d0f5b04"
+        case .lamaRepair:
+            // Pin once verified against the upstream zip archive
             return nil
         }
     }
@@ -258,8 +261,8 @@ final class AIModelManager: ObservableObject {
                     }
                 }
                 let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+                defer { session.finishTasksAndInvalidate() }
                 let (tmpZip, response) = try await session.download(from: pack.downloadURL)
-                session.finishTasksAndInvalidate()
 
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                     throw NSError(domain: "AIModelManager", code: http.statusCode, userInfo: [
@@ -289,8 +292,9 @@ final class AIModelManager: ObservableObject {
                         try fm.moveItem(at: tmpZip, to: installDir.appendingPathComponent(filename))
                     }.value
                 } else {
-                    downloadStatus[pack] = "Extracting…"
+                    downloadStatus[pack] = "Verifying & extracting…"
                     downloadProgress[pack] = 0.92
+                    let expectedZipHash = pack.expectedSHA256
                     try await Task.detached(priority: .userInitiated) {
                         let fm = FileManager.default
                         let staging = fm.temporaryDirectory.appendingPathComponent("dd-model-\(UUID().uuidString)", isDirectory: true)
@@ -299,6 +303,16 @@ final class AIModelManager: ObservableObject {
 
                         let zipDest = staging.appendingPathComponent("model.zip")
                         try fm.moveItem(at: tmpZip, to: zipDest)
+
+                        if let expectedZipHash {
+                            let zipData = try Data(contentsOf: zipDest, options: .mappedIfSafe)
+                            let digest = SHA256.hash(data: zipData).map { String(format: "%02x", $0) }.joined()
+                            guard digest == expectedZipHash.lowercased() else {
+                                throw NSError(domain: "AIModelManager", code: -2, userInfo: [
+                                    NSLocalizedDescriptionKey: "Downloaded archive failed SHA-256 verification."
+                                ])
+                            }
+                        }
 
                         let unzip = Process()
                         unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
@@ -388,6 +402,8 @@ final class AIModelManager: ObservableObject {
     }
 
     func remove(_ pack: AIModelPack) {
+        activeTasks[pack]?.cancel()
+        activeTasks[pack] = nil
         try? FileManager.default.removeItem(at: pack.installDirectory)
         downloadProgress[pack] = nil
         downloadStatus[pack] = nil
@@ -459,13 +475,14 @@ enum DebandFilter {
         let h = image.height
         guard w > 2, h > 2 else { return image }
 
+        let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let bytesPerRow = w * 4
         var src = [UInt8](repeating: 0, count: h * bytesPerRow)
         var dst = src
         guard let ctx = CGContext(
             data: &src, width: w, height: h,
             bitsPerComponent: 8, bytesPerRow: bytesPerRow,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return image }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
@@ -474,68 +491,78 @@ enum DebandFilter {
         let dither = level.ditherAmount * 255.0
         let offsets: [(Int, Int)] = [(-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, -1), (-1, 1), (1, 1)]
 
-        for y in 0..<h {
-            let rowOff = y * bytesPerRow
-            for x in 0..<w {
-                let i = rowOff + x * 4
-                let r0 = Float(src[i])
-                let g0 = Float(src[i + 1])
-                let b0 = Float(src[i + 2])
+        src.withUnsafeBufferPointer { srcBuf in
+            dst.withUnsafeMutableBufferPointer { dstBuf in
+                guard let srcBase = srcBuf.baseAddress, let dstBase = dstBuf.baseAddress else { return }
+                nonisolated(unsafe) let srcPtr = srcBase
+                nonisolated(unsafe) let dstPtr = dstBase
+                DispatchQueue.concurrentPerform(iterations: h) { y in
+                    let rowOff = y * bytesPerRow
+                    for x in 0..<w {
+                        let i = rowOff + x * 4
+                        let r0 = Float(srcPtr[i])
+                        let g0 = Float(srcPtr[i + 1])
+                        let b0 = Float(srcPtr[i + 2])
 
-                var sumR = r0
-                var sumG = g0
-                var sumB = b0
-                var weight: Float = 1.0
+                        var sumR = r0
+                        var sumG = g0
+                        var sumB = b0
+                        var weight: Float = 1.0
 
-                for (dx, dy) in offsets {
-                    let nx = min(w - 1, max(0, x + dx))
-                    let ny = min(h - 1, max(0, y + dy))
-                    let j = ny * bytesPerRow + nx * 4
-                    let nr = Float(src[j])
-                    let ng = Float(src[j + 1])
-                    let nb = Float(src[j + 2])
-                    let diff = max(abs(nr - r0), max(abs(ng - g0), abs(nb - b0)))
-                    if diff <= threshold {
-                        let wgt = 1.0 - (diff / max(1.0, threshold))
-                        sumR += nr * wgt
-                        sumG += ng * wgt
-                        sumB += nb * wgt
-                        weight += wgt
+                        for (dx, dy) in offsets {
+                            let nx = min(w - 1, max(0, x + dx))
+                            let ny = min(h - 1, max(0, y + dy))
+                            let j = ny * bytesPerRow + nx * 4
+                            let nr = Float(srcPtr[j])
+                            let ng = Float(srcPtr[j + 1])
+                            let nb = Float(srcPtr[j + 2])
+                            let diff = max(abs(nr - r0), max(abs(ng - g0), abs(nb - b0)))
+                            if diff <= threshold {
+                                let wgt = 1.0 - (diff / max(1.0, threshold))
+                                sumR += nr * wgt
+                                sumG += ng * wgt
+                                sumB += nb * wgt
+                                weight += wgt
+                            }
+                        }
+
+                        let d = DevelopMath.bayer4x4(x: x, y: y) * dither
+                        dstPtr[i]     = UInt8(min(255, max(0, Int((sumR / weight + d).rounded()))))
+                        dstPtr[i + 1] = UInt8(min(255, max(0, Int((sumG / weight + d).rounded()))))
+                        dstPtr[i + 2] = UInt8(min(255, max(0, Int((sumB / weight + d).rounded()))))
+                        dstPtr[i + 3] = srcPtr[i + 3]
                     }
                 }
-
-                let d = DevelopMath.bayer4x4(x: x, y: y) * dither
-                dst[i]     = UInt8(min(255, max(0, Int((sumR / weight + d).rounded()))))
-                dst[i + 1] = UInt8(min(255, max(0, Int((sumG / weight + d).rounded()))))
-                dst[i + 2] = UInt8(min(255, max(0, Int((sumB / weight + d).rounded()))))
-                dst[i + 3] = src[i + 3]
             }
         }
 
         guard let outCtx = CGContext(
             data: &dst, width: w, height: h,
             bitsPerComponent: 8, bytesPerRow: bytesPerRow,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ), let outImg = outCtx.makeImage() else { return image }
         return outImg
     }
 }
 
-// MARK: - Tiled ONNX Image Helpers (2× SPAN, NIND JPEG/HEIF Denoise, FFTformer Shake Reduction)
+// MARK: - Tiled ONNX Image Helpers (2× SPAN, NIND JPEG/HEIF Denoise)
 
 enum OnnxImageHelpers {
+    private static let defaultColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
     static func extractRGBA(from image: CGImage) -> Data? {
         let w = image.width
         let h = image.height
         guard w > 0, h > 0 else { return nil }
+        let colorSpace = image.colorSpace ?? defaultColorSpace
         var data = Data(count: w * h * 4)
         let ok = data.withUnsafeMutableBytes { raw -> Bool in
             guard let ptr = raw.baseAddress,
                   let ctx = CGContext(
                     data: ptr, width: w, height: h,
                     bitsPerComponent: 8, bytesPerRow: w * 4,
-                    space: CGColorSpaceCreateDeviceRGB(),
+                    space: colorSpace,
                     bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
                   ) else { return false }
             ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
@@ -544,13 +571,13 @@ enum OnnxImageHelpers {
         return ok ? data : nil
     }
 
-    static func makeCGImage(rgba: Data, width: Int, height: Int) -> CGImage? {
+    static func makeCGImage(rgba: Data, width: Int, height: Int, colorSpace: CGColorSpace? = nil) -> CGImage? {
         guard width > 0, height > 0, rgba.count >= width * height * 4,
               let provider = CGDataProvider(data: rgba as CFData) else { return nil }
         return CGImage(
             width: width, height: height,
             bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: colorSpace ?? defaultColorSpace,
             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
             provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
         )
@@ -680,20 +707,39 @@ enum JPEGDenoiseService {
     }
 }
 
-// MARK: - Shake Reduction / Deblur (FFTformer RealBlur-J)
-
-
 // MARK: - GPU .cube 3D LUT Filter (Core Image CIColorCubeWithColorSpace)
 
-enum CubeLUTFilter {
-    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+private let sharedGPUCIContext = CIContext(options: [.useSoftwareRenderer: false])
 
+enum CubeLUTFilter {
     static func apply(to image: CGImage, lut: ParsedCubeLUT, intensity: Float) -> CGImage {
         let t = min(1.0, max(0.0, intensity))
         guard t > 0.001 else { return image }
         let inputCI = CIImage(cgImage: image)
+
+        // Remap non-default DOMAIN_MIN / DOMAIN_MAX into [0, 1] before LUT lookup
+        var cubeInputCI = inputCI
+        let (minR, minG, minB) = lut.domainMin
+        let (maxR, maxG, maxB) = lut.domainMax
+        let needsDomainRemap = abs(minR) > 1e-5 || abs(minG) > 1e-5 || abs(minB) > 1e-5
+            || abs(maxR - 1.0) > 1e-5 || abs(maxG - 1.0) > 1e-5 || abs(maxB - 1.0) > 1e-5
+        if needsDomainRemap, let matrix = CIFilter(name: "CIColorMatrix") {
+            let sr = CGFloat(1.0 / max(1e-5, maxR - minR))
+            let sg = CGFloat(1.0 / max(1e-5, maxG - minG))
+            let sb = CGFloat(1.0 / max(1e-5, maxB - minB))
+            matrix.setValue(inputCI, forKey: kCIInputImageKey)
+            matrix.setValue(CIVector(x: sr, y: 0, z: 0, w: 0), forKey: "inputRVector")
+            matrix.setValue(CIVector(x: 0, y: sg, z: 0, w: 0), forKey: "inputGVector")
+            matrix.setValue(CIVector(x: 0, y: 0, z: sb, w: 0), forKey: "inputBVector")
+            matrix.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+            matrix.setValue(CIVector(x: -CGFloat(minR) * sr, y: -CGFloat(minG) * sg, z: -CGFloat(minB) * sb, w: 0), forKey: "inputBiasVector")
+            if let remapped = matrix.outputImage {
+                cubeInputCI = remapped
+            }
+        }
+
         guard let cubeFilter = CIFilter(name: "CIColorCubeWithColorSpace") else { return image }
-        cubeFilter.setValue(inputCI, forKey: kCIInputImageKey)
+        cubeFilter.setValue(cubeInputCI, forKey: kCIInputImageKey)
         cubeFilter.setValue(lut.dimension, forKey: "inputCubeDimension")
         cubeFilter.setValue(lut.rgbaData, forKey: "inputCubeData")
         cubeFilter.setValue(CGColorSpace(name: CGColorSpace.sRGB), forKey: "inputColorSpace")
@@ -708,7 +754,7 @@ enum CubeLUTFilter {
         } else {
             finalCI = lutCI
         }
-        return ciContext.createCGImage(finalCI, from: inputCI.extent) ?? image
+        return sharedGPUCIContext.createCGImage(finalCI, from: inputCI.extent) ?? image
     }
 }
 
@@ -721,7 +767,8 @@ struct RepairStroke: Sendable {
 }
 
 enum RepairService {
-    /// Classic soft-brush Clone Stamp copying from `sourcePoint` along smooth `strokes` (normalized `0...1`).
+    /// Classic soft-brush Clone Stamp copying from `sourcePoint` along smooth `strokes` (normalized `0...1`),
+    /// honoring per-stroke radius and erase strokes via a feathered grayscale mask.
     static func applyCloneStamp(
         to image: CGImage,
         sourceNormalized: CGPoint,
@@ -730,60 +777,108 @@ enum RepairService {
         feather: CGFloat,
         opacity: CGFloat
     ) -> CGImage {
-        let paintStrokes = strokes.filter { !$0.erase && !$0.points.isEmpty }.map(\.points)
+        guard let firstPt = strokes.first(where: { !$0.erase && !$0.points.isEmpty })?.points.first else {
+            return image
+        }
         let w = image.width
         let h = image.height
-        let targetsNormalized = interpolateStrokes(paintStrokes, imageWidth: w, imageHeight: h, radiusFraction: radiusFraction)
-        guard w > 0, h > 0, !targetsNormalized.isEmpty else { return image }
-        let radius = max(1, Int((radiusFraction * CGFloat(min(w, h))).rounded()))
+        guard w > 0, h > 0 else { return image }
+
+        let minDim = CGFloat(min(w, h))
+        let defaultRadius = max(1.0, radiusFraction * minDim)
+        guard let maskCtx = CGContext(
+            data: nil, width: w, height: h,
+            bitsPerComponent: 8, bytesPerRow: w,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else { return image }
+        maskCtx.setFillColor(gray: 0, alpha: 1)
+        maskCtx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        maskCtx.setLineCap(.round)
+        maskCtx.setLineJoin(.round)
+
+        for stroke in strokes where !stroke.points.isEmpty {
+            let gray: CGFloat = stroke.erase ? 0.0 : 1.0
+            maskCtx.setStrokeColor(gray: gray, alpha: 1)
+            maskCtx.setFillColor(gray: gray, alpha: 1)
+            let r = stroke.radiusFraction > 0 ? max(1.0, stroke.radiusFraction * minDim) : defaultRadius
+            maskCtx.setLineWidth(r * 2)
+            let mapped = stroke.points.map { CGPoint(x: $0.x * CGFloat(w), y: CGFloat(h) - $0.y * CGFloat(h)) }
+            if mapped.count == 1 {
+                let p = mapped[0]
+                maskCtx.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
+            } else {
+                maskCtx.move(to: mapped[0])
+                for p in mapped.dropFirst() { maskCtx.addLine(to: p) }
+                maskCtx.strokePath()
+            }
+        }
+        guard let rawMask = maskCtx.makeImage() else { return image }
+
+        // Feather mask with Gaussian blur proportional to `feather * defaultRadius`
+        let blurSigma = max(0.0, Double(feather) * Double(defaultRadius) * 0.45)
+        var maskCI = CIImage(cgImage: rawMask)
+        if blurSigma > 0.25 {
+            maskCI = maskCI
+                .clampedToExtent()
+                .applyingGaussianBlur(sigma: blurSigma)
+                .cropped(to: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        guard let featheredMaskCG = sharedGPUCIContext.createCGImage(maskCI, from: CGRect(x: 0, y: 0, width: w, height: h)) else {
+            return image
+        }
+
+        // Extract grayscale mask bytes
+        var maskBytes = [UInt8](repeating: 0, count: w * h)
+        guard let mReadCtx = CGContext(
+            data: &maskBytes, width: w, height: h,
+            bitsPerComponent: 8, bytesPerRow: w,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else { return image }
+        mReadCtx.draw(featheredMaskCG, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let bytesPerRow = w * 4
         var src = [UInt8](repeating: 0, count: h * bytesPerRow)
         guard let ctx = CGContext(
             data: &src, width: w, height: h,
             bitsPerComponent: 8, bytesPerRow: bytesPerRow,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return image }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
         var dst = src
 
-        guard let firstPt = paintStrokes.first?.first else { return image }
-        // True aligned Clone Stamp offset: as you paint at `t`, sample from `t + offset`
         let offX = Int(((sourceNormalized.x - firstPt.x) * CGFloat(w)).rounded())
         let offY = Int(((sourceNormalized.y - firstPt.y) * CGFloat(h)).rounded())
-        let innerR = CGFloat(radius) * (1.0 - min(0.95, max(0.0, feather)))
+        let clampedOpacity = Float(min(1.0, max(0.0, opacity)))
 
-        for t in targetsNormalized {
-            let tx0 = Int((t.x * CGFloat(w)).rounded())
-            let ty0 = Int((t.y * CGFloat(h)).rounded())
-            let sx0 = tx0 + offX
-            let sy0 = ty0 + offY
-            for dy in -radius...radius {
-                let py = ty0 + dy
-                let sy = sy0 + dy
-                guard py >= 0, py < h, sy >= 0, sy < h else { continue }
-                for dx in -radius...radius {
-                    let px = tx0 + dx
-                    let sx = sx0 + dx
-                    guard px >= 0, px < w, sx >= 0, sx < w else { continue }
-                    let dist = hypot(CGFloat(dx), CGFloat(dy))
-                    guard dist <= CGFloat(radius) else { continue }
-                    let edge: CGFloat = dist <= innerR ? 1.0 : max(0.0, 1.0 - (dist - innerR) / max(1.0, CGFloat(radius) - innerR))
-                    let alpha = edge * min(1.0, max(0.0, opacity))
-                    let di = py * bytesPerRow + px * 4
-                    let si = sy * bytesPerRow + sx * 4
-                    for c in 0..<3 {
-                        let blended = Float(dst[di + c]) * Float(1.0 - alpha) + Float(src[si + c]) * Float(alpha)
-                        dst[di + c] = UInt8(min(255, max(0, Int(blended.rounded()))))
-                    }
-                }
+        for py in 0..<h {
+            let sy = py + offY
+            guard sy >= 0, sy < h else { continue }
+            let mRow = py * w
+            let dRow = py * bytesPerRow
+            let sRow = sy * bytesPerRow
+            for px in 0..<w {
+                let m = maskBytes[mRow + px]
+                if m == 0 { continue }
+                let sx = px + offX
+                guard sx >= 0, sx < w else { continue }
+                let alpha = (Float(m) / 255.0) * clampedOpacity
+                let inv = 1.0 - alpha
+                let di = dRow + px * 4
+                let si = sRow + sx * 4
+                dst[di]     = UInt8(min(255, max(0, Int((Float(src[di]) * inv + Float(src[si]) * alpha).rounded()))))
+                dst[di + 1] = UInt8(min(255, max(0, Int((Float(src[di + 1]) * inv + Float(src[si + 1]) * alpha).rounded()))))
+                dst[di + 2] = UInt8(min(255, max(0, Int((Float(src[di + 2]) * inv + Float(src[si + 2]) * alpha).rounded()))))
             }
         }
 
         guard let outCtx = CGContext(
             data: &dst, width: w, height: h,
             bitsPerComponent: 8, bytesPerRow: bytesPerRow,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ), let outImg = outCtx.makeImage() else { return image }
         return outImg
@@ -866,35 +961,6 @@ enum RepairService {
 
 // MARK: - CoreVideo PixelBuffer Helpers
 
-private func makeUnstretchedPixelBuffer(from image: CGImage, width: Int, height: Int) -> CVPixelBuffer? {
-    var buffer: CVPixelBuffer?
-    let attrs: [CFString: Any] = [
-        kCVPixelBufferCGImageCompatibilityKey: true,
-        kCVPixelBufferCGBitmapContextCompatibilityKey: true,
-    ]
-    guard CVPixelBufferCreate(
-        kCFAllocatorDefault, width, height,
-        kCVPixelFormatType_32BGRA, attrs as CFDictionary, &buffer
-    ) == kCVReturnSuccess, let pb = buffer else { return nil }
-
-    CVPixelBufferLockBaseAddress(pb, [])
-    defer { CVPixelBufferUnlockBaseAddress(pb, []) }
-    guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
-    let bpr = CVPixelBufferGetBytesPerRow(pb)
-    memset(base, 0, bpr * height)
-    let ctx = CGContext(
-        data: base, width: width, height: height,
-        bitsPerComponent: 8, bytesPerRow: bpr,
-        space: CGColorSpaceCreateDeviceRGB(),
-        bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-    )
-    // Anchor at top-left in CoreGraphics bottom-left coordinates, at true 1:1 pixel size
-    let drawW = min(width, image.width)
-    let drawH = min(height, image.height)
-    ctx?.draw(image, in: CGRect(x: 0, y: height - drawH, width: drawW, height: drawH))
-    return pb
-}
-
 private func compositeMaskedPatch(
     original: CGImage,
     patch: CGImage,
@@ -945,7 +1011,6 @@ private func compositeMaskedPatch(
     guard let rawMask = maskCtx.makeImage() else { return original }
 
     // Feather mask edges smoothly with Core Image Gaussian blur + blend with CIBlendWithMask
-    let ciCtx = CIContext(options: [.useSoftwareRenderer: false])
     let maskCI = CIImage(cgImage: rawMask)
         .clampedToExtent()
         .applyingGaussianBlur(sigma: max(2.0, Double(radius) * 0.25))
@@ -965,14 +1030,15 @@ private func compositeMaskedPatch(
     blend.setValue(origCI, forKey: kCIInputBackgroundImageKey)
     blend.setValue(maskCI, forKey: kCIInputMaskImageKey)
     guard let blendedCI = blend.outputImage,
-          let blendedCrop = ciCtx.createCGImage(blendedCI, from: CGRect(x: 0, y: 0, width: bw, height: bh)) else {
+          let blendedCrop = sharedGPUCIContext.createCGImage(blendedCI, from: CGRect(x: 0, y: 0, width: bw, height: bh)) else {
         return original
     }
 
+    let colorSpace = original.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     guard let canvas = CGContext(
         data: nil, width: w, height: h,
         bitsPerComponent: 8, bytesPerRow: 0,
-        space: CGColorSpaceCreateDeviceRGB(),
+        space: colorSpace,
         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
     ) else { return original }
     canvas.draw(original, in: CGRect(x: 0, y: 0, width: w, height: h))
@@ -1083,8 +1149,7 @@ private func makeMaskPixelBuffer(
 
 private func cgImage(from pixelBuffer: CVPixelBuffer) -> CGImage? {
     let ci = CIImage(cvPixelBuffer: pixelBuffer)
-    let ctx = CIContext(options: [.useSoftwareRenderer: false])
-    return ctx.createCGImage(ci, from: ci.extent)
+    return sharedGPUCIContext.createCGImage(ci, from: ci.extent)
 }
 
 // MARK: - Reusable On-Demand AI Model Download Prompt View
@@ -1130,7 +1195,7 @@ struct AIModelDownloadRow: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                    .help("Import a local .mlpackage or .mlmodelc")
+                    .help(pack.isONNX ? "Import a local .onnx model" : "Import a local .mlpackage or .mlmodelc")
                 }
             }
 

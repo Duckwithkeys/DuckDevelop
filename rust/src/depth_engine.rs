@@ -8,7 +8,7 @@
 //! - **3D Relight** using depth-derived surface normals and a movable 3D point light.
 //! - **Atmospheric Fog** using exponential Beer-Lambert distance haze + height falloff.
 
-use crate::ai_onnx::{ensure_session, session_cache, ProcessedRgbaImage};
+use crate::ai_onnx::{get_or_load_session, ProcessedRgbaImage};
 use crate::editor::{EditorError, Kind};
 use crate::smart_masks::{
     guided_filter_mask, resize_mask_bilinear, resize_rgba_bilinear_nchw, rgba_to_resized_luma,
@@ -85,7 +85,11 @@ pub fn estimate_depth_map(
 ) -> Result<DepthMapBuffer, EditorError> {
     let w = width as usize;
     let h = height as usize;
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+    let expected = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| err(Kind::Invalid, "Depth input dimensions overflow"))?;
+    if w == 0 || h == 0 || rgba.len() < expected {
         return Err(err(Kind::Invalid, "Invalid RGBA input for Depth Anything V2"));
     }
 
@@ -101,11 +105,11 @@ pub fn estimate_depth_map(
     );
 
     let (shape, raw_out) = {
-        let mut cache = session_cache()
+        let session_arc = get_or_load_session(Path::new(&model_path), false)?;
+        let mut session = session_arc
             .lock()
-            .map_err(|_| err(Kind::Other, "ONNX session cache lock poisoned"))?;
-        let session = ensure_session(&mut cache, Path::new(&model_path))?;
-        run_single_image_session(session, &input, [1, 3, in_size, in_size])?
+            .map_err(|_| err(Kind::Other, "Depth session lock poisoned"))?;
+        run_single_image_session(&mut session, &input, [1, 3, in_size, in_size])?
     };
 
     let out_h = shape

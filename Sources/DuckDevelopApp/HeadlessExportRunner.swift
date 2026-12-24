@@ -44,10 +44,13 @@ enum HeadlessExportRunner {
             return 1
         }
 
-        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("DuckDevelop", isDirectory: true)
-        let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("DuckDevelop", isDirectory: true)
+        guard let appSupportBase = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+              let cachesBase = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            fputs("DuckDevelop: could not locate Application Support or Caches directory\n", stderr)
+            return 1
+        }
+        let appSupport = appSupportBase.appendingPathComponent("DuckDevelop", isDirectory: true)
+        let caches = cachesBase.appendingPathComponent("DuckDevelop", isDirectory: true)
         try? fm.createDirectory(at: appSupport, withIntermediateDirectories: true)
         try? fm.createDirectory(at: caches, withIntermediateDirectories: true)
 
@@ -66,30 +69,64 @@ enum HeadlessExportRunner {
             var failures = 0
 
             for job in manifest.jobs {
-                let outURL = URL(fileURLWithPath: job.outputPath)
-                try? fm.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                autoreleasepool {
+                    let sourceURL = URL(fileURLWithPath: job.sourcePath)
+                    let outURL = URL(fileURLWithPath: job.outputPath)
+                    try? fm.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-                let cacheKey = "\(job.sourcePath)|\(job.recipePath ?? "")|\(outURL.pathExtension.lowercased())|\(quality)"
-                if let cached = renderedCache[cacheKey], fm.fileExists(atPath: cached.path) {
-                    if fm.fileExists(atPath: outURL.path) { try? fm.removeItem(at: outURL) }
-                    do {
-                        try fm.copyItem(at: cached, to: outURL)
-                        continue
-                    } catch {
-                        // Fall through to fresh render
+                    let ext = outURL.pathExtension.lowercased()
+                    let format: ExportFormat = {
+                        switch ext {
+                        case "heic", "heif": return .heif
+                        case "tif", "tiff": return .tiff
+                        case "jxl": return .jxl
+                        default: return .jpeg
+                        }
+                    }()
+                    let cacheKey = "\(job.sourcePath)|\(job.recipePath ?? "")|\(ext)|\(quality)"
+                    if let cached = renderedCache[cacheKey], fm.fileExists(atPath: cached.path) {
+                        let tmpCopy = fm.temporaryDirectory.appendingPathComponent("dd-copy-\(UUID().uuidString).\(ext)")
+                        defer { try? fm.removeItem(at: tmpCopy) }
+                        do {
+                            try fm.copyItem(at: cached, to: tmpCopy)
+                            if fm.fileExists(atPath: outURL.path) {
+                                _ = try fm.replaceItemAt(outURL, withItemAt: tmpCopy)
+                            } else {
+                                try fm.moveItem(at: tmpCopy, to: outURL)
+                            }
+                            return
+                        } catch {
+                            // Fall through to fresh render without disturbing any existing outURL
+                        }
                     }
-                }
 
-                let recipePath = job.recipePath.flatMap { fm.fileExists(atPath: $0) ? $0 : nil }
-                do {
-                    let key = editor.ask()
-                    _ = try editor.open(key: key, path: job.sourcePath, recipePath: recipePath)
-                    let snap = try editor.snapshot(key: key)
-                    _ = try snap.exportWithQuality(path: outURL.path, quality: quality)
-                    renderedCache[cacheKey] = outURL
-                } catch {
-                    failures += 1
-                    fputs("DuckDevelop export failed for \(job.sourcePath): \(error)\n", stderr)
+                    let recipePath = job.recipePath.flatMap { fm.fileExists(atPath: $0) ? $0 : nil }
+                    let isRAW = PairedPhotoSource.rawExtensions.contains(sourceURL.pathExtension.lowercased())
+                    let sem = DispatchSemaphore(value: 0)
+                    nonisolated(unsafe) var exportError: Error? = nil
+                    Task.detached {
+                        do {
+                            try await DuckDevelopModel.exportSingleWithSidecarFX(
+                                editor: editor,
+                                photoURL: sourceURL,
+                                recipePath: recipePath,
+                                isRAW: isRAW,
+                                destURL: outURL,
+                                format: format,
+                                quality: quality
+                            )
+                        } catch {
+                            exportError = error
+                        }
+                        sem.signal()
+                    }
+                    sem.wait()
+                    if let error = exportError {
+                        failures += 1
+                        fputs("DuckDevelop export failed for \(job.sourcePath): \(error)\n", stderr)
+                    } else {
+                        renderedCache[cacheKey] = outURL
+                    }
                 }
             }
             return failures == 0 ? 0 : 2

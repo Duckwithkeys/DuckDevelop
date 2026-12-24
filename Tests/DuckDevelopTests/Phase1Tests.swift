@@ -43,6 +43,14 @@ struct Phase1Tests {
         #expect(throws: CubeLUTError.invalidEntryCount(expected: 8, actual: 2)) {
             try CubeLUTParser.parse(text: "LUT_3D_SIZE 2\n0 0 0\n1 1 1\n")
         }
+        // UTF-8 BOM prefix should parse cleanly
+        let bomCube = "\u{FEFF}" + identityCube
+        let bomParsed = try CubeLUTParser.parse(text: bomCube)
+        #expect(bomParsed == parsed)
+        // 1D LUTs should be explicitly rejected
+        #expect(throws: CubeLUTError.unsupported1DLUT) {
+            try CubeLUTParser.parse(text: "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n")
+        }
     }
 
     @Test("DevelopFXSidecar saves, loads, and auto-cleans when empty without touching .duckdevelop")
@@ -152,6 +160,13 @@ struct Phase1Tests {
         #expect(sol.vertical > 2.0)
         #expect(abs(sol.rotate) < 0.5)
         #expect(sol.scale >= 1.0 && sol.scale <= 1.35)
+
+        // Fewer than 2 valid guides returns nil
+        #expect(GuidedPerspectiveSolver.solve(guides: [leftEdge], aspectRatio: 1.5) == nil)
+        // Adding a 3rd centered upright guide preserves positive convergence without panicking
+        let centerEdge = PerspectiveGuideLine(x0: 0.50, y0: 0.1, x1: 0.50, y1: 0.9)
+        let sol3 = try #require(GuidedPerspectiveSolver.solve(guides: [leftEdge, centerEdge, rightEdge], aspectRatio: 1.5))
+        #expect(sol3.vertical > 2.0)
     }
 
     @Test("DevelopFXSidecar round-trips Phase 4 Skin Retouch strokes")

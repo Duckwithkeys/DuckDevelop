@@ -21,8 +21,8 @@ use ort::value::{TensorElementType, TensorRef};
 use rawmakase_inference::runtime::{self, Provider};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct ProcessedRgbaImage {
@@ -31,16 +31,19 @@ pub struct ProcessedRgbaImage {
     pub rgba: Vec<u8>,
 }
 
-static CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
+static CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
+const MAX_CACHED_SESSIONS: usize = 6;
 
-pub(crate) fn session_cache() -> &'static Mutex<HashMap<PathBuf, OrtSession>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, OrtSession>>> = OnceLock::new();
+type SessionKey = (PathBuf, bool); // (model_path, cpu_only)
+
+pub(crate) fn session_cache() -> &'static Mutex<HashMap<SessionKey, Arc<Mutex<OrtSession>>>> {
+    static CACHE: OnceLock<Mutex<HashMap<SessionKey, Arc<Mutex<OrtSession>>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[uniffi::export]
 pub fn cancel_onnx_job() {
-    CANCEL_FLAG.store(true, Ordering::SeqCst);
+    CANCEL_GEN.fetch_add(1, Ordering::SeqCst);
 }
 
 #[uniffi::export]
@@ -55,23 +58,45 @@ fn err(kind: Kind, msg: impl Into<String>) -> EditorError {
     }
 }
 
-pub(crate) fn ensure_session<'a>(
-    cache: &'a mut HashMap<PathBuf, OrtSession>,
+/// Returns a per-model `Arc<Mutex<OrtSession>>` without holding the global cache
+/// lock during inference. Keyed by `(path, cpu_only)` so CoreML and CPU sessions
+/// never collide, with bounded eviction to prevent unbounded RAM growth.
+pub(crate) fn get_or_load_session(
     path: &Path,
-) -> Result<&'a mut OrtSession, EditorError> {
+    cpu_only: bool,
+) -> Result<Arc<Mutex<OrtSession>>, EditorError> {
     if !path.exists() {
         return Err(err(
             Kind::Missing,
             format!("ONNX model file not found: {}", path.display()),
         ));
     }
-    if !cache.contains_key(path) {
-        let opts = ai_models::load_options();
-        let env = runtime::load_runtime_with(&opts)
-            .map_err(|e| err(Kind::Missing, format!("ONNX Runtime unavailable: {e}")))?;
-        let threads = runtime::default_threads();
+    let key: SessionKey = (path.to_path_buf(), cpu_only);
+    {
+        let cache = session_cache()
+            .lock()
+            .map_err(|_| err(Kind::Other, "ONNX session cache lock poisoned"))?;
+        if let Some(existing) = cache.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+    }
+
+    let opts = ai_models::load_options();
+    let env = runtime::load_runtime_with(&opts)
+        .map_err(|e| err(Kind::Missing, format!("ONNX Runtime unavailable: {e}")))?;
+    let threads = runtime::default_threads();
+    let session = if cpu_only {
+        runtime::build_session(
+            &env,
+            path,
+            threads,
+            GraphOptimizationLevel::Level3,
+            Provider::Cpu,
+        )
+        .map_err(|e| err(Kind::Other, format!("Failed to load CPU ONNX model: {e}")))?
+    } else {
         let preferred = opts.provider.unwrap_or(Provider::CoreML);
-        let session = runtime::build_session(
+        runtime::build_session(
             &env,
             path,
             threads,
@@ -87,41 +112,27 @@ pub(crate) fn ensure_session<'a>(
                 Provider::Cpu,
             )
         })
-        .map_err(|e| err(Kind::Other, format!("Failed to load ONNX model: {e}")))?;
-        cache.insert(path.to_path_buf(), session);
-    }
-    Ok(cache.get_mut(path).expect("session just inserted"))
-}
+        .map_err(|e| err(Kind::Other, format!("Failed to load ONNX model: {e}")))?
+    };
 
-/// Loads an ONNX session explicitly on CPU EP (ARM64 NEON/SDOT). Required for
-/// dynamic-quantized models (`DynamicQuantizeLinear` / `MatMulInteger` like SAM-quant)
-/// that CoreML EP cannot partition cleanly.
-pub(crate) fn ensure_cpu_session<'a>(
-    cache: &'a mut HashMap<PathBuf, OrtSession>,
-    path: &Path,
-) -> Result<&'a mut OrtSession, EditorError> {
-    if !path.exists() {
-        return Err(err(
-            Kind::Missing,
-            format!("ONNX model file not found: {}", path.display()),
-        ));
+    let arc = Arc::new(Mutex::new(session));
+    let mut cache = session_cache()
+        .lock()
+        .map_err(|_| err(Kind::Other, "ONNX session cache lock poisoned"))?;
+    if let Some(existing) = cache.get(&key) {
+        return Ok(Arc::clone(existing));
     }
-    if !cache.contains_key(path) {
-        let opts = ai_models::load_options();
-        let env = runtime::load_runtime_with(&opts)
-            .map_err(|e| err(Kind::Missing, format!("ONNX Runtime unavailable: {e}")))?;
-        let threads = runtime::default_threads();
-        let session = runtime::build_session(
-            &env,
-            path,
-            threads,
-            GraphOptimizationLevel::Level3,
-            Provider::Cpu,
-        )
-        .map_err(|e| err(Kind::Other, format!("Failed to load CPU ONNX model: {e}")))?;
-        cache.insert(path.to_path_buf(), session);
+    if cache.len() >= MAX_CACHED_SESSIONS {
+        if let Some(evict_key) = cache
+            .iter()
+            .find(|(_, v)| Arc::strong_count(v) == 1)
+            .map(|(k, _)| k.clone())
+        {
+            cache.remove(&evict_key);
+        }
     }
-    Ok(cache.get_mut(path).expect("session just inserted"))
+    cache.insert(key, Arc::clone(&arc));
+    Ok(arc)
 }
 
 fn tile_starts(length: usize, tile: usize, overlap: usize) -> Vec<usize> {
@@ -201,20 +212,29 @@ fn run_single_tile(
             .map_err(|e| err(Kind::Other, format!("ONNX FP32 inference failed: {e}")))?
     };
 
+    if outputs.len() == 0 {
+        return Err(err(Kind::Other, "ONNX model returned no output tensors"));
+    }
     let out_val = &outputs[0];
     let expected_h = in_h * scale;
     let expected_w = in_w * scale;
 
     if let Ok((shape, slice)) = out_val.try_extract_tensor::<f32>() {
-        let out_h = shape.get(2).copied().unwrap_or(expected_h as i64) as usize;
-        let out_w = shape.get(3).copied().unwrap_or(expected_w as i64) as usize;
-        return Ok((slice.to_vec(), out_h, out_w));
+        let raw_h = shape.get(2).copied().unwrap_or(expected_h as i64);
+        let raw_w = shape.get(3).copied().unwrap_or(expected_w as i64);
+        if raw_h <= 0 || raw_w <= 0 {
+            return Err(err(Kind::Other, "ONNX model returned non-positive spatial dimensions"));
+        }
+        return Ok((slice.to_vec(), raw_h as usize, raw_w as usize));
     }
     if let Ok((shape, slice)) = out_val.try_extract_tensor::<f16>() {
-        let out_h = shape.get(2).copied().unwrap_or(expected_h as i64) as usize;
-        let out_w = shape.get(3).copied().unwrap_or(expected_w as i64) as usize;
+        let raw_h = shape.get(2).copied().unwrap_or(expected_h as i64);
+        let raw_w = shape.get(3).copied().unwrap_or(expected_w as i64);
+        if raw_h <= 0 || raw_w <= 0 {
+            return Err(err(Kind::Other, "ONNX model returned non-positive spatial dimensions"));
+        }
         let f32_vec: Vec<f32> = slice.iter().map(|v| v.to_f32()).collect();
-        return Ok((f32_vec, out_h, out_w));
+        return Ok((f32_vec, raw_h as usize, raw_w as usize));
     }
 
     Err(err(
@@ -234,7 +254,7 @@ pub fn run_onnx_tiled_rgb_model(
     scale: u32,
     pad_multiple: u32,
 ) -> Result<ProcessedRgbaImage, EditorError> {
-    CANCEL_FLAG.store(false, Ordering::SeqCst);
+    let start_cancel_gen = CANCEL_GEN.load(Ordering::SeqCst);
 
     let w = width as usize;
     let h = height as usize;
@@ -242,19 +262,39 @@ pub fn run_onnx_tiled_rgb_model(
     let tile = (tile_size as usize).max(64);
     let pad_mult = (pad_multiple as usize).max(1);
 
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+    let expected_in = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| err(Kind::Invalid, "Input image dimensions overflow"))?;
+    if w == 0 || h == 0 || rgba.len() < expected_in {
         return Err(err(Kind::Invalid, "Invalid RGBA input dimensions"));
     }
 
-    let out_w = w * sc;
-    let out_h = h * sc;
-    let mut accum = vec![0.0f32; out_w * out_h * 3];
-    let mut weights = vec![0.0f32; out_w * out_h];
+    let out_w = w
+        .checked_mul(sc)
+        .ok_or_else(|| err(Kind::Invalid, "Output width overflow"))?;
+    let out_h = h
+        .checked_mul(sc)
+        .ok_or_else(|| err(Kind::Invalid, "Output height overflow"))?;
+    let out_w_u32 = u32::try_from(out_w).map_err(|_| err(Kind::Invalid, "Output width exceeds u32"))?;
+    let out_h_u32 = u32::try_from(out_h).map_err(|_| err(Kind::Invalid, "Output height exceeds u32"))?;
+    let out_px = out_w
+        .checked_mul(out_h)
+        .ok_or_else(|| err(Kind::Invalid, "Output pixel count overflow"))?;
+    let accum_len = out_px
+        .checked_mul(3)
+        .ok_or_else(|| err(Kind::Invalid, "Output RGB buffer overflow"))?;
+    let out_rgba_len = out_px
+        .checked_mul(4)
+        .ok_or_else(|| err(Kind::Invalid, "Output RGBA buffer overflow"))?;
 
-    let mut cache = session_cache()
+    let mut accum = vec![0.0f32; accum_len];
+    let mut weights = vec![0.0f32; out_px];
+
+    let session_arc = get_or_load_session(Path::new(&model_path), false)?;
+    let mut session = session_arc
         .lock()
-        .map_err(|_| err(Kind::Other, "ONNX session cache lock poisoned"))?;
-    let session = ensure_session(&mut cache, Path::new(&model_path))?;
+        .map_err(|_| err(Kind::Other, "ONNX session lock poisoned"))?;
 
     // Auto-detect fixed spatial dimensions on the ONNX model's input tensor (e.g. FFTformer [1, 3, 384, 384])
     // so every tile (including border tiles and small images) matches the exact expected shape.
@@ -284,7 +324,7 @@ pub fn run_onnx_tiled_rgb_model(
         let is_bottom = y0 + tw_y >= h;
 
         for (xi, &x0) in xs.iter().enumerate() {
-            if CANCEL_FLAG.load(Ordering::SeqCst) {
+            if CANCEL_GEN.load(Ordering::SeqCst) != start_cancel_gen {
                 return Err(err(Kind::Cancelled, "AI processing cancelled"));
             }
 
@@ -309,7 +349,7 @@ pub fn run_onnx_tiled_rgb_model(
             }
 
             let (out_nchw, out_tile_h, out_tile_w) =
-                run_single_tile(session, &input, pad_h, pad_w, sc)?;
+                run_single_tile(&mut session, &input, pad_h, pad_w, sc)?;
             let out_plane = out_tile_h * out_tile_w;
             if out_nchw.len() < 3 * out_plane {
                 return Err(err(Kind::Other, "ONNX model returned truncated RGB output"));
@@ -339,8 +379,8 @@ pub fn run_onnx_tiled_rgb_model(
         }
     }
 
-    let mut out_rgba = vec![255u8; out_w * out_h * 4];
-    for i in 0..(out_w * out_h) {
+    let mut out_rgba = vec![255u8; out_rgba_len];
+    for i in 0..out_px {
         let wsum = weights[i].max(1e-6);
         let rgb = i * 3;
         let dst = i * 4;
@@ -351,8 +391,8 @@ pub fn run_onnx_tiled_rgb_model(
     }
 
     Ok(ProcessedRgbaImage {
-        width: out_w as u32,
-        height: out_h as u32,
+        width: out_w_u32,
+        height: out_h_u32,
         rgba: out_rgba,
     })
 }

@@ -835,8 +835,8 @@ pub fn update_component_geometry(
                 *f = feather.clamp(0.0, 1.0);
             }
             MaskShape::LuminanceRange { low, high, .. } => {
-                let l = x0.clamp(0.0, 0.95);
-                let h = x1.clamp(l + 0.05, 1.0);
+                let l = (if x0.is_finite() { x0 } else { 0.0 }).clamp(0.0, 0.95);
+                let h = (if x1.is_finite() { x1 } else { 1.0 }).clamp(l + 0.05, 1.0);
                 *low = l;
                 *high = h;
             }
@@ -964,11 +964,13 @@ pub fn update_luminance_range(
             falloff,
         } = &mut comp.shape
         {
-            let nl = low.clamp(0.0, 0.95);
-            let nh = high.clamp(nl + 0.05, 1.0);
+            let nl = (if low.is_finite() { low } else { 0.0 }).clamp(0.0, 0.95);
+            let nh = (if high.is_finite() { high } else { 1.0 }).clamp(nl + 0.05, 1.0);
             *l = nl;
             *h = nh;
-            *falloff = [falloff_low.clamp(0.0, 1.0), falloff_high.clamp(0.0, 1.0)];
+            let fl = if falloff_low.is_finite() { falloff_low } else { 0.0 };
+            let fh = if falloff_high.is_finite() { falloff_high } else { 0.0 };
+            *falloff = [fl.clamp(0.0, 1.0), fh.clamp(0.0, 1.0)];
         }
     }
 }

@@ -23,7 +23,7 @@ struct DuckDevelopView: View {
     @State private var keyUpMonitor: Any?
     @State private var magnifyMonitor: Any?
     @State private var canvasSizeBox = CanvasSizeBox()
-    @State private var isFullScreen = false
+    @State private var hostWindowBox = WeakWindowBox()
     @State private var hoveredStar: Int? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -118,33 +118,8 @@ struct DuckDevelopView: View {
         }
         .toolbarBackground(Color(nsColor: .windowBackgroundColor), for: .windowToolbar)
         .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { _ in
-            isFullScreen = true
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
-            isFullScreen = false
-        }
         .onExitCommand {
-            if model.isObjectSelectActive {
-                model.cancelObjectSelectMask()
-            } else if model.isDepthRangePreviewActive {
-                model.endDepthRangePreview()
-            } else if model.isDepthFocusPickerActive {
-                model.isDepthFocusPickerActive = false
-            } else if model.isGuidedPerspectiveActive {
-                model.isGuidedPerspectiveActive = false
-                model.perspectiveGuides = []
-            } else if model.isWBEyedropperActive {
-                model.isWBEyedropperActive = false
-            } else if model.isPointColorPickerActive {
-                model.isPointColorPickerActive = false
-            } else if model.isColorRangePickerActive {
-                model.isColorRangePickerActive = false
-            } else if model.isMixerTATActive {
-                model.isMixerTATActive = false
-            } else if model.activeTab == .crop {
-                model.cancelCropAndReturn()
-            }
+            _ = cancelActiveOverlayOrTool()
         }
         .sheet(isPresented: $model.showExportSheet) {
             ExportOptionsSheet(model: model)
@@ -161,7 +136,8 @@ struct DuckDevelopView: View {
         .onAppear {
             // Stop dragging/pinching inside the canvas from moving the entire window
             DispatchQueue.main.async {
-                if let win = NSApp.keyWindow ?? NSApp.windows.first {
+                if let win = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.canBecomeMain }) {
+                    hostWindowBox.window = win
                     win.isMovableByWindowBackground = false
                     win.titleVisibility = .hidden
                 }
@@ -169,7 +145,7 @@ struct DuckDevelopView: View {
             if magnifyMonitor == nil {
                 magnifyMonitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { event in
                     guard model.pairedSource != nil else { return event }
-                    guard let win = event.window else { return event }
+                    guard let win = event.window, isWorkspaceEventWindow(win) else { return event }
                     // Ignore pinch gestures over the right inspector sidebar
                     let inspectorWidth: CGFloat = model.showInspector ? 341 : 0
                     if event.locationInWindow.x >= win.contentLayoutRect.width - inspectorWidth {
@@ -184,7 +160,7 @@ struct DuckDevelopView: View {
             guard scrollMonitor == nil else { return }
             scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
                 guard model.pairedSource != nil else { return event }
-                guard let win = event.window else { return event }
+                guard let win = event.window, isWorkspaceEventWindow(win) else { return event }
                 // Let the right inspector panel scroll normally!
                 let inspectorWidth: CGFloat = model.showInspector ? 341 : 0
                 if event.locationInWindow.x >= win.contentLayoutRect.width - inspectorWidth {
@@ -213,24 +189,16 @@ struct DuckDevelopView: View {
             }
             if keyMonitor == nil {
                 keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                    // Never hijack arrow keys while typing in a text field/editor
-                    if event.window?.firstResponder is NSText { return event }
+                    // Only handle shortcuts for the main photo workspace window when no sheet is open
+                    guard let win = event.window, isWorkspaceEventWindow(win) else { return event }
+                    // Never hijack keys while typing in a text field/editor
+                    if win.firstResponder is NSText { return event }
                     // Arrow keys include .numericPad / .function flags on macOS — only ignore real shortcut modifiers
                     let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
                     guard mods.isEmpty else { return event }
                     switch event.keyCode {
-                    case 53: // Escape — cancel active pickers
-                        if model.isColorRangePickerActive
-                            || model.isWBEyedropperActive
-                            || model.isPointColorPickerActive
-                            || model.isMixerTATActive
-                            || model.isCurveTATActive {
-                            model.isColorRangePickerActive = false
-                            model.isWBEyedropperActive = false
-                            model.isPointColorPickerActive = false
-                            model.isMixerTATActive = false
-                            model.isCurveTATActive = false
-                            model.curveHoverLuma = nil
+                    case 53: // Escape — cancel any active picker, overlay, or crop mode
+                        if cancelActiveOverlayOrTool() {
                             return nil
                         }
                         return event
@@ -375,6 +343,46 @@ struct DuckDevelopView: View {
                 magnifyMonitor = nil
             }
         }
+    }
+
+    private func isWorkspaceEventWindow(_ win: NSWindow) -> Bool {
+        if let host = hostWindowBox.window {
+            return win === host && host.attachedSheet == nil
+        }
+        return win.canBecomeMain && win.attachedSheet == nil
+    }
+
+    private func cancelActiveOverlayOrTool() -> Bool {
+        if model.isObjectSelectActive {
+            model.cancelObjectSelectMask()
+            return true
+        } else if model.isDepthRangePreviewActive {
+            model.endDepthRangePreview()
+            return true
+        } else if model.isDepthFocusPickerActive {
+            model.isDepthFocusPickerActive = false
+            return true
+        } else if model.isGuidedPerspectiveActive {
+            model.isGuidedPerspectiveActive = false
+            model.perspectiveGuides = []
+            return true
+        } else if model.isWBEyedropperActive
+            || model.isPointColorPickerActive
+            || model.isColorRangePickerActive
+            || model.isMixerTATActive
+            || model.isCurveTATActive {
+            model.isWBEyedropperActive = false
+            model.isPointColorPickerActive = false
+            model.isColorRangePickerActive = false
+            model.isMixerTATActive = false
+            model.isCurveTATActive = false
+            model.curveHoverLuma = nil
+            return true
+        } else if model.activeTab == .crop {
+            model.cancelCropAndReturn()
+            return true
+        }
+        return false
     }
 
     // MARK: - Native macOS 26/27 Liquid Glass Toolbar (Exact DuckSort Architecture)
@@ -1082,7 +1090,7 @@ struct DuckDevelopView: View {
         HStack(spacing: 10) {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
+                    LazyHStack(spacing: 6) {
                         ForEach(Array(model.filmstrip.enumerated()), id: \.element.id) { idx, item in
                             let isCurrent = idx == model.currentFilmstripIndex
                             Button {
@@ -1126,11 +1134,7 @@ struct DuckDevelopView: View {
                                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                                     }
 
-                                    let fxSidecarExists = item.source.activeURL.map {
-                                        FileManager.default.fileExists(atPath: DevelopFXSidecar.sidecarURL(for: $0).path)
-                                    } ?? false
-                                    let hasEdit = (item.source.recipeSidecarURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
-                                        || fxSidecarExists
+                                    let hasEdit = item.hasEditSidecar
                                         || (isCurrent && ((model.history?.unsaved ?? false) || model.hasActivePostStageFX))
                                     if hasEdit {
                                         Circle()
@@ -1186,7 +1190,7 @@ struct DuckDevelopView: View {
                                     }
                                 }
                             }
-                            .accessibilityLabel("\(item.source.baseName), \(item.source.rawURL != nil ? "RAW" : item.source.renderedLabel)\((item.source.recipeSidecarURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false) || (isCurrent && (model.history?.unsaved ?? false)) ? ", edited" : "")")
+                            .accessibilityLabel("\(item.source.baseName), \(item.source.rawURL != nil ? "RAW" : item.source.renderedLabel)\(item.hasEditSidecar || (isCurrent && ((model.history?.unsaved ?? false) || model.hasActivePostStageFX)) ? ", edited" : "")")
                             .accessibilityAddTraits(isCurrent ? .isSelected : [])
                             .id(item.id)
                         }
@@ -1293,7 +1297,7 @@ struct ExportOptionsSheet: View {
                 }
             }
 
-            if model.exportFormat == .jpeg || model.exportFormat == .jxl {
+            if model.exportFormat == .jpeg || model.exportFormat == .heif || model.exportFormat == .jxl {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("QUALITY")
@@ -1825,47 +1829,28 @@ private struct NonMovableZoomSlider: NSViewRepresentable {
     }
 
     private final class NonMovableSlider: NSSlider {
-        private var hoverTrackingArea: NSTrackingArea?
-
         override var mouseDownCanMoveWindow: Bool { false }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-        override func updateTrackingAreas() {
-            super.updateTrackingAreas()
-            if let existing = hoverTrackingArea {
-                removeTrackingArea(existing)
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil {
+                window?.isMovable = true
             }
-            let area = NSTrackingArea(
-                rect: bounds.insetBy(dx: -8, dy: -6),
-                options: [.mouseEnteredAndExited, .activeAlways],
-                owner: self,
-                userInfo: nil
-            )
-            addTrackingArea(area)
-            hoverTrackingArea = area
-        }
-
-        override func mouseEntered(with event: NSEvent) {
-            super.mouseEntered(with: event)
-            window?.isMovable = false
-        }
-
-        override func mouseExited(with event: NSEvent) {
-            super.mouseExited(with: event)
-            window?.isMovable = true
+            super.viewWillMove(toWindow: newWindow)
         }
 
         override func mouseDown(with event: NSEvent) {
             let win = self.window
+            let wasMovable = win?.isMovable ?? true
             win?.isMovable = false
+            defer { win?.isMovable = wasMovable }
             super.mouseDown(with: event)
-            // Restore movability once drag ends (if cursor already left slider)
-            let pt = convert(win?.mouseLocationOutsideOfEventStream ?? .zero, from: nil)
-            if !bounds.insetBy(dx: -8, dy: -6).contains(pt) {
-                win?.isMovable = true
-            }
         }
     }
+}
+
+private final class WeakWindowBox {
+    weak var window: NSWindow?
 }
 
 private struct NoWindowDragBackground: NSViewRepresentable {

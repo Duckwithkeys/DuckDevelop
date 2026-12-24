@@ -1812,28 +1812,19 @@ struct RepairPanelView: View {
                             .tint(.pink)
                             .help("Highlight painted skin areas in pink")
 
-                            Text("Compare")
-                                .font(.system(size: 10, weight: .medium))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(
-                                    model.isComparingSkinRetouch ? Color.accentColor.opacity(0.28) : Color.white.opacity(0.08),
-                                    in: RoundedRectangle(cornerRadius: 5)
-                                )
-                                .foregroundStyle(model.isComparingSkinRetouch ? Color.accentColor : .primary)
-                                .gesture(
-                                    DragGesture(minimumDistance: 0)
-                                        .onChanged { _ in
-                                            if !model.isComparingSkinRetouch {
-                                                model.isComparingSkinRetouch = true
-                                                model.recompositePreviewFX()
-                                            }
-                                        }
-                                        .onEnded { _ in
-                                            model.isComparingSkinRetouch = false
-                                            model.recompositePreviewFX()
-                                        }
-                                )
+                            Toggle(isOn: Binding(
+                                get: { model.isComparingSkinRetouch },
+                                set: { newVal in
+                                    model.isComparingSkinRetouch = newVal
+                                    model.recompositePreviewFX()
+                                }
+                            )) {
+                                Text("Compare")
+                                    .font(.system(size: 10, weight: .medium))
+                            }
+                            .toggleStyle(.button)
+                            .controlSize(.mini)
+                            .help("Toggle before/after skin retouch comparison")
                                 .help("Press and hold to view before Skin Smooth")
 
                             Spacer()

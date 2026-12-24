@@ -11,6 +11,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ExtensionsSheetView: View {
+    var isEmbeddedInSettings: Bool = false
     @Environment(\.dismiss) private var dismiss
 
     @State private var items: [ExtensionInfo] = []
@@ -109,24 +110,33 @@ struct ExtensionsSheetView: View {
                 .frame(maxHeight: 240)
             }
 
-            Divider().opacity(0.25)
+            if !isEmbeddedInSettings {
+                Divider().opacity(0.25)
 
-            HStack {
-                Spacer()
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.defaultAction)
+                HStack {
+                    Spacer()
+                    Button("Done") { dismiss() }
+                        .keyboardShortcut(.defaultAction)
+                }
             }
         }
         .padding(20)
-        .frame(width: 440)
+        .frame(width: isEmbeddedInSettings ? nil : 440)
         .onAppear(perform: reload)
     }
 
     private func reload() {
-        do {
-            items = try listExtensions()
-        } catch {
-            statusMessage = "Could not load plugins: \(error.localizedDescription)"
+        Task.detached(priority: .userInitiated) {
+            do {
+                let loaded = try listExtensions()
+                await MainActor.run {
+                    items = loaded
+                }
+            } catch {
+                await MainActor.run {
+                    statusMessage = "Could not load plugins: \(error.localizedDescription)"
+                }
+            }
         }
     }
 
@@ -136,12 +146,19 @@ struct ExtensionsSheetView: View {
         panel.allowedContentTypes = [UTType(filenameExtension: "rmext") ?? .data]
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let info = try installExtensionPackage(packagePath: url.path)
-            statusMessage = "Installed \(info.name) v\(info.version)"
-            reload()
-        } catch {
-            statusMessage = "Install failed: \(error.localizedDescription)"
+        Task.detached(priority: .userInitiated) {
+            do {
+                let info = try installExtensionPackage(packagePath: url.path)
+                let loaded = try listExtensions()
+                await MainActor.run {
+                    items = loaded
+                    statusMessage = "Installed \(info.name) v\(info.version)"
+                }
+            } catch {
+                await MainActor.run {
+                    statusMessage = "Install failed: \(error.localizedDescription)"
+                }
+            }
         }
     }
 

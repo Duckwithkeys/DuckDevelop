@@ -89,7 +89,7 @@ struct MetalPreviewView: NSViewRepresentable {
             coord.regionNormRect = regRect
             coord.hasRegion = true
         } else {
-            coord.hasRegion = false
+            coord.clearRegion()
         }
 
         // Ensure drawableSize matches viewportSize before drawing so the very first frame
@@ -132,6 +132,13 @@ struct MetalPreviewView: NSViewRepresentable {
         var regionNormRect: CGRect = .zero
         var hasRegion = false
 
+        private struct CachedResources {
+            let pipeline: MTLRenderPipelineState
+            let linearSampler: MTLSamplerState
+            let nearestSampler: MTLSamplerState
+        }
+        nonisolated(unsafe) private static var resourceCache: [UInt64: CachedResources] = [:]
+
         override init() {
             let dev = MTLCreateSystemDefaultDevice()
             self.device = dev
@@ -143,6 +150,12 @@ struct MetalPreviewView: NSViewRepresentable {
         }
 
         private func setupPipeline(device: MTLDevice) {
+            if let cached = Self.resourceCache[device.registryID] {
+                self.pipeline = cached.pipeline
+                self.linearSampler = cached.linearSampler
+                self.nearestSampler = cached.nearestSampler
+                return
+            }
             let source = """
             #include <metal_stdlib>
             using namespace metal;
@@ -225,6 +238,14 @@ struct MetalPreviewView: NSViewRepresentable {
             near.sAddressMode = .clampToEdge
             near.tAddressMode = .clampToEdge
             nearestSampler = device.makeSamplerState(descriptor: near)
+
+            if let pipeline, let linearSampler, let nearestSampler {
+                Self.resourceCache[device.registryID] = CachedResources(
+                    pipeline: pipeline,
+                    linearSampler: linearSampler,
+                    nearestSampler: nearestSampler
+                )
+            }
         }
 
         private func upload(buffer: PreviewPixelBuffer, into texture: inout MTLTexture?, width: inout Int, height: inout Int) {
@@ -239,7 +260,8 @@ struct MetalPreviewView: NSViewRepresentable {
                     mipmapped: false
                 )
                 desc.usage = [.shaderRead]
-                texture = device.makeTexture(descriptor: desc)
+                guard let newTex = device.makeTexture(descriptor: desc) else { return }
+                texture = newTex
                 width = buffer.width
                 height = buffer.height
             }
@@ -263,6 +285,14 @@ struct MetalPreviewView: NSViewRepresentable {
 
         func uploadRegion(buffer: PreviewPixelBuffer) {
             upload(buffer: buffer, into: &regionTexture, width: &regionTexWidth, height: &regionTexHeight)
+        }
+
+        func clearRegion() {
+            hasRegion = false
+            regionTexture = nil
+            regionTexWidth = 0
+            regionTexHeight = 0
+            lastRegionRevision = .max
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {

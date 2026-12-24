@@ -127,15 +127,33 @@ fn scale(control: &Control) -> Scale {
     }
 }
 
+#[inline]
+fn sanitize_f32(v: f32, default: f32) -> f32 {
+    if v.is_finite() { v } else { default }
+}
+
 #[uniffi::export]
 pub fn slider_position(control: &Control, value: f32) -> f32 {
-    scale(control).position(value, &(control.min..=control.max))
+    if !control.min.is_finite() || !control.max.is_finite() || control.min > control.max {
+        return 0.0;
+    }
+    let v = sanitize_f32(value, control.min).clamp(control.min, control.max);
+    scale(control).position(v, &(control.min..=control.max))
 }
 
 #[uniffi::export]
 pub fn slider_value(control: &Control, position: f32) -> f32 {
-    let value = scale(control).value_at(position, &(control.min..=control.max));
-    ((value / control.step).round() * control.step).clamp(control.min, control.max)
+    if !control.min.is_finite() || !control.max.is_finite() || control.min > control.max {
+        return sanitize_f32(control.value, 0.0);
+    }
+    let pos = sanitize_f32(position, 0.0).clamp(0.0, 1.0);
+    let value = scale(control).value_at(pos, &(control.min..=control.max));
+    let stepped = if control.step.is_finite() && control.step > 0.0 {
+        (value / control.step).round() * control.step
+    } else {
+        value
+    };
+    sanitize_f32(stepped, control.min).clamp(control.min, control.max)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
@@ -350,9 +368,13 @@ impl Editor {
 
     pub fn open(&self, key: u64, path: String, recipe_path: Option<String>) -> Result<Opened> {
         let loaded_recipe = match recipe_path {
-            Some(ref p) if std::path::Path::new(p).exists() => Recipe::load_from(p)
-                .ok()
-                .map(prune_missing_bitmap_masks),
+            Some(ref p) if std::path::Path::new(p).exists() => {
+                let r = Recipe::load_from(p).map_err(|e| EditorError::Library {
+                    kind: Kind::Invalid,
+                    message: format!("Failed to load sidecar recipe at {p}: {e}"),
+                })?;
+                Some(prune_missing_bitmap_masks(r))
+            }
             _ => None,
         };
         let opened = self.editor.open(
@@ -626,7 +648,7 @@ impl Editor {
                 for ox in 0..ow {
                     let u = (ox as f32 + 0.5) * inv_ow;
                     let [ix, iy] = c.image().view_to_image(recipe, u, v);
-                    if ix < 0.0 || ix > 1.0 || iy < 0.0 || iy > 1.0 {
+                    if !(0.0..=1.0).contains(&ix) || !(0.0..=1.0).contains(&iy) {
                         continue;
                     }
                     let fx = (ix * sw_f).clamp(0.0, sw_f);
@@ -762,10 +784,10 @@ impl Editor {
     ) -> Result<ExtendedState> {
         self.edit(key, held, |_photo, recipe| {
             mutate_full(recipe, |full| {
-                let l = left.clamp(0.0, 0.95);
-                let t = top.clamp(0.0, 0.95);
-                let r = right.clamp(l + 0.05, 1.0);
-                let b = bottom.clamp(t + 0.05, 1.0);
+                let l = sanitize_f32(left, 0.0).clamp(0.0, 0.95);
+                let t = sanitize_f32(top, 0.0).clamp(0.0, 0.95);
+                let r = sanitize_f32(right, 1.0).clamp(l + 0.05, 1.0);
+                let b = sanitize_f32(bottom, 1.0).clamp(t + 0.05, 1.0);
                 full.crop = [l, t, r, b];
                 Ok(())
             })
@@ -1004,24 +1026,24 @@ impl Editor {
         self.edit(key, held, |_photo, recipe| {
             mutate_full(recipe, |full| {
                 match name.as_str() {
-                    "vignette_roundness" => full.effects.vignette_roundness = value.clamp(-1.0, 1.0),
-                    "vignette_highlights" => full.effects.vignette_highlights = value.clamp(0.0, 1.0),
-                    "profile_amount" => full.profile_amount = value.clamp(0.0, 2.0),
+                    "vignette_roundness" => full.effects.vignette_roundness = sanitize_f32(value, 0.0).clamp(-1.0, 1.0),
+                    "vignette_highlights" => full.effects.vignette_highlights = sanitize_f32(value, 0.0).clamp(0.0, 1.0),
+                    "profile_amount" => full.profile_amount = sanitize_f32(value, 1.0).clamp(0.0, 2.0),
                     "defringe_purple_low" => {
-                        let hi = full.effects.defringe_ranges[0][1];
-                        full.effects.defringe_ranges[0][0] = value.clamp(0.0, hi - 0.01);
+                        let hi = sanitize_f32(full.effects.defringe_ranges[0][1], 1.0).clamp(0.01, 1.0);
+                        full.effects.defringe_ranges[0][0] = sanitize_f32(value, 0.0).clamp(0.0, hi - 0.01);
                     }
                     "defringe_purple_high" => {
-                        let lo = full.effects.defringe_ranges[0][0];
-                        full.effects.defringe_ranges[0][1] = value.clamp(lo + 0.01, 1.0);
+                        let lo = sanitize_f32(full.effects.defringe_ranges[0][0], 0.0).clamp(0.0, 0.99);
+                        full.effects.defringe_ranges[0][1] = sanitize_f32(value, 1.0).clamp(lo + 0.01, 1.0);
                     }
                     "defringe_green_low" => {
-                        let hi = full.effects.defringe_ranges[1][1];
-                        full.effects.defringe_ranges[1][0] = value.clamp(0.0, hi - 0.01);
+                        let hi = sanitize_f32(full.effects.defringe_ranges[1][1], 1.0).clamp(0.01, 1.0);
+                        full.effects.defringe_ranges[1][0] = sanitize_f32(value, 0.0).clamp(0.0, hi - 0.01);
                     }
                     "defringe_green_high" => {
-                        let lo = full.effects.defringe_ranges[1][0];
-                        full.effects.defringe_ranges[1][1] = value.clamp(lo + 0.01, 1.0);
+                        let lo = sanitize_f32(full.effects.defringe_ranges[1][0], 0.0).clamp(0.0, 0.99);
+                        full.effects.defringe_ranges[1][1] = sanitize_f32(value, 1.0).clamp(lo + 0.01, 1.0);
                     }
                     _ => {}
                 }
@@ -1739,8 +1761,8 @@ impl Editor {
     ) -> Result<ExtendedState> {
         self.edit(key, held, |_photo, recipe| {
             mutate_full(recipe, |full| {
-                let bp = black_point.clamp(0.0, 0.95);
-                let wp = white_point.clamp(bp + 0.05, 1.0);
+                let bp = sanitize_f32(black_point, 0.0).clamp(0.0, 0.95);
+                let wp = sanitize_f32(white_point, 1.0).clamp(bp + 0.05, 1.0);
                 full.black_point = bp;
                 full.white_point = wp;
                 Ok(())

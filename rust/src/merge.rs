@@ -32,7 +32,7 @@ fn format_pano_stage(stage: StitchStage) -> (String, f32) {
         StitchStage::Solve(SolveStage::Decode(n)) => (format!("Analyzing frame {}…", n + 1), 0.15),
         StitchStage::Solve(SolveStage::Match) => ("Matching features…".into(), 0.35),
         StitchStage::Solve(SolveStage::Solve) => ("Solving camera alignment…".into(), 0.5),
-        StitchStage::Decode(n) => (format!("Decoding place {}…", n + 1), 0.6),
+        StitchStage::Decode(n) => (format!("Decoding frame {}…", n + 1), 0.6),
         StitchStage::Render(f) => (format!("Rendering panorama ({}%)…", (f * 100.0).round() as u32), 0.65 + f * 0.3),
         StitchStage::Write => ("Writing linear Panorama DNG…".into(), 0.96),
     }
@@ -85,7 +85,7 @@ pub fn merge_hdr_dng(
         demosaic: Demosaic::default(),
         align,
         deghost: parse_deghost(deghost),
-        software: "DuckDevelop 0.1".into(),
+        software: concat!("DuckDevelop ", env!("CARGO_PKG_VERSION")).into(),
     };
     let merged = merge(
         &inputs,
@@ -133,15 +133,33 @@ pub fn merge_panorama_dng(
         });
     }
     let input_paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-    let scratch = std::env::temp_dir().join("duckdevelop-pano-scratch");
-    let _ = std::fs::create_dir_all(&scratch);
+    let unique_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let scratch = std::env::temp_dir().join(format!(
+        "duckdevelop-pano-scratch-{}-{unique_id}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&scratch).map_err(|e| EditorError::Library {
+        kind: Kind::Other,
+        message: format!("Could not create panorama scratch dir: {e}"),
+    })?;
+    struct ScratchGuard(PathBuf);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _scratch_guard = ScratchGuard(scratch.clone());
+
     let opts = StitchOptions {
         solve: PanoOptions {
             demosaic: Demosaic::default(),
             projection: parse_projection(projection),
             hdr,
         },
-        software: "DuckDevelop 0.1".into(),
+        software: concat!("DuckDevelop ", env!("CARGO_PKG_VERSION")).into(),
         scratch,
         gpu: Some(rawmakase_engine::develop::gpu::Options::default()),
     };
@@ -168,14 +186,39 @@ pub fn merge_panorama_dng(
             message: e.to_string(),
         })?;
     let out = PathBuf::from(output_path);
-    let mut file = std::fs::File::create(&out).map_err(|e| EditorError::Library {
-        kind: Kind::Other,
-        message: e.to_string(),
-    })?;
-    dng.write_to(&mut file).map_err(|e| EditorError::Library {
-        kind: Kind::Other,
-        message: e.to_string(),
-    })?;
+    let tmp_out = out.with_extension(format!("dng.tmp-{}-{unique_id}", std::process::id()));
+    {
+        let file = std::fs::File::create(&tmp_out).map_err(|e| EditorError::Library {
+            kind: Kind::Other,
+            message: e.to_string(),
+        })?;
+        let mut writer = std::io::BufWriter::new(file);
+        if let Err(e) = dng.write_to(&mut writer) {
+            let _ = std::fs::remove_file(&tmp_out);
+            return Err(EditorError::Library {
+                kind: Kind::Other,
+                message: e.to_string(),
+            });
+        }
+        use std::io::Write;
+        if let Err(e) = writer
+            .flush()
+            .and_then(|_| writer.into_inner().map_err(|e| e.into_error())?.sync_all())
+        {
+            let _ = std::fs::remove_file(&tmp_out);
+            return Err(EditorError::Library {
+                kind: Kind::Other,
+                message: e.to_string(),
+            });
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp_out, &out) {
+        let _ = std::fs::remove_file(&tmp_out);
+        return Err(EditorError::Library {
+            kind: Kind::Other,
+            message: e.to_string(),
+        });
+    }
     Ok(out.to_string_lossy().into_owned())
 }
 

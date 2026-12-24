@@ -84,15 +84,13 @@ public enum GuidedPerspectiveSolver {
                 let dy = max(1e-4, by - ty)
                 slopes.append((midX: (tx + bx) * 0.5, slopeDxDy: dx / dy))
             }
-            let left = slopes.first!
-            let right = slopes.last!
-            let spanX = max(0.12, (right.midX - left.midX) * aspect)
-            // Convergence > 0 when lines lean inward toward top (building leaning backward)
-            let convergence = (right.slopeDxDy - left.slopeDxDy) / spanX
+            let (convergence, avgSlope) = Self.fitSlopeAndMean(
+                positions: slopes.map { $0.midX * aspect },
+                values: slopes.map(\.slopeDxDy)
+            )
             verticalKeystone = max(-100, min(100, convergence * 45.0))
 
             // Average lean gives rotation correction
-            let avgSlope = (left.slopeDxDy + right.slopeDxDy) * 0.5
             rotateDeg = max(-15, min(15, atan(avgSlope) * (180.0 / .pi)))
         } else if verticals.count == 1 {
             let g = verticals[0]
@@ -115,13 +113,12 @@ public enum GuidedPerspectiveSolver {
                 let dy = ry - ly
                 slopes.append((midY: (ly + ry) * 0.5, slopeDyDx: dy / dx))
             }
-            let top = slopes.first!
-            let bot = slopes.last!
-            let spanY = max(0.12, bot.midY - top.midY)
-            let convergence = (bot.slopeDyDx - top.slopeDyDx) / spanY
+            let (convergence, avgSlope) = Self.fitSlopeAndMean(
+                positions: slopes.map(\.midY),
+                values: slopes.map(\.slopeDyDx)
+            )
             horizontalKeystone = max(-100, min(100, -convergence * 45.0))
 
-            let avgSlope = (top.slopeDyDx + bot.slopeDyDx) * 0.5
             let horizRot = max(-15, min(15, -atan(avgSlope) * (180.0 / .pi)))
             rotateDeg = verticals.isEmpty ? horizRot : (rotateDeg + horizRot) * 0.5
         } else if horizontals.count == 1 && verticals.count < 2 {
@@ -143,5 +140,25 @@ public enum GuidedPerspectiveSolver {
             rotate: rotateDeg,
             scale: scale
         )
+    }
+
+    /// Least-squares linear fit `value(pos) ≈ mean + slope * (pos - meanPos)` across 2+ guides.
+    /// For 2 guides, reduces identically to `(v1 - v0) / max(0.12, p1 - p0)` and `(v0 + v1) / 2`.
+    private static func fitSlopeAndMean(positions: [Float], values: [Float]) -> (slope: Float, mean: Float) {
+        let n = Float(positions.count)
+        guard n >= 2 else { return (0, values.first ?? 0) }
+        let meanP = positions.reduce(0, +) / n
+        let meanV = values.reduce(0, +) / n
+        var num: Float = 0
+        var den: Float = 0
+        for i in 0..<positions.count {
+            let dp = positions[i] - meanP
+            num += dp * (values[i] - meanV)
+            den += dp * dp
+        }
+        // Floor denominator analogously to span >= 0.12 so nearly-coincident guides don't explode
+        let minDen: Float = 0.5 * 0.12 * 0.12 * (n / 2.0)
+        let slope = den >= minDen ? (num / den) : (num / max(minDen, 1e-6))
+        return (slope, meanV)
     }
 }

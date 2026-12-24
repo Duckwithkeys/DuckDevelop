@@ -5,7 +5,7 @@
 //! - EfficientSAM3 interactive Click-to-Select Object segmentation (+ / - prompt points)
 //! - MediaPipe Selfie Multiclass Portrait Part Masks (Hair, Face Skin, Body Skin, Clothes, Accessories)
 
-use crate::ai_onnx::{ensure_cpu_session, ensure_session, session_cache};
+use crate::ai_onnx::get_or_load_session;
 use crate::editor::{EditorError, Kind};
 use half::f16;
 use ort::session::Session as OrtSession;
@@ -56,24 +56,24 @@ pub fn box_filter_f32(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32
     let mut tmp = vec![0.0f32; w * h];
     let mut dst = vec![0.0f32; w * h];
 
-    // Horizontal pass
+    // Horizontal pass (accumulate in f64 to avoid precision drift on wide images)
     for y in 0..h {
         let row = y * w;
-        let mut sum = 0.0f32;
+        let mut sum = 0.0f64;
         let mut count = 0usize;
         for x in 0..=radius.min(w - 1) {
-            sum += src[row + x];
+            sum += src[row + x] as f64;
             count += 1;
         }
         for x in 0..w {
-            tmp[row + x] = sum / count.max(1) as f32;
+            tmp[row + x] = (sum / count.max(1) as f64) as f32;
             let next_add = x + radius + 1;
             if next_add < w {
-                sum += src[row + next_add];
+                sum += src[row + next_add] as f64;
                 count += 1;
             }
             if x >= radius {
-                sum -= src[row + x - radius];
+                sum -= src[row + x - radius] as f64;
                 count -= 1;
             }
         }
@@ -81,21 +81,21 @@ pub fn box_filter_f32(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32
 
     // Vertical pass
     for x in 0..w {
-        let mut sum = 0.0f32;
+        let mut sum = 0.0f64;
         let mut count = 0usize;
         for y in 0..=radius.min(h - 1) {
-            sum += tmp[y * w + x];
+            sum += tmp[y * w + x] as f64;
             count += 1;
         }
         for y in 0..h {
-            dst[y * w + x] = sum / count.max(1) as f32;
+            dst[y * w + x] = (sum / count.max(1) as f64) as f32;
             let next_add = y + radius + 1;
             if next_add < h {
-                sum += tmp[next_add * w + x];
+                sum += tmp[next_add * w + x] as f64;
                 count += 1;
             }
             if y >= radius {
-                sum -= tmp[(y - radius) * w + x];
+                sum -= tmp[(y - radius) * w + x] as f64;
                 count -= 1;
             }
         }
@@ -263,8 +263,11 @@ pub(crate) fn resize_rgba_bilinear_nchw(
     mean: [f32; 3],
     std: [f32; 3],
 ) -> Vec<f32> {
-    let plane = dst_w * dst_h;
+    let plane = dst_w.saturating_mul(dst_h);
     let mut out = vec![0.0f32; 3 * plane];
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || rgba.len() < src_w.saturating_mul(src_h).saturating_mul(4) {
+        return out;
+    }
     for y in 0..dst_h {
         let fy = (y as f32 + 0.5) * (src_h as f32 / dst_h as f32) - 0.5;
         let y0 = fy.floor().clamp(0.0, (src_h - 1) as f32) as usize;
@@ -298,8 +301,14 @@ pub(crate) fn resize_rgba_bilinear_nchw(
 }
 
 pub(crate) fn resize_mask_bilinear(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
+    if dst_w == 0 || dst_h == 0 {
+        return Vec::new();
+    }
+    if src_w == 0 || src_h == 0 || src.len() < src_w.saturating_mul(src_h) {
+        return vec![0u8; dst_w.saturating_mul(dst_h)];
+    }
     if src_w == dst_w && src_h == dst_h {
-        return src.to_vec();
+        return src[..dst_w * dst_h].to_vec();
     }
     let mut out = vec![0u8; dst_w * dst_h];
     for y in 0..dst_h {
@@ -364,6 +373,9 @@ pub(crate) fn run_single_image_session(
             .map_err(|e| err(Kind::Other, format!("ONNX FP32 run failed: {e}")))?
     };
 
+    if outputs.len() == 0 {
+        return Err(err(Kind::Other, "ONNX model returned no output tensors"));
+    }
     extract_f32_tensor(&outputs[0])
 }
 
@@ -380,7 +392,11 @@ pub fn run_birefnet_mask(
 ) -> Result<MaskBuffer, EditorError> {
     let w = width as usize;
     let h = height as usize;
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+    let expected = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| err(Kind::Invalid, "BiRefNet dimensions overflow"))?;
+    if w == 0 || h == 0 || rgba.len() < expected {
         return Err(err(Kind::Invalid, "Invalid RGBA input for BiRefNet"));
     }
 
@@ -396,15 +412,20 @@ pub fn run_birefnet_mask(
     );
 
     let (shape, raw_out) = {
-        let mut cache = session_cache()
+        let session_arc = get_or_load_session(Path::new(&model_path), false)?;
+        let mut session = session_arc
             .lock()
-            .map_err(|_| err(Kind::Other, "ONNX session cache lock poisoned"))?;
-        let session = ensure_session(&mut cache, Path::new(&model_path))?;
-        run_single_image_session(session, &input, [1, 3, in_size, in_size])?
+            .map_err(|_| err(Kind::Other, "BiRefNet session lock poisoned"))?;
+        run_single_image_session(&mut session, &input, [1, 3, in_size, in_size])?
     };
 
-    let out_h = shape.get(shape.len().saturating_sub(2)).copied().unwrap_or(in_size as i64) as usize;
-    let out_w = shape.last().copied().unwrap_or(in_size as i64) as usize;
+    let raw_out_h = shape.get(shape.len().saturating_sub(2)).copied().unwrap_or(in_size as i64);
+    let raw_out_w = shape.last().copied().unwrap_or(in_size as i64);
+    if raw_out_h <= 0 || raw_out_w <= 0 {
+        return Err(err(Kind::Other, "BiRefNet returned non-positive mask dimensions"));
+    }
+    let out_h = raw_out_h as usize;
+    let out_w = raw_out_w as usize;
     let mut mask_small = vec![0u8; out_w * out_h];
     for i in 0..(out_w * out_h).min(raw_out.len()) {
         let logit = raw_out[i];
@@ -469,10 +490,10 @@ pub fn sam_encode_image(
     let scaled_h = ((h as f32 * scale).round() as usize).clamp(1, in_size);
 
     let (emb_shape, emb_data) = {
-        let mut cache = session_cache()
+        let session_arc = get_or_load_session(Path::new(&encoder_path), true)?;
+        let mut session = session_arc
             .lock()
-            .map_err(|_| err(Kind::Other, "ONNX session cache lock poisoned"))?;
-        let session = ensure_cpu_session(&mut cache, Path::new(&encoder_path))?;
+            .map_err(|_| err(Kind::Other, "SAM encoder session lock poisoned"))?;
 
         let input_dtype = session
             .inputs()
@@ -518,18 +539,34 @@ pub fn sam_encode_image(
             let outputs = session
                 .run(ort::inputs![tensor])
                 .map_err(|e| err(Kind::Other, format!("SAM uint8 encoder run failed: {e}")))?;
+            if outputs.len() == 0 {
+                return Err(err(Kind::Other, "SAM uint8 encoder returned no outputs"));
+            }
             extract_f32_tensor(&outputs[0])?
         } else {
-            let input = resize_rgba_bilinear_nchw(
+            // Aspect-preserving resize to (scaled_w, scaled_h) zero-padded to 1024x1024
+            // so prompt coordinates scaled by (scaled_w, scaled_h) align on non-square photos.
+            let resized = resize_rgba_bilinear_nchw(
                 &rgba,
                 w,
                 h,
-                in_size,
-                in_size,
+                scaled_w,
+                scaled_h,
                 [0.485, 0.456, 0.406],
                 [0.229, 0.224, 0.225],
             );
-            run_single_image_session(session, &input, [1, 3, in_size, in_size])?
+            let mut padded = vec![0.0f32; 3 * in_size * in_size];
+            let src_plane = scaled_w * scaled_h;
+            let dst_plane = in_size * in_size;
+            for c in 0..3 {
+                for dy in 0..scaled_h {
+                    let src_off = c * src_plane + dy * scaled_w;
+                    let dst_off = c * dst_plane + dy * in_size;
+                    padded[dst_off..dst_off + scaled_w]
+                        .copy_from_slice(&resized[src_off..src_off + scaled_w]);
+                }
+            }
+            run_single_image_session(&mut session, &padded, [1, 3, in_size, in_size])?
         }
     };
 
@@ -582,8 +619,10 @@ pub fn sam_predict_mask(
     let mut coords = Vec::with_capacity(n_pts * 2);
     let mut labels = Vec::with_capacity(n_pts);
     for pt in &points {
-        coords.push(pt.x.clamp(0.0, 1.0) * scaled_w as f32);
-        coords.push(pt.y.clamp(0.0, 1.0) * scaled_h as f32);
+        let px = if pt.x.is_finite() { pt.x.clamp(0.0, 1.0) } else { 0.5 };
+        let py = if pt.y.is_finite() { pt.y.clamp(0.0, 1.0) } else { 0.5 };
+        coords.push(px * scaled_w as f32);
+        coords.push(py * scaled_h as f32);
         labels.push(if pt.positive { 1.0f32 } else { 0.0f32 });
     }
     coords.push(0.0);
@@ -595,10 +634,10 @@ pub fn sam_predict_mask(
     let orig_im_size = vec![h as f32, w as f32];
 
     let (out_shape, out_masks, iou_scores) = {
-        let mut cache = session_cache()
+        let session_arc = get_or_load_session(Path::new(&decoder_path), true)?;
+        let mut session = session_arc
             .lock()
-            .map_err(|_| err(Kind::Other, "ONNX session cache lock poisoned"))?;
-        let session = ensure_cpu_session(&mut cache, Path::new(&decoder_path))?;
+            .map_err(|_| err(Kind::Other, "SAM decoder session lock poisoned"))?;
 
         let emb_tensor = TensorRef::from_array_view((emb_shape.as_slice(), emb_data.as_slice()))
             .map_err(|e| err(Kind::Other, format!("SAM embedding tensor error: {e}")))?;
@@ -624,6 +663,9 @@ pub fn sam_predict_mask(
             ])
             .map_err(|e| err(Kind::Other, format!("SAM decoder inference failed: {e}")))?;
 
+        if outputs.len() == 0 {
+            return Err(err(Kind::Other, "SAM decoder returned no outputs"));
+        }
         let (m_shape, m_data) = extract_f32_tensor(&outputs[0])?;
         let ious = if outputs.len() > 1 {
             extract_f32_tensor(&outputs[1]).map(|(_, v)| v).unwrap_or_default()
@@ -638,8 +680,13 @@ pub fn sam_predict_mask(
     } else {
         1
     };
-    let out_h = out_shape.get(out_shape.len().saturating_sub(2)).copied().unwrap_or(h as i64) as usize;
-    let out_w = out_shape.last().copied().unwrap_or(w as i64) as usize;
+    let raw_out_h = out_shape.get(out_shape.len().saturating_sub(2)).copied().unwrap_or(h as i64);
+    let raw_out_w = out_shape.last().copied().unwrap_or(w as i64);
+    if raw_out_h <= 0 || raw_out_w <= 0 {
+        return Err(err(Kind::Other, "SAM decoder returned non-positive mask dimensions"));
+    }
+    let out_h = raw_out_h as usize;
+    let out_w = raw_out_w as usize;
     let plane = out_w * out_h;
 
     // Pick the candidate mask with the highest IoU prediction score
@@ -696,10 +743,10 @@ pub fn run_portrait_parts_mask(
 
     let in_size = 256usize;
     let (out_shape, out_data) = {
-        let mut cache = session_cache()
+        let session_arc = get_or_load_session(Path::new(&selfie_model_path), false)?;
+        let mut session = session_arc
             .lock()
-            .map_err(|_| err(Kind::Other, "ONNX session cache lock poisoned"))?;
-        let session = ensure_session(&mut cache, Path::new(&selfie_model_path))?;
+            .map_err(|_| err(Kind::Other, "Portrait session lock poisoned"))?;
 
         // Auto-detect NHWC `[1, 256, 256, 3]` vs NCHW `[1, 3, 256, 256]`
         let is_nhwc = session
@@ -711,23 +758,23 @@ pub fn run_portrait_parts_mask(
             .unwrap_or(true);
 
         if is_nhwc {
-            let mut nhwc = vec![0.0f32; in_size * in_size * 3];
-            for y in 0..in_size {
-                let sy = ((y as f32 + 0.5) * h as f32 / in_size as f32)
-                    .floor()
-                    .clamp(0.0, (h - 1) as f32) as usize;
-                for x in 0..in_size {
-                    let sx = ((x as f32 + 0.5) * w as f32 / in_size as f32)
-                        .floor()
-                        .clamp(0.0, (w - 1) as f32) as usize;
-                    let src_i = (sy * w + sx) * 4;
-                    let dst_i = (y * in_size + x) * 3;
-                    nhwc[dst_i] = rgba[src_i] as f32 / 255.0;
-                    nhwc[dst_i + 1] = rgba[src_i + 1] as f32 / 255.0;
-                    nhwc[dst_i + 2] = rgba[src_i + 2] as f32 / 255.0;
-                }
+            let nchw = resize_rgba_bilinear_nchw(
+                &rgba,
+                w,
+                h,
+                in_size,
+                in_size,
+                [0.0, 0.0, 0.0],
+                [1.0, 1.0, 1.0],
+            );
+            let plane = in_size * in_size;
+            let mut nhwc = vec![0.0f32; plane * 3];
+            for i in 0..plane {
+                nhwc[i * 3] = nchw[i];
+                nhwc[i * 3 + 1] = nchw[plane + i];
+                nhwc[i * 3 + 2] = nchw[2 * plane + i];
             }
-            run_single_image_session(session, &nhwc, [1, in_size, in_size, 3])?
+            run_single_image_session(&mut session, &nhwc, [1, in_size, in_size, 3])?
         } else {
             let nchw = resize_rgba_bilinear_nchw(
                 &rgba,
@@ -738,7 +785,7 @@ pub fn run_portrait_parts_mask(
                 [0.0, 0.0, 0.0],
                 [1.0, 1.0, 1.0],
             );
-            run_single_image_session(session, &nchw, [1, 3, in_size, in_size])?
+            run_single_image_session(&mut session, &nchw, [1, 3, in_size, in_size])?
         }
     };
 
@@ -752,16 +799,21 @@ pub fn run_portrait_parts_mask(
     wanted[5] = parts.accessories;
 
     let out_nhwc = out_shape.last().copied().unwrap_or(6) == 6;
-    let out_h = if out_nhwc {
-        out_shape.get(1).copied().unwrap_or(in_size as i64) as usize
+    let raw_out_h = if out_nhwc {
+        out_shape.get(1).copied().unwrap_or(in_size as i64)
     } else {
-        out_shape.get(2).copied().unwrap_or(in_size as i64) as usize
+        out_shape.get(2).copied().unwrap_or(in_size as i64)
     };
-    let out_w = if out_nhwc {
-        out_shape.get(2).copied().unwrap_or(in_size as i64) as usize
+    let raw_out_w = if out_nhwc {
+        out_shape.get(2).copied().unwrap_or(in_size as i64)
     } else {
-        out_shape.get(3).copied().unwrap_or(in_size as i64) as usize
+        out_shape.get(3).copied().unwrap_or(in_size as i64)
     };
+    if raw_out_h <= 0 || raw_out_w <= 0 {
+        return Err(err(Kind::Other, "Portrait model returned non-positive mask dimensions"));
+    }
+    let out_h = raw_out_h as usize;
+    let out_w = raw_out_w as usize;
     let plane = out_w * out_h;
     let mut small = vec![0u8; plane];
 

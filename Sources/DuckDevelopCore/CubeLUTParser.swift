@@ -27,6 +27,7 @@ public struct ParsedCubeLUT: Sendable, Equatable {
 
 public enum CubeLUTError: Error, LocalizedError, Equatable {
     case missingSize
+    case unsupported1DLUT
     case unsupportedDimension(Int)
     case invalidEntryCount(expected: Int, actual: Int)
     case invalidRow(Int)
@@ -35,6 +36,8 @@ public enum CubeLUTError: Error, LocalizedError, Equatable {
         switch self {
         case .missingSize:
             return "LUT file is missing LUT_3D_SIZE."
+        case .unsupported1DLUT:
+            return "1D .cube LUTs are not supported. Please choose a 3D LUT (LUT_3D_SIZE)."
         case .unsupportedDimension(let n):
             return "Unsupported 3D LUT dimension (\(n)). Expected 2...65."
         case .invalidEntryCount(let expected, let actual):
@@ -59,7 +62,8 @@ public enum CubeLUTParser {
         var domainMax: (Float, Float, Float) = (1, 1, 1)
         var floats: [Float] = []
 
-        let lines = text.components(separatedBy: .newlines)
+        let sanitizedText = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+        let lines = sanitizedText.components(separatedBy: .newlines)
         for (lineIndex, rawLine) in lines.enumerated() {
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty || trimmed.hasPrefix("#") {
@@ -71,6 +75,9 @@ public enum CubeLUTParser {
                 let cleaned = rest.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
                 if !cleaned.isEmpty { title = cleaned }
                 continue
+            }
+            if trimmed.hasPrefix("LUT_1D_SIZE") {
+                throw CubeLUTError.unsupported1DLUT
             }
             if trimmed.hasPrefix("LUT_3D_SIZE") {
                 let parts = trimmed.split(whereSeparator: \.isWhitespace)

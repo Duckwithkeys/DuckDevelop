@@ -19,7 +19,7 @@ fn store() -> Store {
 }
 
 fn app_version() -> Version {
-    Version::new(0, 1, 0)
+    Version::parse(env!("CARGO_PKG_VERSION")).unwrap_or_else(|_| Version::new(0, 2, 1))
 }
 
 #[uniffi::export]

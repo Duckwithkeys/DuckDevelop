@@ -16,6 +16,7 @@ import SwiftUI
 
 struct EditsPanelView: View {
     @ObservedObject var model: DuckDevelopModel
+    @ObservedObject private var aiModels = AIModelManager.shared
 
     @State private var expanded: Set<String> = [
         "wb", "tone", "presence", "curve", "levels", "mixer", "grading"
@@ -26,6 +27,7 @@ struct EditsPanelView: View {
     @State private var selectedColorChannel: UInt8 = 0
     @State private var selectedPointColorIndex: UInt32 = 0
     @State private var activeGradingWheel: Int = -1 // -1=3-Way, 0=Shadows, 1=Midtones, 2=Highlights, 3=Global
+    @State private var draggingGradingLumaRegion: UInt8? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -842,9 +844,18 @@ struct EditsPanelView: View {
                             Slider(
                                 value: Binding(
                                     get: { Double(mid.luminance) },
-                                    set: { model.setGradingWheel(region: mid.index, hue: mid.hue, saturation: mid.saturation, luminance: Float($0), held: false) }
+                                    set: {
+                                        let isHeld = (draggingGradingLumaRegion == mid.index)
+                                        model.setGradingWheel(region: mid.index, hue: mid.hue, saturation: mid.saturation, luminance: Float($0), held: isHeld)
+                                    }
                                 ),
-                                in: -1...1
+                                in: -1...1,
+                                onEditingChanged: { editing in
+                                    draggingGradingLumaRegion = editing ? mid.index : nil
+                                    if !editing {
+                                        model.setGradingWheel(region: mid.index, hue: mid.hue, saturation: mid.saturation, luminance: mid.luminance, held: false)
+                                    }
+                                }
                             )
                             .frame(width: 96)
                             .controlSize(.mini)
@@ -872,9 +883,18 @@ struct EditsPanelView: View {
                                     Slider(
                                         value: Binding(
                                             get: { Double(w.luminance) },
-                                            set: { model.setGradingWheel(region: w.index, hue: w.hue, saturation: w.saturation, luminance: Float($0), held: false) }
+                                            set: {
+                                                let isHeld = (draggingGradingLumaRegion == w.index)
+                                                model.setGradingWheel(region: w.index, hue: w.hue, saturation: w.saturation, luminance: Float($0), held: isHeld)
+                                            }
                                         ),
-                                        in: -1...1
+                                        in: -1...1,
+                                        onEditingChanged: { editing in
+                                            draggingGradingLumaRegion = editing ? w.index : nil
+                                            if !editing {
+                                                model.setGradingWheel(region: w.index, hue: w.hue, saturation: w.saturation, luminance: w.luminance, held: false)
+                                            }
+                                        }
                                     )
                                     .frame(width: 96)
                                     .controlSize(.mini)
@@ -883,7 +903,7 @@ struct EditsPanelView: View {
                         }
                     }
                     .frame(maxWidth: .infinity)
-                } else if activeGradingWheel < ext.grading.count {
+                } else if ext.grading.indices.contains(activeGradingWheel) {
                     let w = ext.grading[activeGradingWheel]
                     ColorWheelView(
                         hue: w.hue,
@@ -973,7 +993,7 @@ struct EditsPanelView: View {
                     ))
                     .controlSize(.small)
                     .font(.system(size: 11, weight: .medium))
-                    .disabled(!AIModelManager.shared.isInstalled(.jpegDenoise) || model.isRunningJPEGDenoise)
+                    .disabled(!aiModels.isInstalled(.jpegDenoise) || model.isRunningJPEGDenoise)
 
                     if model.isRunningJPEGDenoise {
                         ProgressView().controlSize(.small)

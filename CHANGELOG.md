@@ -2,6 +2,13 @@
 
 All notable changes to **DuckDevelop** are documented in this file.
 
+## [0.2.2] — 2026-12-24
+
+- **Data Safety & Export Reliability** — stopped silent `.duckdevelop` sidecar deletion on open/save (sidecars are only removed on explicit Reset All), propagated sidecar load errors in Rust `Editor::open`, unified Undo/Redo across Rust engine, FX, Repair, and metadata domains, and routed batch & DuckSort headless exports through a shared FX-aware atomic export pipeline on a dedicated `Editor` instance.
+- **Crash, UI & Input Fixes** — fixed Color Grading out-of-bounds crash (`ext.grading[-1]`), scoped `NSEvent` monitors to the main workspace window when no sheet is open, fixed `NonMovableSlider` window-movability lock, fixed Tone Curve Option-click re-insertion, clamped locked-aspect crop resizes inside `[0, 1]`, switched filmstrip to `LazyHStack` with cached sidecar badges, and cleaned up macOS 27 Liquid Glass styling.
+- **AI, Masking & Rust Engine Hardening** — pinned SHA-256 verification for Depth Anything V2, fixed `URLSession` leak on download failure, fixed SAM float-encoder aspect-ratio padding, sanitized `NaN`/inverted `f32::clamp` bounds and ONNX output dimensions across FFI, decoupled per-model ONNX session locking with bounded eviction, made panorama stitching scratch/output isolated and atomic, and restricted Skin Retouch frequency separation to the active stroke bounding box.
+- **FX & Settings Polish** — shared GPU `CIContext`, preserved image color spaces across Deband/ONNX/Repair, added `DOMAIN_MIN`/`DOMAIN_MAX` and UTF-8 BOM handling in `.cube` 3D LUTs, parallelized Deband, honored erase strokes & per-stroke radius in Clone Stamp, added HEIF quality slider, synced Shortcuts reference, and embedded Plugins cleanly in Settings.
+
 ## [0.1.5] — 2026-12-21
 
 - **Native macOS Settings Window (`⌘,`)** — added a tabbed `.preference` `NSToolbar` Settings window matching DuckSort's exact Liquid Glass layout and grouped `Form` panes (**General**, **Export**, **AI Models**, **Shortcuts**, **Plugins**, **About**).
