@@ -4343,6 +4343,8 @@ final class DuckDevelopModel: ObservableObject {
     func exportCurrent(format: ExportFormat, quality: UInt8) {
         guard let editor, let key = currentKey else { return }
         let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
         panel.nameFieldStringValue = "\(pairedSource?.baseName ?? "Export").\(format.fileExtension)"
         panel.message = "Export developed photo as \(format.rawValue)"
         guard panel.runModal() == .OK, let dest = panel.url else { return }
@@ -4377,12 +4379,20 @@ final class DuckDevelopModel: ObservableObject {
                     || deband != .off
                     || superRes != .off
 
-                // For HEIF, RAWmakase exports a lossless temp TIFF first, then ImageIO encodes HEIC.
-                let intermediateURL: URL = format == .heif
-                    ? FileManager.default.temporaryDirectory.appendingPathComponent("dd-heif-\(UUID().uuidString).tif")
+                // Ensure destination folder exists before writing
+                let destDir = dest.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+                // Whenever ANY post-pass is needed (HEIF, Repair, Skin Smooth, AI Denoise, Depth, LUT,
+                // Deband, or Super Resolution), ALWAYS export Pass 1 to a lossless temp TIFF so:
+                // 1) We never double-compress JPEG,
+                // 2) CGImageSource never collides with overwriting `dest`,
+                // 3) `dest` is never created or corrupted until the full pipeline succeeds atomically.
+                let intermediateURL: URL = needsPostPass
+                    ? FileManager.default.temporaryDirectory.appendingPathComponent("dd-export-\(UUID().uuidString).tif")
                     : dest
                 defer {
-                    if format == .heif {
+                    if needsPostPass {
                         try? FileManager.default.removeItem(at: intermediateURL)
                     }
                 }
@@ -4395,12 +4405,20 @@ final class DuckDevelopModel: ObservableObject {
                 var jxlFallbackNote: String? = nil
 
                 if needsPostPass {
-                    guard let srcImg = CGImageSourceCreateWithURL(intermediateURL as CFURL, nil),
-                          var cg = CGImageSourceCreateImageAtIndex(srcImg, 0, nil) else {
-                        throw NSError(domain: "DuckDevelopExport", code: -1, userInfo: [
-                            NSLocalizedDescriptionKey: "Could not read exported image for post-processing."
-                        ])
-                    }
+                    // Load and immediately release CGImageSource so no file descriptor stays open.
+                    let loaded: (cg: CGImage, metadata: [CFString: Any]?) = try {
+                        guard let srcImg = CGImageSourceCreateWithURL(intermediateURL as CFURL, nil),
+                              let decoded = CGImageSourceCreateImageAtIndex(srcImg, 0, nil) else {
+                            throw NSError(domain: "DuckDevelopExport", code: -1, userInfo: [
+                                NSLocalizedDescriptionKey: "Could not read intermediate image for post-processing."
+                            ])
+                        }
+                        var props = CGImageSourceCopyPropertiesAtIndex(srcImg, 0, nil) as? [CFString: Any]
+                        props?.removeValue(forKey: kCGImagePropertyOrientation)
+                        return (decoded, props)
+                    }()
+                    var cg = loaded.cg
+
                     if !repairOps.isEmpty {
                         await MainActor.run { [weak self] in
                             self?.statusBanner = "Applying \(repairOps.count) repair(s) at full resolution..."
@@ -4429,7 +4447,7 @@ final class DuckDevelopModel: ObservableObject {
                     }
                     if !exportSkin.isEmpty, let rgba = OnnxImageHelpers.extractRGBA(from: cg) {
                         await MainActor.run { [weak self] in
-                            self?.statusBanner = "Applying Skin Retouch at full resolution..."
+                            self?.statusBanner = "Applying Skin Smooth at full resolution..."
                         }
                         let res = try applySkinRetouchStrokes(rgba: rgba, width: UInt32(cg.width), height: UInt32(cg.height), strokes: exportSkin)
                         if let outCG = OnnxImageHelpers.makeCGImage(rgba: res.rgba, width: Int(res.width), height: Int(res.height)) {
@@ -4492,13 +4510,17 @@ final class DuckDevelopModel: ObservableObject {
                     finalW = cg.width
                     finalH = cg.height
                     if format == .jxl {
-                        let tiffURL = dest.deletingPathExtension().appendingPathExtension("tiff")
-                        try? FileManager.default.removeItem(at: dest)
-                        finalDest = tiffURL
+                        finalDest = dest.deletingPathExtension().appendingPathExtension("tiff")
                         outFormat = .tiff
                         jxlFallbackNote = " (saved as TIFF — macOS ImageIO cannot encode JXL)"
                     }
-                    try Self.writeCGImage(cg, to: finalDest, format: outFormat, quality: quality)
+                    try Self.writeCGImage(cg, to: finalDest, format: outFormat, quality: quality, metadata: loaded.metadata)
+                }
+
+                guard FileManager.default.fileExists(atPath: finalDest.path) else {
+                    throw NSError(domain: "DuckDevelopExport", code: -4, userInfo: [
+                        NSLocalizedDescriptionKey: "Export finished but output file was not found at \(finalDest.lastPathComponent)."
+                    ])
                 }
 
                 await MainActor.run { [weak self] in
@@ -4508,7 +4530,8 @@ final class DuckDevelopModel: ObservableObject {
                     if deband != .off { tags.append("Deband \(deband.rawValue)") }
                     if superRes != .off { tags.append("SR \(superRes.rawValue)") }
                     let suffix = tags.isEmpty ? "" : " (\(tags.joined(separator: ", ")))"
-                    self?.statusBanner = "Exported \(finalDest.lastPathComponent)\(suffix)\(jxlFallbackNote ?? "")"
+                    let folder = finalDest.deletingLastPathComponent().lastPathComponent
+                    self?.statusBanner = "Exported \(finalDest.lastPathComponent) → \(folder)\(suffix)\(jxlFallbackNote ?? "")"
                     _ = notice
                 }
             } catch {
@@ -4520,7 +4543,13 @@ final class DuckDevelopModel: ObservableObject {
         }
     }
 
-    nonisolated static func writeCGImage(_ image: CGImage, to url: URL, format: ExportFormat, quality: UInt8) throws {
+    nonisolated static func writeCGImage(
+        _ image: CGImage,
+        to url: URL,
+        format: ExportFormat,
+        quality: UInt8,
+        metadata: [CFString: Any]? = nil
+    ) throws {
         let utType: UTType = {
             switch format {
             case .jpeg: return .jpeg
@@ -4529,19 +4558,40 @@ final class DuckDevelopModel: ObservableObject {
             case .jxl: return UTType("public.jpeg-xl") ?? .tiff
             }
         }()
-        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, utType.identifier as CFString, 1, nil) else {
+        let fm = FileManager.default
+        let destDir = url.deletingLastPathComponent()
+        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+        // Write to a temporary file first, verify non-empty output, then atomically replace `url`
+        let tmpURL = fm.temporaryDirectory
+            .appendingPathComponent("dd-write-\(UUID().uuidString).\(format.fileExtension)")
+        defer { try? fm.removeItem(at: tmpURL) }
+
+        guard let dest = CGImageDestinationCreateWithURL(tmpURL as CFURL, utType.identifier as CFString, 1, nil) else {
             throw NSError(domain: "DuckDevelopExport", code: -2, userInfo: [
                 NSLocalizedDescriptionKey: "Could not create image destination for \(format.rawValue)."
             ])
         }
-        let opts: [CFString: Any] = [
-            kCGImageDestinationLossyCompressionQuality: Double(quality) / 100.0
-        ]
+        var opts: [CFString: Any] = metadata ?? [:]
+        opts[kCGImageDestinationLossyCompressionQuality] = Double(quality) / 100.0
+        opts[kCGImagePropertyOrientation] = 1
         CGImageDestinationAddImage(dest, image, opts as CFDictionary)
         guard CGImageDestinationFinalize(dest) else {
             throw NSError(domain: "DuckDevelopExport", code: -3, userInfo: [
                 NSLocalizedDescriptionKey: "Failed to write processed \(format.rawValue) file."
             ])
+        }
+        let attrs = try? fm.attributesOfItem(atPath: tmpURL.path)
+        let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        guard size > 0 else {
+            throw NSError(domain: "DuckDevelopExport", code: -4, userInfo: [
+                NSLocalizedDescriptionKey: "Encoded \(format.rawValue) file was empty."
+            ])
+        }
+        if fm.fileExists(atPath: url.path) {
+            _ = try fm.replaceItemAt(url, withItemAt: tmpURL)
+        } else {
+            try fm.moveItem(at: tmpURL, to: url)
         }
     }
 
