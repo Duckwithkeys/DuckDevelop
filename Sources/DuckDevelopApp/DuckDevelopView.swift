@@ -218,11 +218,26 @@ struct DuckDevelopView: View {
                         if model.isColorRangePickerActive
                             || model.isWBEyedropperActive
                             || model.isPointColorPickerActive
-                            || model.isMixerTATActive {
+                            || model.isMixerTATActive
+                            || model.isCurveTATActive {
                             model.isColorRangePickerActive = false
                             model.isWBEyedropperActive = false
                             model.isPointColorPickerActive = false
                             model.isMixerTATActive = false
+                            model.isCurveTATActive = false
+                            model.curveHoverLuma = nil
+                            return nil
+                        }
+                        return event
+                    case 13: // W — Toggle White Balance Eyedropper
+                        if model.pairedSource != nil {
+                            let next = !model.isWBEyedropperActive
+                            model.isColorRangePickerActive = false
+                            model.isPointColorPickerActive = false
+                            model.isMixerTATActive = false
+                            model.isCurveTATActive = false
+                            model.curveHoverLuma = nil
+                            model.isWBEyedropperActive = next
                             return nil
                         }
                         return event
@@ -684,6 +699,7 @@ struct DuckDevelopView: View {
                         && !model.isPointColorPickerActive
                         && !model.isColorRangePickerActive
                         && !model.isMixerTATActive
+                        && !model.isCurveTATActive
                         && !(model.showInspector && (model.activeTab == .crop || model.activeTab == .masks || model.activeTab == .repair))
 
                     Group {
@@ -705,6 +721,7 @@ struct DuckDevelopView: View {
                         && !model.isPointColorPickerActive
                         && !model.isColorRangePickerActive
                         && !model.isMixerTATActive
+                        && !model.isCurveTATActive
                         && !(model.showInspector && (model.activeTab == .crop || model.activeTab == .masks || model.activeTab == .repair))
                     if allowCanvasGestures {
                         Color.clear
@@ -1313,6 +1330,113 @@ struct ExportOptionsSheet: View {
 
 // MARK: - Core Parameter Slider Row (reused by EditsPanelView)
 
+struct PrecisionSliderTrack: View {
+    let position: Float
+    let defaultPosition: Float
+    var gradient: LinearGradient? = nil
+    let onDrag: (Float, Bool) -> Void
+    let onReset: () -> Void
+
+    @State private var activePos: Float?
+    @State private var lastDragX: CGFloat?
+    @State private var isFineMode = false
+
+    var body: some View {
+        let shown = activePos ?? position
+        GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let thumbDiameter: CGFloat = 12
+            let usableW = max(1, w - thumbDiameter)
+            let thumbX = CGFloat(min(1, max(0, shown))) * usableW
+            let defaultX = CGFloat(min(1, max(0, defaultPosition))) * usableW + thumbDiameter * 0.5
+
+            ZStack(alignment: .leading) {
+                if let gradient {
+                    Capsule()
+                        .fill(gradient)
+                        .frame(height: 5)
+                } else {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.14))
+                        .frame(height: 4)
+                    // Active fill from default tick to thumb
+                    let fillStart = min(defaultX, thumbX + thumbDiameter * 0.5)
+                    let fillWidth = abs((thumbX + thumbDiameter * 0.5) - defaultX)
+                    Capsule()
+                        .fill(Color.accentColor.opacity(0.85))
+                        .frame(width: max(0, fillWidth), height: 4)
+                        .offset(x: fillStart)
+                }
+
+                // Subtle default-value center tick when neutral isn't at an extreme
+                if defaultPosition > 0.02 && defaultPosition < 0.98 {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.35))
+                        .frame(width: 1, height: 7)
+                        .offset(x: defaultX - 0.5)
+                }
+
+                Circle()
+                    .fill(.white)
+                    .overlay(
+                        Circle()
+                            .stroke(
+                                isFineMode ? Color.accentColor : Color.black.opacity(0.28),
+                                lineWidth: isFineMode ? 2.0 : 0.75
+                            )
+                    )
+                    .shadow(color: .black.opacity(0.35), radius: 1.5, y: 1)
+                    .frame(width: thumbDiameter, height: thumbDiameter)
+                    .offset(x: thumbX)
+            }
+            .frame(height: 16)
+            .contentShape(Rectangle())
+            .highPriorityGesture(
+                TapGesture(count: 2).onEnded {
+                    activePos = nil
+                    lastDragX = nil
+                    isFineMode = false
+                    onReset()
+                }
+            )
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { val in
+                        let fine = NSEvent.modifierFlags.contains(.shift)
+                        isFineMode = fine
+                        let nextPos: Float
+                        if let prevX = lastDragX, let cur = activePos {
+                            let dx = Double(val.location.x - prevX)
+                            nextPos = PrecisionSliderMath.applyDragDelta(
+                                currentPosition: cur,
+                                deltaX: dx,
+                                trackWidth: Double(usableW),
+                                fineMode: fine
+                            )
+                        } else if fine {
+                            // Starting a drag with Shift already held keeps the current value
+                            // anchored so there is zero jump on initial press.
+                            nextPos = position
+                        } else {
+                            nextPos = Float(min(1, max(0, (val.location.x - thumbDiameter * 0.5) / usableW)))
+                        }
+                        lastDragX = val.location.x
+                        activePos = nextPos
+                        onDrag(nextPos, true)
+                    }
+                    .onEnded { _ in
+                        let finalPos = activePos ?? position
+                        activePos = nil
+                        lastDragX = nil
+                        isFineMode = false
+                        onDrag(finalPos, false)
+                    }
+            )
+        }
+        .frame(height: 16)
+    }
+}
+
 struct ControlSliderRow: View {
     let control: Control
     let onChange: (Float, Bool) -> Void
@@ -1322,6 +1446,9 @@ struct ControlSliderRow: View {
 
     var body: some View {
         let pos = dragPos ?? sliderPosition(control: control, value: control.value)
+        let defaultPos: Float = (control.min < 0 && control.max > 0)
+            ? sliderPosition(control: control, value: 0)
+            : 0
         VStack(spacing: 2) {
             HStack {
                 Text(control.label)
@@ -1335,25 +1462,18 @@ struct ControlSliderRow: View {
             .contentShape(Rectangle())
             .onTapGesture(count: 2) { onReset() }
 
-            Slider(
-                value: Binding(
-                    get: { Double(pos) },
-                    set: { v in
-                        let f = Float(v)
-                        dragPos = f
-                        onChange(sliderValue(control: control, position: f), true)
-                    }
-                ),
-                in: 0...1,
-                onEditingChanged: { editing in
-                    if !editing {
-                        let finalPos = dragPos ?? pos
-                        dragPos = nil
-                        onChange(sliderValue(control: control, position: finalPos), false)
-                    }
+            PrecisionSliderTrack(
+                position: pos,
+                defaultPosition: defaultPos,
+                onDrag: { p, held in
+                    dragPos = held ? p : nil
+                    onChange(sliderValue(control: control, position: p), held)
+                },
+                onReset: {
+                    dragPos = nil
+                    onReset()
                 }
             )
-            .controlSize(.mini)
         }
     }
 }
@@ -1366,6 +1486,8 @@ private struct RepairPaintingOverlay: View {
     let imageRect: CGRect
     @State private var hoverPoint: CGPoint? = nil
     @State private var isDraggingStroke = false
+    @State private var isOptionHeld = false
+    @State private var flagsMonitor: Any?
 
     private func toNormalized(_ viewportPt: CGPoint) -> CGPoint {
         CGPoint(
@@ -1382,26 +1504,39 @@ private struct RepairPaintingOverlay: View {
     }
 
     var body: some View {
-        let brushDiameter = max(2, model.repairBrushRadius * min(imageRect.width, imageRect.height) * 2)
-        let r = brushDiameter / 2
+        let minDim = min(imageRect.width, imageRect.height)
+        let brushDiameter = max(2, model.repairBrushRadius * minDim * 2)
+        let effectiveErase = model.repairMode == .aiRemove
+            ? BrushOptionMath.effectiveErase(baseErase: model.repairBrushErase, optionHeld: isOptionHeld)
+            : false
         ZStack(alignment: .topLeading) {
-            // Smooth continuous rounded strokes in viewport space
+            // Smooth continuous rounded strokes in viewport space (flat single-opacity mask + true .clear erasing!)
             Canvas { ctx, _ in
-                let tint = model.repairMode == .aiRemove ? Color.red.opacity(0.45) : Color.cyan.opacity(0.42)
-                let style = StrokeStyle(lineWidth: brushDiameter, lineCap: .round, lineJoin: .round)
-                for stroke in model.repairStrokes where !stroke.isEmpty {
-                    let mapped = stroke.map(toViewport)
-                    if mapped.count == 1 {
-                        let p = mapped[0]
-                        ctx.fill(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: brushDiameter, height: brushDiameter)), with: .color(tint))
-                    } else {
-                        var path = Path()
-                        path.move(to: mapped[0])
-                        for p in mapped.dropFirst() { path.addLine(to: p) }
-                        ctx.stroke(path, with: .color(tint), style: style)
+                ctx.drawLayer { layer in
+                    let solidTint: Color = model.repairMode == .aiRemove ? .red : .cyan
+                    for stroke in model.repairStrokes where !stroke.points.isEmpty {
+                        let diam = max(2, stroke.radiusFraction * minDim * 2)
+                        let sr = diam / 2
+                        let style = StrokeStyle(lineWidth: diam, lineCap: .round, lineJoin: .round)
+                        layer.blendMode = stroke.erase ? .clear : .normal
+                        let strokeColor: Color = stroke.erase ? .black : solidTint
+                        let mapped = stroke.points.map(toViewport)
+                        if mapped.count == 1 {
+                            let p = mapped[0]
+                            layer.fill(
+                                Path(ellipseIn: CGRect(x: p.x - sr, y: p.y - sr, width: diam, height: diam)),
+                                with: .color(strokeColor)
+                            )
+                        } else {
+                            var path = Path()
+                            path.move(to: mapped[0])
+                            for p in mapped.dropFirst() { path.addLine(to: p) }
+                            layer.stroke(path, with: .color(strokeColor), style: style)
+                        }
                     }
                 }
             }
+            .opacity(model.repairMode == .aiRemove ? 0.45 : 0.42)
             .frame(width: viewportSize.width, height: viewportSize.height)
             .allowsHitTesting(false)
 
@@ -1414,7 +1549,7 @@ private struct RepairPaintingOverlay: View {
                        let img = model.previewImage {
                         let sampleNorm: CGPoint = {
                             if isDraggingStroke,
-                               let first = model.repairStrokes.first(where: { !$0.isEmpty })?.first {
+                               let first = model.repairStrokes.first(where: { !$0.erase && !$0.points.isEmpty })?.points.first {
                                 return CGPoint(
                                     x: min(1, max(0, hp.x + (src.x - first.x))),
                                     y: min(1, max(0, hp.y + (src.y - first.y)))
@@ -1439,8 +1574,19 @@ private struct RepairPaintingOverlay: View {
                         .stroke(Color.black.opacity(0.6), lineWidth: 2.5)
                         .frame(width: brushDiameter, height: brushDiameter)
                     Circle()
-                        .stroke(model.repairMode == .clone ? Color.cyan.opacity(0.95) : Color.white.opacity(0.95), lineWidth: 1.25)
+                        .stroke(
+                            model.repairMode == .clone
+                                ? Color.cyan.opacity(0.95)
+                                : (effectiveErase ? Color.orange.opacity(0.95) : Color.white.opacity(0.95)),
+                            lineWidth: 1.25
+                        )
                         .frame(width: brushDiameter, height: brushDiameter)
+                    if model.repairMode == .aiRemove {
+                        Text(effectiveErase ? "−" : "+")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundStyle(effectiveErase ? Color.orange : Color.white)
+                            .shadow(color: .black, radius: 2)
+                    }
                 }
                 .position(x: vp.x, y: vp.y)
                 .allowsHitTesting(false)
@@ -1461,7 +1607,7 @@ private struct RepairPaintingOverlay: View {
             if model.repairMode == .clone, let src = model.cloneSourcePoint {
                 let displaySrc: CGPoint = {
                     if isDraggingStroke,
-                       let first = model.repairStrokes.first(where: { !$0.isEmpty })?.first,
+                       let first = model.repairStrokes.first(where: { !$0.erase && !$0.points.isEmpty })?.points.first,
                        let cur = hoverPoint {
                         return CGPoint(
                             x: min(1, max(0, cur.x + (src.x - first.x))),
@@ -1511,13 +1657,20 @@ private struct RepairPaintingOverlay: View {
                             }
                             if !isDraggingStroke {
                                 isDraggingStroke = true
-                                model.repairStrokes.append([pt])
+                                let opt = NSEvent.modifierFlags.contains(.option)
+                                isOptionHeld = opt
+                                let strokeErase = model.repairMode == .aiRemove
+                                    ? BrushOptionMath.effectiveErase(baseErase: model.repairBrushErase, optionHeld: opt)
+                                    : false
+                                model.repairStrokes.append(
+                                    RepairStroke(points: [pt], erase: strokeErase, radiusFraction: model.repairBrushRadius)
+                                )
                             } else if !model.repairStrokes.isEmpty {
                                 let lastIdx = model.repairStrokes.count - 1
-                                if let last = model.repairStrokes[lastIdx].last, hypot(pt.x - last.x, pt.y - last.y) < 0.0005 {
+                                if let last = model.repairStrokes[lastIdx].points.last, hypot(pt.x - last.x, pt.y - last.y) < 0.0005 {
                                     return
                                 }
-                                model.repairStrokes[lastIdx].append(pt)
+                                model.repairStrokes[lastIdx].points.append(pt)
                             }
                         }
                         .onEnded { _ in
@@ -1529,6 +1682,25 @@ private struct RepairPaintingOverlay: View {
                             }
                         }
                 )
+                .onAppear {
+                    isOptionHeld = NSEvent.modifierFlags.contains(.option)
+                    if flagsMonitor == nil {
+                        flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
+                            let opt = event.modifierFlags.contains(.option)
+                            if isOptionHeld != opt {
+                                isOptionHeld = opt
+                            }
+                            return event
+                        }
+                    }
+                }
+                .onDisappear {
+                    if let monitor = flagsMonitor {
+                        NSEvent.removeMonitor(monitor)
+                        flagsMonitor = nil
+                    }
+                    isOptionHeld = false
+                }
         }
         .frame(width: viewportSize.width, height: viewportSize.height)
         .clipped()

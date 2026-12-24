@@ -331,12 +331,13 @@ final class DuckDevelopModel: ObservableObject {
     @Published var exportDeband: DebandLevel = .off
     @Published var repairMode: RepairMode = .aiRemove
     @Published var repairBrushRadius: CGFloat = 0.012
+    @Published var repairBrushErase: Bool = false
     @Published var repairFeather: CGFloat = 0.45
     @Published var repairOpacity: CGFloat = 1.0
-    @Published var repairStrokes: [[CGPoint]] = []
+    @Published var repairStrokes: [RepairStroke] = []
     struct AppliedRepairOp: Sendable {
         let mode: RepairMode
-        let strokes: [[CGPoint]]
+        let strokes: [RepairStroke]
         let radiusFraction: CGFloat
         let feather: CGFloat
         let opacity: CGFloat
@@ -350,7 +351,7 @@ final class DuckDevelopModel: ObservableObject {
     private var appliedRepairOps: [AppliedRepairOp] = []
 
     var hasRepairStrokes: Bool {
-        repairStrokes.contains { !$0.isEmpty }
+        repairStrokes.contains { !$0.erase && !$0.points.isEmpty }
     }
 
     func clearRepairStroke() {
@@ -375,7 +376,7 @@ final class DuckDevelopModel: ObservableObject {
 
         let beforeImage = img
         let mode = repairMode
-        let strokes = repairStrokes.filter { !$0.isEmpty }
+        let strokes = repairStrokes.filter { !$0.points.isEmpty }
         let radius = repairBrushRadius
         let feather = repairFeather
         let opacity = repairOpacity
@@ -540,6 +541,8 @@ final class DuckDevelopModel: ObservableObject {
     // Tool-specific UI state
     @Published var isWBEyedropperActive = false
     @Published var isMixerTATActive = false
+    @Published var isCurveTATActive = false
+    @Published var curveHoverLuma: Float? = nil
     @Published var mixerTATComponent: UInt8 = 0 // 0=Hue, 1=Sat, 2=Lum
     @Published var isPointColorPickerActive = false
     @Published var isColorRangePickerActive = false
@@ -1717,6 +1720,48 @@ final class DuckDevelopModel: ObservableObject {
         }
     }
 
+    func applyCurvePreset(_ preset: ToneCurvePreset) {
+        guard let editor, let key = currentKey else { return }
+        guard var latest = try? editor.curveReset(key: key) else { return }
+        let pts = preset.points
+        if let first = pts.first, first.y != 0 {
+            if let c = try? editor.curveMove(key: key, index: 0, x: first.x, y: first.y, held: true) {
+                latest = c
+            }
+        }
+        if let last = pts.last, last.y != 1 {
+            let lastIdx = UInt32(max(0, latest.points.count - 1))
+            if let c = try? editor.curveMove(key: key, index: lastIdx, x: last.x, y: last.y, held: true) {
+                latest = c
+            }
+        }
+        if pts.count > 2 {
+            for pt in pts[1..<(pts.count - 1)] {
+                if let inserted = try? editor.curveInsert(key: key, x: pt.x, y: pt.y) {
+                    latest = inserted.curve
+                }
+            }
+        }
+        if let last = latest.points.last {
+            let lastIdx = UInt32(max(0, latest.points.count - 1))
+            if let c = try? editor.curveMove(key: key, index: lastIdx, x: last.x, y: last.y, held: false) {
+                latest = c
+            }
+        }
+        curveState = latest
+        refreshHistoryAndState(label: "Curve: \(preset.rawValue)")
+    }
+
+    func toggleCurveTAT() {
+        let next = !isCurveTATActive
+        isWBEyedropperActive = false
+        isPointColorPickerActive = false
+        isColorRangePickerActive = false
+        isMixerTATActive = false
+        isCurveTATActive = next
+        if !next { curveHoverLuma = nil }
+    }
+
     // MARK: - Crop, Straighten & Orientation
 
     func enterTab(_ tab: DevelopInspectorTab) {
@@ -2014,6 +2059,8 @@ final class DuckDevelopModel: ObservableObject {
         isWBEyedropperActive = false
         isPointColorPickerActive = false
         isMixerTATActive = false
+        isCurveTATActive = false
+        curveHoverLuma = nil
         colorRangePendingMaskIndex = maskIndex
         colorRangePendingOp = op
         isColorRangePickerActive = true
@@ -2358,8 +2405,9 @@ final class DuckDevelopModel: ObservableObject {
         }
     }
 
-    func addMaskBrushStroke(index: UInt32, compIndex: UInt32, pointsXY: [Float]) {
+    func addMaskBrushStroke(index: UInt32, compIndex: UInt32, pointsXY: [Float], eraseOverride: Bool? = nil) {
         guard let editor, let key = currentKey else { return }
+        let effectiveErase = eraseOverride ?? maskBrushErase
         if let ext = try? editor.addComponentBrushStroke(
             key: key,
             maskIndex: index,
@@ -2369,12 +2417,12 @@ final class DuckDevelopModel: ObservableObject {
             feather: maskBrushFeather,
             flow: maskBrushFlow,
             density: maskBrushDensity,
-            erase: maskBrushErase,
+            erase: effectiveErase,
             autoMask: maskBrushAutoMask
         ) {
             extended = ext
             showMaskOverlay = true
-            refreshHistoryAndState(label: maskBrushErase ? "Erased Mask Brush" : "Painted Mask Brush")
+            refreshHistoryAndState(label: effectiveErase ? "Erased Mask Brush" : "Painted Mask Brush")
         }
     }
 

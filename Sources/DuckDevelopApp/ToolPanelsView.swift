@@ -276,15 +276,18 @@ struct MaskingPanelView: View {
                                         .foregroundStyle(m.hidden ? .secondary : .primary)
                                 }
                                 .buttonStyle(.plain)
+                                .help(m.hidden ? "Show Mask" : "Hide Mask")
                                 .accessibilityLabel(m.hidden ? "Show mask \(m.name)" : "Hide mask \(m.name)")
 
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(m.name)
                                         .font(.system(size: 11, weight: .semibold))
-                                    Text("\(m.components.count) component\(m.components.count == 1 ? "" : "s")\(m.invert ? " • Inverted" : "")")
+                                        .foregroundStyle(m.hidden ? .secondary : .primary)
+                                    Text("\(m.components.count) component\(m.components.count == 1 ? "" : "s")\(m.invert ? " • Inverted" : "")\(m.hidden ? " • Hidden" : "")")
                                         .font(.system(size: 10))
                                         .foregroundStyle(.secondary)
                                 }
+                                .opacity(m.hidden ? 0.55 : 1.0)
 
                                 Spacer()
 
@@ -406,7 +409,7 @@ struct MaskingPanelView: View {
             if let comp = selectedComp, comp.kind == "Brush" {
                 let effectiveErase = (comp.op == "Subtract") || model.maskBrushErase
                 section(effectiveErase ? "Erase / Subtract Brush" : "Add Brush") {
-                    Text("Move pointer over photo to preview brush ([ / ] to resize, Space-drag to pan when zoomed).")
+                    Text("Move pointer over photo to preview brush ([ / ] to resize, hold ⌥ to invert Brush/Eraser, Space-drag to pan when zoomed).")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                     FloatSliderRow(
@@ -756,7 +759,13 @@ struct RepairPanelView: View {
 
                 if model.repairMode == .aiRemove {
                     AIModelDownloadRow(pack: .lamaRepair)
-                    Text("Paint over any object, wire, or blemish on the photo, then click Apply AI Remove.")
+                    Picker("Brush Action", selection: $model.repairBrushErase) {
+                        Text("Brush").tag(false)
+                        Text("Eraser").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    Text("Paint over any object, wire, or blemish (hold ⌥ to temporarily invert Brush/Eraser), then click Apply AI Remove.")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                 } else {

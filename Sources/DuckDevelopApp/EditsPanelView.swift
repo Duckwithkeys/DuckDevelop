@@ -90,10 +90,14 @@ struct EditsPanelView: View {
                 if let curve = model.curveState {
                     InteractiveToneCurveView(
                         curve: curve,
+                        hoverLuma: model.curveHoverLuma,
+                        isTATActive: model.isCurveTATActive,
                         onInsert: { x, y in model.insertCurvePoint(x: x, y: y) },
                         onMove: { idx, x, y, held in model.moveCurvePoint(index: idx, x: x, y: y, held: held) },
                         onRemove: { idx in model.removeCurvePoint(index: idx) },
-                        onReset: { model.resetCurve() }
+                        onReset: { model.resetCurve() },
+                        onApplyPreset: { preset in model.applyCurvePreset(preset) },
+                        onToggleTAT: { model.toggleCurveTAT() }
                     )
                 }
             }
@@ -478,7 +482,7 @@ struct EditsPanelView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .help("White Balance Eyedropper — click any neutral grey/white area on the photo")
+                .help("White Balance Eyedropper (W) — click any neutral grey/white area on the photo")
             }
 
             let tempId = model.pairedSource?.active == .jpeg ? "incremental_temperature" : "temperature"
@@ -1200,36 +1204,19 @@ struct GradientControlSliderRow: View {
             .contentShape(Rectangle())
             .onTapGesture(count: 2) { onReset() }
 
-            GeometryReader { geo in
-                let w = max(1, geo.size.width)
-                let x = CGFloat(position) * w
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(gradient)
-                        .frame(height: 6)
-                    Circle()
-                        .fill(.white)
-                        .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
-                        .frame(width: 13, height: 13)
-                        .offset(x: min(max(0, x - 6.5), w - 13))
+            PrecisionSliderTrack(
+                position: position,
+                defaultPosition: (control.min < 0 && control.max > 0) ? sliderPosition(control: control, value: 0) : 0,
+                gradient: gradient,
+                onDrag: { p, held in
+                    dragPos = held ? p : nil
+                    onChange(sliderValue(control: control, position: p), held)
+                },
+                onReset: {
+                    dragPos = nil
+                    onReset()
                 }
-                .frame(height: 16)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { val in
-                            let p = Float(min(max(0, val.location.x / w), 1))
-                            dragPos = p
-                            onChange(sliderValue(control: control, position: p), true)
-                        }
-                        .onEnded { val in
-                            let p = Float(min(max(0, val.location.x / w), 1))
-                            dragPos = nil
-                            onChange(sliderValue(control: control, position: p), false)
-                        }
-                )
-            }
-            .frame(height: 16)
+            )
         }
     }
 }
@@ -1248,6 +1235,8 @@ struct FloatSliderRow: View {
 
     var body: some View {
         let shown = localVal ?? value
+        let pos = DevelopMath.normalizedPosition(value: shown, min: range.lowerBound, max: range.upperBound)
+        let defaultPos = DevelopMath.normalizedPosition(value: defaultValue, min: range.lowerBound, max: range.upperBound)
         VStack(spacing: 2) {
             HStack {
                 Text(label)
@@ -1264,25 +1253,19 @@ struct FloatSliderRow: View {
                 onChange(defaultValue, false)
             }
 
-            Slider(
-                value: Binding(
-                    get: { Double(shown) },
-                    set: { v in
-                        let f = Float(v)
-                        localVal = f
-                        onChange(f, true)
-                    }
-                ),
-                in: Double(range.lowerBound)...Double(range.upperBound),
-                onEditingChanged: { editing in
-                    if !editing {
-                        let finalVal = localVal ?? value
-                        localVal = nil
-                        onChange(finalVal, false)
-                    }
+            PrecisionSliderTrack(
+                position: pos,
+                defaultPosition: defaultPos,
+                onDrag: { p, held in
+                    let mapped = DevelopMath.valueFromPosition(position: p, min: range.lowerBound, max: range.upperBound)
+                    localVal = held ? mapped : nil
+                    onChange(mapped, held)
+                },
+                onReset: {
+                    localVal = nil
+                    onChange(defaultValue, false)
                 }
             )
-            .controlSize(.mini)
         }
     }
 }

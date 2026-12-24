@@ -474,19 +474,26 @@ enum SuperResolutionService {
 
 // MARK: - Local Repair Service (LaMa AI Object Removal + Instant Clone Stamp)
 
+struct RepairStroke: Sendable {
+    var points: [CGPoint]
+    var erase: Bool
+    var radiusFraction: CGFloat
+}
+
 enum RepairService {
     /// Classic soft-brush Clone Stamp copying from `sourcePoint` along smooth `strokes` (normalized `0...1`).
     static func applyCloneStamp(
         to image: CGImage,
         sourceNormalized: CGPoint,
-        strokes: [[CGPoint]],
+        strokes: [RepairStroke],
         radiusFraction: CGFloat,
         feather: CGFloat,
         opacity: CGFloat
     ) -> CGImage {
+        let paintStrokes = strokes.filter { !$0.erase && !$0.points.isEmpty }.map(\.points)
         let w = image.width
         let h = image.height
-        let targetsNormalized = interpolateStrokes(strokes, imageWidth: w, imageHeight: h, radiusFraction: radiusFraction)
+        let targetsNormalized = interpolateStrokes(paintStrokes, imageWidth: w, imageHeight: h, radiusFraction: radiusFraction)
         guard w > 0, h > 0, !targetsNormalized.isEmpty else { return image }
         let radius = max(1, Int((radiusFraction * CGFloat(min(w, h))).rounded()))
         let bytesPerRow = w * 4
@@ -500,7 +507,7 @@ enum RepairService {
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
         var dst = src
 
-        guard let firstPt = strokes.first(where: { !$0.isEmpty })?.first else { return image }
+        guard let firstPt = paintStrokes.first?.first else { return image }
         // True aligned Clone Stamp offset: as you paint at `t`, sample from `t + offset`
         let offX = Int(((sourceNormalized.x - firstPt.x) * CGFloat(w)).rounded())
         let offY = Int(((sourceNormalized.y - firstPt.y) * CGFloat(h)).rounded())
@@ -545,10 +552,10 @@ enum RepairService {
     /// Runs local LaMa Core ML inpainting on a cropped context patch around continuous `strokes` (normalized `0...1`).
     static func applyLaMa(
         to image: CGImage,
-        strokes: [[CGPoint]],
+        strokes: [RepairStroke],
         radiusFraction: CGFloat
     ) async throws -> CGImage {
-        let allPoints = strokes.flatMap { $0 }
+        let allPoints = strokes.filter { !$0.erase }.flatMap(\.points)
         guard !allPoints.isEmpty else { return image }
         let compiledURL = try await AIModelManager.ensureCompiled(.lamaRepair)
 
@@ -652,7 +659,7 @@ private func compositeMaskedPatch(
     original: CGImage,
     patch: CGImage,
     cropBox: (x: Int, y: Int, width: Int, height: Int),
-    strokes: [[CGPoint]],
+    strokes: [RepairStroke],
     radius: Int
 ) -> CGImage {
     let w = original.width
@@ -670,14 +677,17 @@ private func compositeMaskedPatch(
     ) else { return original }
     maskCtx.setFillColor(gray: 0, alpha: 1)
     maskCtx.fill(CGRect(x: 0, y: 0, width: bw, height: bh))
-    maskCtx.setStrokeColor(gray: 1, alpha: 1)
-    maskCtx.setFillColor(gray: 1, alpha: 1)
-    let r = max(2.0, CGFloat(radius) * 1.15)
-    maskCtx.setLineWidth(r * 2)
+    let minDim = CGFloat(min(w, h))
     maskCtx.setLineCap(.round)
     maskCtx.setLineJoin(.round)
-    for stroke in strokes where !stroke.isEmpty {
-        let mapped = stroke.map { pt -> CGPoint in
+    for stroke in strokes where !stroke.points.isEmpty {
+        let gray: CGFloat = stroke.erase ? 0.0 : 1.0
+        maskCtx.setStrokeColor(gray: gray, alpha: 1)
+        maskCtx.setFillColor(gray: gray, alpha: 1)
+        let baseR = stroke.radiusFraction > 0 ? max(2.0, stroke.radiusFraction * minDim) : CGFloat(radius)
+        let r = stroke.erase ? baseR : max(2.0, baseR * 1.15)
+        maskCtx.setLineWidth(r * 2)
+        let mapped = stroke.points.map { pt -> CGPoint in
             CGPoint(
                 x: pt.x * CGFloat(w) - CGFloat(cropBox.x),
                 y: CGFloat(bh) - (pt.y * CGFloat(h) - CGFloat(cropBox.y))
@@ -775,7 +785,7 @@ private func interpolateStrokes(_ strokes: [[CGPoint]], imageWidth: Int, imageHe
 }
 
 private func makeMaskPixelBuffer(
-    strokes: [[CGPoint]],
+    strokes: [RepairStroke],
     cropBox: (x: Int, y: Int, width: Int, height: Int),
     imageWidth: Int, imageHeight: Int,
     radius: Int, outWidth: Int, outHeight: Int
@@ -797,17 +807,23 @@ private func makeMaskPixelBuffer(
         space: CGColorSpaceCreateDeviceGray(),
         bitmapInfo: CGImageAlphaInfo.none.rawValue
     ) else { return nil }
-    ctx.setStrokeColor(gray: 1.0, alpha: 1.0)
-    ctx.setFillColor(gray: 1.0, alpha: 1.0)
     let sx = CGFloat(outWidth) / max(1, CGFloat(cropBox.width))
     let sy = CGFloat(outHeight) / max(1, CGFloat(cropBox.height))
-    let r = max(1.0, CGFloat(radius) * min(sx, sy))
-    ctx.setLineWidth(r * 2)
+    let minDim = CGFloat(min(imageWidth, imageHeight))
     ctx.setLineCap(.round)
     ctx.setLineJoin(.round)
 
-    for stroke in strokes where !stroke.isEmpty {
-        let mapped = stroke.map { pt -> CGPoint in
+    for stroke in strokes where !stroke.points.isEmpty {
+        let gray: CGFloat = stroke.erase ? 0.0 : 1.0
+        ctx.setStrokeColor(gray: gray, alpha: 1.0)
+        ctx.setFillColor(gray: gray, alpha: 1.0)
+        let strokeRadiusPx = stroke.radiusFraction > 0
+            ? max(2.0, stroke.radiusFraction * minDim)
+            : CGFloat(radius)
+        let r = max(1.0, strokeRadiusPx * min(sx, sy))
+        ctx.setLineWidth(r * 2)
+
+        let mapped = stroke.points.map { pt -> CGPoint in
             CGPoint(
                 x: (pt.x * CGFloat(imageWidth) - CGFloat(cropBox.x)) * sx,
                 y: (CGFloat(cropBox.height) - (pt.y * CGFloat(imageHeight) - CGFloat(cropBox.y))) * sy

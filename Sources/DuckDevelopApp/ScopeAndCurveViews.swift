@@ -7,6 +7,7 @@
 //
 
 import DuckDevelopBinding
+import DuckDevelopCore
 import SwiftUI
 
 struct ScopeHUDView: View {
@@ -54,10 +55,14 @@ struct ScopeHUDView: View {
 
 struct InteractiveToneCurveView: View {
     let curve: Curve
+    var hoverLuma: Float? = nil
+    var isTATActive: Bool = false
     let onInsert: (Float, Float) -> UInt32?
     let onMove: (UInt32, Float, Float, Bool) -> Void
     let onRemove: (UInt32) -> Void
     let onReset: () -> Void
+    var onApplyPreset: ((ToneCurvePreset) -> Void)? = nil
+    var onToggleTAT: (() -> Void)? = nil
 
     @State private var draggingIndex: UInt32? = nil
 
@@ -70,11 +75,44 @@ struct InteractiveToneCurveView: View {
         let pad: CGFloat = 12
 
         VStack(spacing: 8) {
-            HStack {
+            HStack(spacing: 6) {
                 Text("Point Curve")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.90))
                 Spacer()
+                if let onToggleTAT {
+                    Button(action: onToggleTAT) {
+                        Image(systemName: "arrow.up.and.down.circle")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(isTATActive ? .black : .white.opacity(0.8))
+                            .frame(width: 22, height: 22)
+                            .background(
+                                isTATActive ? Color.yellow : Color.white.opacity(0.10),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Targeted Adjustment Tool — drag up/down directly on the photo to adjust that tone on the curve")
+                }
+                if let onApplyPreset {
+                    Menu {
+                        ForEach(ToneCurvePreset.allCases) { preset in
+                            Button(preset.rawValue) {
+                                onApplyPreset(preset)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "slider.horizontal.below.square.filled.and.square")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.8))
+                            .frame(width: 22, height: 22)
+                            .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .frame(width: 22, height: 22)
+                    .help("Tone Curve Presets")
+                }
                 Button(action: onReset) {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.system(size: 10, weight: .semibold))
@@ -167,6 +205,26 @@ struct InteractiveToneCurveView: View {
                         style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round)
                     )
                     .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
+
+                    // Live TAT hover luminance indicator along the curve
+                    if let luma = hoverLuma {
+                        let sampleTuples = curve.samples.map { (x: $0.x, y: $0.y) }
+                        let evalY = CurveTATMath.evaluateCurveY(at: luma, samples: sampleTuples)
+                        let pos = ptPos(CurvePoint(x: luma, y: evalY))
+                        Path { p in
+                            p.move(to: CGPoint(x: pos.x, y: pad))
+                            p.addLine(to: CGPoint(x: pos.x, y: pad + h))
+                        }
+                        .stroke(Color.yellow.opacity(0.4), style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
+                        .allowsHitTesting(false)
+
+                        Circle()
+                            .fill(Color.yellow)
+                            .frame(width: 9, height: 9)
+                            .overlay(Circle().stroke(Color.black.opacity(0.6), lineWidth: 1))
+                            .position(pos)
+                            .allowsHitTesting(false)
+                    }
 
                     // Larger Lightroom-style grab handles with active ring & shadow
                     ForEach(Array(curve.points.enumerated()), id: \.offset) { idx, pt in

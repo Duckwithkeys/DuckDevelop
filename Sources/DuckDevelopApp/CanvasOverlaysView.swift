@@ -14,6 +14,7 @@
 
 import AppKit
 import DuckDevelopBinding
+import DuckDevelopCore
 import SwiftUI
 
 struct CanvasInteractiveOverlay: View {
@@ -26,12 +27,19 @@ struct CanvasInteractiveOverlay: View {
     @State private var tatAnchor: CGPoint?
     @State private var tatSampledColor: Color = .white
     @State private var tatDidChange = false
+    @State private var curveTATPointIndex: UInt32?
+    @State private var curveTATX: Float = 0.5
+    @State private var curveTATStartY: Float = 0.5
+    @State private var curveTATLiveY: Float = 0.5
+    @State private var curveTATAnchor: CGPoint?
+    @State private var curveTATDidChange = false
 
     var body: some View {
         let pickerActive = model.isWBEyedropperActive
             || model.isPointColorPickerActive
             || model.isColorRangePickerActive
             || model.isMixerTATActive
+            || model.isCurveTATActive
 
         ZStack(alignment: .topLeading) {
             // 1. Interactive Crop Box & Guides (photo stays uncropped & rock-solid underneath!)
@@ -220,6 +228,115 @@ struct CanvasInteractiveOverlay: View {
                         let s = Int((tatLiveValue * 100).rounded())
                         return "\(names[Int(ch)]) \(compName): \(s > 0 ? "+\(s)" : "\(s)")"
                     } ?? "Drag up/down on any color to adjust \(compName)  •  Esc to exit"
+                    Label(text, systemImage: "arrow.up.and.down.circle")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.68), in: Capsule())
+                        .padding(.top, 64)
+                }
+            }
+
+            // 3e. Point Curve Targeted Adjustment Tool (drag up/down on any tone to bend the Tone Curve)
+            if model.isCurveTATActive {
+                ZStack {
+                    Color.black.opacity(0.001)
+                        .contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            switch phase {
+                            case .active(let loc):
+                                let nx = (loc.x - imageRect.minX) / max(1, imageRect.width)
+                                let ny = (loc.y - imageRect.minY) / max(1, imageRect.height)
+                                guard (0...1).contains(nx), (0...1).contains(ny),
+                                      let rgb = model.sampleRGBAtNormalizedPoint(nx, ny) else {
+                                    model.curveHoverLuma = nil
+                                    return
+                                }
+                                let luma = CurveTATMath.sampleLuminance(r: rgb.r, g: rgb.g, b: rgb.b)
+                                if let prev = model.curveHoverLuma, abs(prev - luma) < 0.01 { return }
+                                model.curveHoverLuma = luma
+                            case .ended:
+                                if curveTATPointIndex == nil {
+                                    model.curveHoverLuma = nil
+                                }
+                            }
+                        }
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { val in
+                                    if curveTATPointIndex == nil {
+                                        let nx = (val.startLocation.x - imageRect.minX) / max(1, imageRect.width)
+                                        let ny = (val.startLocation.y - imageRect.minY) / max(1, imageRect.height)
+                                        guard (0...1).contains(nx), (0...1).contains(ny),
+                                              let rgb = model.sampleRGBAtNormalizedPoint(nx, ny),
+                                              let curve = model.curveState else { return }
+                                        let luma = CurveTATMath.sampleLuminance(r: rgb.r, g: rgb.g, b: rgb.b)
+                                        let pts = curve.points.map { (x: $0.x, y: $0.y) }
+                                        let samples = curve.samples.map { (x: $0.x, y: $0.y) }
+                                        if let existingIdx = CurveTATMath.nearestInteriorPointIndex(targetX: luma, existingPoints: pts) {
+                                            curveTATPointIndex = UInt32(existingIdx)
+                                            curveTATX = curve.points[existingIdx].x
+                                            curveTATStartY = curve.points[existingIdx].y
+                                        } else {
+                                            let initY = CurveTATMath.evaluateCurveY(at: luma, samples: samples)
+                                            guard let inserted = model.insertCurvePoint(x: luma, y: initY) else { return }
+                                            curveTATPointIndex = inserted
+                                            curveTATX = luma
+                                            curveTATStartY = initY
+                                        }
+                                        curveTATLiveY = curveTATStartY
+                                        curveTATAnchor = val.startLocation
+                                        curveTATDidChange = false
+                                        model.curveHoverLuma = curveTATX
+                                    }
+                                    guard let idx = curveTATPointIndex else { return }
+                                    let fine = NSEvent.modifierFlags.contains(.shift) || NSEvent.modifierFlags.contains(.option)
+                                    let sensitivity: Double = fine ? 640.0 : 320.0
+                                    let nextY = min(1, max(0, curveTATStartY + Float(-val.translation.height / sensitivity)))
+                                    let nextPct = Int((nextY * 100).rounded())
+                                    let livePct = Int((curveTATLiveY * 100).rounded())
+                                    guard nextPct != livePct else { return }
+                                    curveTATLiveY = Float(nextPct) / 100.0
+                                    curveTATDidChange = true
+                                    model.moveCurvePoint(index: idx, x: curveTATX, y: curveTATLiveY, held: true)
+                                }
+                                .onEnded { _ in
+                                    if let idx = curveTATPointIndex, curveTATDidChange {
+                                        model.moveCurvePoint(index: idx, x: curveTATX, y: curveTATLiveY, held: false)
+                                    }
+                                    curveTATPointIndex = nil
+                                    curveTATAnchor = nil
+                                    curveTATDidChange = false
+                                }
+                        )
+
+                    if curveTATPointIndex != nil, let anchor = curveTATAnchor {
+                        let inPct = Int((curveTATX * 100).rounded())
+                        let outPct = Int((curveTATLiveY * 100).rounded())
+                        let pillX = min(max(anchor.x + 84, imageRect.minX + 76), imageRect.maxX - 76)
+                        HStack(spacing: 5) {
+                            Text("Curve")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white)
+                            Text("\(inPct)% → \(outPct)%")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundStyle(Color.yellow)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.75), in: Capsule())
+                        .position(x: pillX, y: anchor.y)
+                        .allowsHitTesting(false)
+                    }
+                }
+                .overlay(alignment: .top) {
+                    let text: String = {
+                        if curveTATPointIndex != nil {
+                            return "Tone Curve: \(Int((curveTATX * 100).rounded()))% → \(Int((curveTATLiveY * 100).rounded()))%"
+                        }
+                        return "Drag up/down on any tone to adjust the Point Curve  •  Esc to exit"
+                    }()
                     Label(text, systemImage: "arrow.up.and.down.circle")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.white)
@@ -535,8 +652,11 @@ struct MaskCanvasOverlay: View {
 
     /// Active brush stroke stored in view-normalized `[0, 1]²` coordinates so zoom/pan cannot corrupt it.
     @State private var activeStrokeUV: [CGPoint] = []
+    @State private var activeStrokeErase: Bool?
     @State private var lastStrokeScreenPt: CGPoint?
     @State private var hoverPoint: CGPoint?
+    @State private var isOptionHeld = false
+    @State private var flagsMonitor: Any?
 
     private func imageToScreen(_ x: Float, _ y: Float) -> CGPoint {
         let vp = model.maskImageToView(x: x, y: y)
@@ -747,7 +867,12 @@ struct MaskCanvasOverlay: View {
 
                 // 4. Interactive Brush Painting + Live Circular Pointer Cursor (Viewport-Sized!)
                 if let comp = selectedComp, comp.kind == "Brush" {
-                    let isSubtract = (comp.op == "Subtract") || model.maskBrushErase
+                    let effectiveErase = BrushOptionMath.effectiveErase(
+                        baseErase: model.maskBrushErase,
+                        optionHeld: isOptionHeld
+                    )
+                    let isSubtract = (comp.op == "Subtract") != effectiveErase
+                    let strokeSubtract = activeStrokeErase.map { (comp.op == "Subtract") != $0 } ?? isSubtract
                     let refImgPt: MaskPoint = {
                         if let hp = hoverPoint {
                             return screenToImage(hp)
@@ -764,7 +889,7 @@ struct MaskCanvasOverlay: View {
 
                     // Live in-flight stroke preview (clipped to imageRect, filled circle for single-click dabs!)
                     if !activeStrokeUV.isEmpty {
-                        let tint = brushPreviewColor(isSubtract: isSubtract)
+                        let tint = brushPreviewColor(isSubtract: strokeSubtract)
                         Canvas { ctx, _ in
                             ctx.clip(to: Path(imageRect))
                             let mapped = activeStrokeUV.map(viewUVToScreen)
@@ -832,6 +957,14 @@ struct MaskCanvasOverlay: View {
                                 .onChanged { val in
                                     let loc = val.location
                                     hoverPoint = loc
+                                    if activeStrokeErase == nil {
+                                        let opt = NSEvent.modifierFlags.contains(.option)
+                                        isOptionHeld = opt
+                                        activeStrokeErase = BrushOptionMath.effectiveErase(
+                                            baseErase: model.maskBrushErase,
+                                            optionHeld: opt
+                                        )
+                                    }
                                     if let last = lastStrokeScreenPt,
                                        hypot(loc.x - last.x, loc.y - last.y) < 2.0 {
                                         return
@@ -840,6 +973,10 @@ struct MaskCanvasOverlay: View {
                                     activeStrokeUV.append(screenToViewUV(loc))
                                 }
                                 .onEnded { val in
+                                    let strokeErase = activeStrokeErase ?? BrushOptionMath.effectiveErase(
+                                        baseErase: model.maskBrushErase,
+                                        optionHeld: NSEvent.modifierFlags.contains(.option)
+                                    )
                                     if activeStrokeUV.isEmpty {
                                         activeStrokeUV.append(screenToViewUV(val.location))
                                     }
@@ -850,13 +987,38 @@ struct MaskCanvasOverlay: View {
                                         flatUV.append(Float(uv.y))
                                     }
                                     activeStrokeUV.removeAll()
+                                    activeStrokeErase = nil
                                     lastStrokeScreenPt = nil
                                     if !flatUV.isEmpty {
                                         let flatImg = model.maskViewPointsToImage(flatUV)
-                                        model.addMaskBrushStroke(index: mask.index, compIndex: comp.index, pointsXY: flatImg)
+                                        model.addMaskBrushStroke(
+                                            index: mask.index,
+                                            compIndex: comp.index,
+                                            pointsXY: flatImg,
+                                            eraseOverride: strokeErase
+                                        )
                                     }
                                 }
                         )
+                        .onAppear {
+                            isOptionHeld = NSEvent.modifierFlags.contains(.option)
+                            if flagsMonitor == nil {
+                                flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
+                                    let opt = event.modifierFlags.contains(.option)
+                                    if isOptionHeld != opt {
+                                        isOptionHeld = opt
+                                    }
+                                    return event
+                                }
+                            }
+                        }
+                        .onDisappear {
+                            if let monitor = flagsMonitor {
+                                NSEvent.removeMonitor(monitor)
+                                flagsMonitor = nil
+                            }
+                            isOptionHeld = false
+                        }
                 }
             }
         }

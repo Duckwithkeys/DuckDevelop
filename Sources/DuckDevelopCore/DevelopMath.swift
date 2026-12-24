@@ -222,3 +222,108 @@ public extension DevelopMath {
         return max(2048, Int((origMax * scale).rounded(.down)))
     }
 }
+
+// MARK: - Precision Sliders, Tone Curve Presets & TAT Math
+
+public enum PrecisionSliderMath {
+    /// Applies an incremental horizontal drag delta to a normalized `0...1` slider position.
+    /// Holding Shift (`fineMode == true`) scales sensitivity by 0.2× (5× finer precision)
+    /// without jumping when toggled mid-drag.
+    public static func applyDragDelta(
+        currentPosition: Float,
+        deltaX: Double,
+        trackWidth: Double,
+        fineMode: Bool
+    ) -> Float {
+        let width = max(1.0, trackWidth)
+        let scale = fineMode ? 0.2 : 1.0
+        let next = Double(currentPosition) + (deltaX / width) * scale
+        return Float(min(1.0, max(0.0, next)))
+    }
+}
+
+public enum BrushOptionMath {
+    /// XORs the persisted erase toggle with whether the Option key is temporarily held.
+    public static func effectiveErase(baseErase: Bool, optionHeld: Bool) -> Bool {
+        baseErase != optionHeld
+    }
+}
+
+public enum ToneCurvePreset: String, CaseIterable, Identifiable, Sendable {
+    case linear = "Linear"
+    case mediumContrast = "Medium Contrast"
+    case strongContrast = "Strong S-Curve"
+    case matte = "Matte / Faded Blacks"
+    case softHighlights = "Soft Highlights"
+    case liftShadows = "Lift Shadows"
+
+    public var id: String { rawValue }
+
+    /// Normalized `(x, y)` control points in `[0, 1] × [0, 1]`, strictly increasing in `x`.
+    public var points: [(x: Float, y: Float)] {
+        switch self {
+        case .linear:
+            return [(0.0, 0.0), (1.0, 1.0)]
+        case .mediumContrast:
+            return [(0.0, 0.0), (0.25, 0.21), (0.50, 0.50), (0.75, 0.79), (1.0, 1.0)]
+        case .strongContrast:
+            return [(0.0, 0.0), (0.22, 0.14), (0.50, 0.50), (0.78, 0.86), (1.0, 1.0)]
+        case .matte:
+            return [(0.0, 0.08), (0.22, 0.20), (0.50, 0.50), (0.78, 0.81), (1.0, 0.96)]
+        case .softHighlights:
+            return [(0.0, 0.0), (0.30, 0.30), (0.75, 0.72), (1.0, 0.92)]
+        case .liftShadows:
+            return [(0.0, 0.04), (0.25, 0.32), (0.55, 0.57), (1.0, 1.0)]
+        }
+    }
+}
+
+public enum CurveTATMath {
+    /// Rec. 709 relative luminance clamped to `[0.02, 0.98]` so TAT points stay
+    /// inside the interior of the point curve rather than colliding with endpoints.
+    public static func sampleLuminance(r: Float, g: Float, b: Float) -> Float {
+        let rc = min(1, max(0, r))
+        let gc = min(1, max(0, g))
+        let bc = min(1, max(0, b))
+        let luma = 0.2126 * rc + 0.7152 * gc + 0.0722 * bc
+        return min(0.98, max(0.02, luma))
+    }
+
+    /// Returns the index of the nearest existing interior control point within
+    /// `mergeThreshold` of `targetX`, or `nil` if a new interior point should be inserted.
+    public static func nearestInteriorPointIndex(
+        targetX: Float,
+        existingPoints: [(x: Float, y: Float)],
+        mergeThreshold: Float = 0.05
+    ) -> Int? {
+        guard existingPoints.count > 2 else { return nil }
+        var bestIdx: Int?
+        var bestDist = mergeThreshold
+        for idx in 1..<(existingPoints.count - 1) {
+            let d = abs(existingPoints[idx].x - targetX)
+            if d <= bestDist {
+                bestDist = d
+                bestIdx = idx
+            }
+        }
+        return bestIdx
+    }
+
+    /// Evaluates the approximate `y` value along a polyline of sampled curve points at `x`.
+    public static func evaluateCurveY(at x: Float, samples: [(x: Float, y: Float)]) -> Float {
+        guard let first = samples.first, let last = samples.last else { return min(1, max(0, x)) }
+        if x <= first.x { return first.y }
+        if x >= last.x { return last.y }
+        for i in 1..<samples.count {
+            let a = samples[i - 1]
+            let b = samples[i]
+            if x <= b.x {
+                let span = b.x - a.x
+                guard span > 1e-6 else { return b.y }
+                let t = (x - a.x) / span
+                return min(1, max(0, a.y + t * (b.y - a.y)))
+            }
+        }
+        return last.y
+    }
+}
