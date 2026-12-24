@@ -33,6 +33,10 @@ struct CanvasInteractiveOverlay: View {
     @State private var curveTATLiveY: Float = 0.5
     @State private var curveTATAnchor: CGPoint?
     @State private var curveTATDidChange = false
+    @State private var draftGuideStart: CGPoint?
+    @State private var draftGuideEnd: CGPoint?
+    @State private var retouchBrushPoints: [CGPoint] = []
+    @State private var retouchHoverPt: CGPoint?
 
     var body: some View {
         let pickerActive = model.isWBEyedropperActive
@@ -40,6 +44,11 @@ struct CanvasInteractiveOverlay: View {
             || model.isColorRangePickerActive
             || model.isMixerTATActive
             || model.isCurveTATActive
+            || model.isObjectSelectActive
+            || model.isDepthFocusPickerActive
+            || model.isDepthRangePreviewActive
+            || (model.showInspector && model.activeTab == .crop && model.isGuidedPerspectiveActive)
+            || (model.showInspector && model.activeTab == .repair && (model.isSkinRetouchActive || (model.showSkinRetouchMask && !model.skinRetouchStrokes.isEmpty)))
 
         ZStack(alignment: .topLeading) {
             // 1. Interactive Crop Box & Guides (photo stays uncropped & rock-solid underneath!)
@@ -344,6 +353,366 @@ struct CanvasInteractiveOverlay: View {
                         .padding(.vertical, 6)
                         .background(Color.black.opacity(0.68), in: Capsule())
                         .padding(.top, 64)
+                }
+            }
+
+            // 3f. Interactive Click-to-Select Object (SAM ViT-B)
+            // Preview is already warped through RAWmakase's exact lens/crop/straighten/transform pipeline!
+            if model.isObjectSelectActive {
+                ZStack(alignment: .topLeading) {
+                    if let preview = model.samPreviewImage {
+                        Image(nsImage: preview)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: imageRect.width, height: imageRect.height)
+                            .position(x: imageRect.midX, y: imageRect.midY)
+                            .allowsHitTesting(false)
+                    }
+
+                    Color.black.opacity(0.001)
+                        .contentShape(Rectangle())
+                        .onTapGesture { loc in
+                            let u = (loc.x - imageRect.minX) / max(1, imageRect.width)
+                            let v = (loc.y - imageRect.minY) / max(1, imageRect.height)
+                            guard (0...1).contains(u), (0...1).contains(v) else { return }
+                            let isExclude = NSEvent.modifierFlags.contains(.option)
+                            model.addSamPromptPoint(viewU: u, viewV: v, positive: !isExclude)
+                        }
+
+                    // Render + (green) and - (red) prompt pins (click any pin to remove it!)
+                    ForEach(Array(model.samPromptPoints.enumerated()), id: \.offset) { idx, pt in
+                        let viewPt = model.maskImageToView(x: pt.x, y: pt.y)
+                        let px = imageRect.minX + CGFloat(viewPt.x) * imageRect.width
+                        let py = imageRect.minY + CGFloat(viewPt.y) * imageRect.height
+                        Button {
+                            model.removeSamPromptPoint(at: idx)
+                        } label: {
+                            ZStack {
+                                Circle()
+                                    .fill(pt.positive ? Color.green : Color.red)
+                                    .frame(width: 18, height: 18)
+                                    .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                                Text(pt.positive ? "+" : "−")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click to remove this point")
+                        .position(x: px, y: py)
+                    }
+                }
+                .overlay(alignment: .top) {
+                    HStack(spacing: 10) {
+                        if model.isEncodingSAM {
+                            ProgressView().controlSize(.small)
+                            Text("Encoding image for Click-to-Select…")
+                                .font(.system(size: 11, weight: .medium))
+                        } else {
+                            Image(systemName: "cursorarrow.click.2")
+                                .font(.system(size: 11))
+                            Text("Click (+)  •  ⌥-click (−)  •  Click pin to remove  •  Esc")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        if !model.samPromptPoints.isEmpty {
+                            Button("Undo Pin") {
+                                model.undoLastSamPromptPoint()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        Button(model.editingSamTarget != nil ? "Update Mask" : "Create Mask") {
+                            model.commitObjectSelectMask()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        .disabled(model.samPreviewMask == nil)
+                        Button("Cancel") {
+                            model.cancelObjectSelectMask()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.74), in: Capsule())
+                    .padding(.top, 64)
+                }
+            }
+
+            // 3g. Depth Range Mask Live Ruby Preview (warped through RAWmakase's exact lens/crop/transform pipeline!)
+            if model.isDepthRangePreviewActive {
+                ZStack(alignment: .topLeading) {
+                    if let preview = model.depthRangePreviewImage {
+                        Image(nsImage: preview)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: imageRect.width, height: imageRect.height)
+                            .position(x: imageRect.midX, y: imageRect.midY)
+                            .allowsHitTesting(false)
+                    }
+
+                    Color.black.opacity(0.001)
+                        .contentShape(Rectangle())
+                        .onTapGesture { loc in
+                            let u = (loc.x - imageRect.minX) / max(1, imageRect.width)
+                            let v = (loc.y - imageRect.minY) / max(1, imageRect.height)
+                            guard (0...1).contains(u), (0...1).contains(v) else { return }
+                            model.pickDepthRangeCenterAt(viewU: u, viewV: v)
+                        }
+                }
+                .overlay(alignment: .top) {
+                    Label("Live Depth Range Preview  •  Click photo to center depth band", systemImage: "square.3.layers.3d")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.72), in: Capsule())
+                        .padding(.top, 64)
+                }
+            }
+
+            // 3h. Depth Lens Blur Focus Picker
+            if model.isDepthFocusPickerActive {
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .onTapGesture { loc in
+                        let nx = (loc.x - imageRect.minX) / max(1, imageRect.width)
+                        let ny = (loc.y - imageRect.minY) / max(1, imageRect.height)
+                        guard (0...1).contains(nx), (0...1).contains(ny) else { return }
+                        model.pickDepthFocusAtNormalizedPoint(nx, ny)
+                    }
+                    .overlay(alignment: .top) {
+                        Label("Click anywhere on the photo to set Lens Blur focus depth  •  Esc to cancel", systemImage: "scope")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.72), in: Capsule())
+                            .padding(.top, 64)
+                    }
+            }
+
+            // 3i. Interactive Draggable 3D Relight Sun Pin (when 3D Light is enabled in Depth tab)
+            if model.showInspector && model.activeTab == .depth && model.depthFX.relightEnabled && !pickerActive {
+                let px = imageRect.minX + CGFloat(model.depthFX.lightX) * imageRect.width
+                let py = imageRect.minY + CGFloat(model.depthFX.lightY) * imageRect.height
+                ZStack {
+                    Circle()
+                        .fill(Color.yellow.opacity(0.28))
+                        .frame(width: 34, height: 34)
+                    Circle()
+                        .fill(Color.yellow)
+                        .frame(width: 16, height: 16)
+                        .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                    Image(systemName: "sun.max.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.black)
+                }
+                .shadow(color: .black.opacity(0.55), radius: 4)
+                .position(x: px, y: py)
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { val in
+                            let nx = Float(min(1, max(0, (val.location.x - imageRect.minX) / max(1, imageRect.width))))
+                            let ny = Float(min(1, max(0, (val.location.y - imageRect.minY) / max(1, imageRect.height))))
+                            model.updateDepthFX({ $0.lightX = nx; $0.lightY = ny }, held: true)
+                        }
+                        .onEnded { val in
+                            let nx = Float(min(1, max(0, (val.location.x - imageRect.minX) / max(1, imageRect.width))))
+                            let ny = Float(min(1, max(0, (val.location.y - imageRect.minY) / max(1, imageRect.height))))
+                            model.updateDepthFX({ $0.lightX = nx; $0.lightY = ny }, held: false)
+                        }
+                )
+            }
+
+            // 3j. Guided Perspective Guide Lines Overlay (Crop tab)
+            if model.showInspector && model.activeTab == .crop && model.isGuidedPerspectiveActive {
+                ZStack(alignment: .topLeading) {
+                    Canvas { ctx, _ in
+                        func drawGuide(_ x0: CGFloat, _ y0: CGFloat, _ x1: CGFloat, _ y1: CGFloat, isVert: Bool, dashed: Bool) {
+                            let p0 = CGPoint(x: imageRect.minX + x0 * imageRect.width, y: imageRect.minY + y0 * imageRect.height)
+                            let p1 = CGPoint(x: imageRect.minX + x1 * imageRect.width, y: imageRect.minY + y1 * imageRect.height)
+                            var path = Path()
+                            path.move(to: p0)
+                            path.addLine(to: p1)
+                            let color: Color = isVert ? .cyan : .yellow
+                            ctx.stroke(path, with: .color(.black.opacity(0.6)), lineWidth: 4)
+                            ctx.stroke(
+                                path,
+                                with: .color(color),
+                                style: StrokeStyle(lineWidth: 2, dash: dashed ? [6, 4] : [])
+                            )
+                            for pt in [p0, p1] {
+                                ctx.fill(Path(ellipseIn: CGRect(x: pt.x - 4, y: pt.y - 4, width: 8, height: 8)), with: .color(color))
+                                ctx.stroke(Path(ellipseIn: CGRect(x: pt.x - 4, y: pt.y - 4, width: 8, height: 8)), with: .color(.white), lineWidth: 1.5)
+                            }
+                        }
+                        for g in model.perspectiveGuides {
+                            drawGuide(CGFloat(g.x0), CGFloat(g.y0), CGFloat(g.x1), CGFloat(g.y1), isVert: g.isVertical, dashed: false)
+                        }
+                        if let s = draftGuideStart, let e = draftGuideEnd {
+                            let isVert = abs(e.y - s.y) >= abs(e.x - s.x)
+                            drawGuide(s.x, s.y, e.x, e.y, isVert: isVert, dashed: true)
+                        }
+                    }
+                    .frame(width: viewportSize.width, height: viewportSize.height)
+                    .allowsHitTesting(false)
+
+                    Color.black.opacity(0.001)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 4)
+                                .onChanged { val in
+                                    guard model.perspectiveGuides.count < 4 else { return }
+                                    let sx = min(1, max(0, (val.startLocation.x - imageRect.minX) / max(1, imageRect.width)))
+                                    let sy = min(1, max(0, (val.startLocation.y - imageRect.minY) / max(1, imageRect.height)))
+                                    let ex = min(1, max(0, (val.location.x - imageRect.minX) / max(1, imageRect.width)))
+                                    let ey = min(1, max(0, (val.location.y - imageRect.minY) / max(1, imageRect.height)))
+                                    draftGuideStart = CGPoint(x: sx, y: sy)
+                                    draftGuideEnd = CGPoint(x: ex, y: ey)
+                                }
+                                .onEnded { _ in
+                                    if let s = draftGuideStart, let e = draftGuideEnd, model.perspectiveGuides.count < 4 {
+                                        let g = PerspectiveGuideLine(x0: Float(s.x), y0: Float(s.y), x1: Float(e.x), y1: Float(e.y))
+                                        if g.length > 0.03 {
+                                            model.perspectiveGuides.append(g)
+                                        }
+                                    }
+                                    draftGuideStart = nil
+                                    draftGuideEnd = nil
+                                }
+                        )
+                }
+                .overlay(alignment: .top) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "perspective").font(.system(size: 11))
+                        Text("Drag 2–4 lines along vertical or horizontal edges (\(model.perspectiveGuides.count)/4)")
+                            .font(.system(size: 11, weight: .medium))
+                        Button("Apply") { model.applyGuidedPerspective() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                            .disabled(model.perspectiveGuides.count < 2)
+                        Button("Cancel") {
+                            model.isGuidedPerspectiveActive = false
+                            model.perspectiveGuides = []
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.75), in: Capsule())
+                    .padding(.top, 64)
+                }
+            }
+
+            // 3k. Interactive Skin Smooth Brush & Area Overlay (Repair tab)
+            if model.showInspector && model.activeTab == .repair && (model.isSkinRetouchActive || (model.showSkinRetouchMask && !model.skinRetouchStrokes.isEmpty)) {
+                let radFrac = CGFloat(model.skinBrushRadius)
+                let minDim = min(imageRect.width, imageRect.height)
+                let diam = max(8, radFrac * minDim * 2)
+                ZStack(alignment: .topLeading) {
+                    // Uniform translucent pink overlay for existing strokes (when Show Area is on) + live stroke while painting
+                    if (model.showSkinRetouchMask && !model.isComparingSkinRetouch && !model.skinRetouchStrokes.isEmpty)
+                        || !retouchBrushPoints.isEmpty {
+                        Canvas { ctx, _ in
+                            if model.showSkinRetouchMask && !model.isComparingSkinRetouch {
+                                for stroke in model.skinRetouchStrokes {
+                                    let count = stroke.pointsXY.count / 2
+                                    guard count > 0 else { continue }
+                                    let strokeDiam = max(6, CGFloat(stroke.radius) * minDim * 2)
+                                    var path = Path()
+                                    for i in 0..<count {
+                                        let px = imageRect.minX + CGFloat(stroke.pointsXY[i * 2]) * imageRect.width
+                                        let py = imageRect.minY + CGFloat(stroke.pointsXY[i * 2 + 1]) * imageRect.height
+                                        let pt = CGPoint(x: px, y: py)
+                                        if i == 0 {
+                                            path.move(to: pt)
+                                            if count == 1 { path.addLine(to: CGPoint(x: px + 0.5, y: py)) }
+                                        } else {
+                                            path.addLine(to: pt)
+                                        }
+                                    }
+                                    ctx.stroke(
+                                        path,
+                                        with: .color(.pink),
+                                        style: StrokeStyle(lineWidth: strokeDiam, lineCap: .round, lineJoin: .round)
+                                    )
+                                }
+                            }
+                            if !retouchBrushPoints.isEmpty {
+                                var livePath = Path()
+                                for (i, uv) in retouchBrushPoints.enumerated() {
+                                    let pt = CGPoint(
+                                        x: imageRect.minX + uv.x * imageRect.width,
+                                        y: imageRect.minY + uv.y * imageRect.height
+                                    )
+                                    if i == 0 {
+                                        livePath.move(to: pt)
+                                        if retouchBrushPoints.count == 1 {
+                                            livePath.addLine(to: CGPoint(x: pt.x + 0.5, y: pt.y))
+                                        }
+                                    } else {
+                                        livePath.addLine(to: pt)
+                                    }
+                                }
+                                ctx.stroke(
+                                    livePath,
+                                    with: .color(.pink),
+                                    style: StrokeStyle(lineWidth: diam, lineCap: .round, lineJoin: .round)
+                                )
+                            }
+                        }
+                        .opacity(0.32)
+                        .allowsHitTesting(false)
+                    }
+
+                    if model.isSkinRetouchActive {
+                        if let hp = retouchHoverPt {
+                            Circle()
+                                .stroke(Color.black.opacity(0.55), lineWidth: 2.5)
+                                .frame(width: diam, height: diam)
+                                .position(hp)
+                                .allowsHitTesting(false)
+                            Circle()
+                                .stroke(Color.pink, lineWidth: 1.5)
+                                .frame(width: diam, height: diam)
+                                .position(hp)
+                                .allowsHitTesting(false)
+                        }
+
+                        Color.black.opacity(0.001)
+                            .contentShape(Rectangle())
+                            .onContinuousHover { phase in
+                                switch phase {
+                                case .active(let loc):
+                                    retouchHoverPt = imageRect.contains(loc) ? loc : nil
+                                case .ended:
+                                    retouchHoverPt = nil
+                                }
+                            }
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { val in
+                                        retouchHoverPt = val.location
+                                        let nx = min(1, max(0, (val.location.x - imageRect.minX) / max(1, imageRect.width)))
+                                        let ny = min(1, max(0, (val.location.y - imageRect.minY) / max(1, imageRect.height)))
+                                        let pt = CGPoint(x: nx, y: ny)
+                                        if let last = retouchBrushPoints.last, hypot(pt.x - last.x, pt.y - last.y) < 0.004 {
+                                            return
+                                        }
+                                        retouchBrushPoints.append(pt)
+                                    }
+                                    .onEnded { _ in
+                                        let flat = retouchBrushPoints.flatMap { [Float($0.x), Float($0.y)] }
+                                        retouchBrushPoints.removeAll()
+                                        model.addSkinRetouchStroke(pointsXY: flat)
+                                    }
+                            )
+                    }
                 }
             }
         }

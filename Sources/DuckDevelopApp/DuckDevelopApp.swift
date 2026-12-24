@@ -189,12 +189,25 @@ struct DuckDevelopApp: App {
             NSApp.applicationIconImage = nil
             return
         }
-        // Fallback when launched directly via `swift run` without an .app bundle:
+        // Fallback when launched directly via `swift run` / raw binary without an .app bundle:
+        // Inset the full-bleed PNG to Apple's macOS Dock squircle bounds (~80.5% centered)
+        // so it matches the visual size of packaged .app icons in the Dock.
         let isDark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
         let iconName = isDark ? "AppIcon-Dark" : "AppIcon-Light"
         if let url = Bundle.module.url(forResource: iconName, withExtension: "png", subdirectory: "Resources/AppIcons"),
-           let image = NSImage(contentsOf: url) {
-            NSApp.applicationIconImage = image
+           let raw = NSImage(contentsOf: url) {
+            let canvasSize = NSSize(width: 1024, height: 1024)
+            let inset: CGFloat = 100 // 824×824 inside 1024×1024 (~80.5%, Apple HIG macOS icon grid)
+            let drawRect = NSRect(x: inset, y: inset, width: 1024 - inset * 2, height: 1024 - inset * 2)
+            let padded = NSImage(size: canvasSize)
+            padded.lockFocus()
+            NSColor.clear.setFill()
+            NSRect(origin: .zero, size: canvasSize).fill()
+            let clip = NSBezierPath(roundedRect: drawRect, xRadius: 185, yRadius: 185)
+            clip.addClip()
+            raw.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+            padded.unlockFocus()
+            NSApp.applicationIconImage = padded
         }
     }
 }

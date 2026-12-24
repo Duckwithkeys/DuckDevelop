@@ -184,9 +184,6 @@ struct EditsPanelView: View {
             panel("ai_denoise", title: "AI Denoise") {
                 aiDenoiseContent
             }
-            panel("ai_repair", title: "AI Repair & Clone") {
-                aiRepairContent
-            }
 
             // 12. Lens Corrections
             panel("lens", title: "Lens Corrections") {
@@ -309,6 +306,52 @@ struct EditsPanelView: View {
                 controlRow("transform_scale")
                 controlRow("transform_offset_x")
                 controlRow("transform_offset_y")
+            }
+
+            // 16b. 3D LUT (.cube)
+            panel("lut", title: "3D LUT (.cube)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Button {
+                            model.importCubeLUT()
+                        } label: {
+                            Label(model.activeCubeLUT == nil ? "Import .cube LUT…" : "Change LUT…", systemImage: "cube")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        if model.activeCubeLUT != nil {
+                            Button("Clear") {
+                                model.clearCubeLUT()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        Spacer()
+                    }
+
+                    if let lut = model.activeCubeLUT {
+                        Text("\(lut.title) (\(lut.dimension)³)")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+
+                        FloatSliderRow(
+                            label: "Intensity",
+                            value: model.cubeLUTIntensity,
+                            range: 0...1,
+                            defaultValue: 1,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onChange: { v, held in model.setCubeLUTIntensity(v, held: held) }
+                        )
+                    } else {
+                        Text("Load any standard .cube 3D LUT for live GPU color grading.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
 
             // 17. Effects (Post-Crop Vignette & Grain)
@@ -919,110 +962,92 @@ struct EditsPanelView: View {
         let isRAW = (model.pairedSource?.active == .raw && model.pairedSource?.rawURL != nil)
         return VStack(alignment: .leading, spacing: 8) {
             if !isRAW {
-                HStack(spacing: 6) {
-                    Image(systemName: "info.circle.fill")
-                        .foregroundStyle(.orange)
-                        .font(.system(size: 11))
-                    Text("RAW only — switch to RAW to preview AI Denoise.")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            if let pack = model.modelPack(id: "denoise") {
-                if !pack.installed {
-                    ModelDownloadInlineCard(pack: pack) {
-                        model.downloadModelPack(id: "denoise")
+                Text("JPEG / HEIF AI Denoise (NIND UTNet)")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                AIModelDownloadRow(pack: .jpegDenoise)
+                HStack(spacing: 8) {
+                    Toggle("Enable AI Denoise", isOn: Binding(
+                        get: { model.jpegDenoiseEnabled },
+                        set: { model.toggleJPEGDenoise($0) }
+                    ))
+                    .controlSize(.small)
+                    .font(.system(size: 11, weight: .medium))
+                    .disabled(!AIModelManager.shared.isInstalled(.jpegDenoise) || model.isRunningJPEGDenoise)
+
+                    if model.isRunningJPEGDenoise {
+                        ProgressView().controlSize(.small)
+                        Button("Cancel") {
+                            model.cancelOnnxPostProcessing()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                     }
-                } else {
-                    HStack(spacing: 5) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                            .font(.system(size: 11))
-                        Text("AI Denoise Model Installed")
-                            .font(.system(size: 11))
+                }
+                if model.jpegDenoiseEnabled {
+                    FloatSliderRow(
+                        label: "Strength",
+                        value: model.jpegDenoiseStrength,
+                        range: 0...1,
+                        defaultValue: 0.75,
+                        format: { "\(Int(($0 * 100).rounded()))%" },
+                        onChange: { v, held in model.setJPEGDenoiseStrength(v, held: held) }
+                    )
+                    if !model.isRunningJPEGDenoise {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 6, height: 6)
+                            Text("Live preview active")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Zoom 100%") {
+                                model.zoomScale = 2.5
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .help("Zoom in to inspect noise reduction clearly")
+                        }
+                    }
+                }
+            } else {
+                if let pack = model.modelPack(id: "denoise") {
+                    if !pack.installed {
+                        ModelDownloadInlineCard(pack: pack) {
+                            model.downloadModelPack(id: "denoise")
+                        }
+                    } else {
+                        HStack(spacing: 5) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                                .font(.system(size: 11))
+                            Text("AI Denoise Model Installed")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Toggle("Enable AI Denoise", isOn: Binding(
+                    get: { model.isAIDenoise },
+                    set: { model.setAIDenoise($0) }
+                ))
+                .controlSize(.small)
+                .font(.system(size: 11, weight: .medium))
+
+                if model.isAIDenoise {
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        Text("RAW AI Denoise applies at full resolution on Export.")
+                            .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
                 }
+
+                controlRow("ai_denoise_amount")
             }
-            Toggle("Enable AI Denoise", isOn: Binding(
-                get: { model.isAIDenoise },
-                set: { model.setAIDenoise($0) }
-            ))
-            .controlSize(.small)
-            .font(.system(size: 11, weight: .medium))
-            .disabled(!isRAW)
-
-            if model.isAIDenoise && isRAW {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Color.green)
-                        .frame(width: 6, height: 6)
-                    Text("Active on preview")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Zoom 100%") {
-                        model.zoomScale = 2.5
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .help("Zoom in to inspect noise reduction clearly")
-                }
-            }
-
-            controlRow("ai_denoise_amount")
-        }
-    }
-
-    private var aiRepairContent: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Picker("Repair Mode", selection: $model.repairMode) {
-                ForEach(RepairMode.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-
-            if model.repairMode == .aiRemove {
-                AIModelDownloadRow(pack: .lamaRepair)
-                Text("Downloads LaMa (Apache-2.0) on demand for local sub-second object removal on Apple Neural Engine.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("Soft feathered pixel copy — zero download, instant local blend.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Feather").font(.system(size: 10)).foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(Int((model.repairFeather * 100).rounded()))%").font(.system(size: 10, design: .monospaced))
-                    }
-                    Slider(value: $model.repairFeather, in: 0...1).controlSize(.mini)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Opacity").font(.system(size: 10)).foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(Int((model.repairOpacity * 100).rounded()))%").font(.system(size: 10, design: .monospaced))
-                    }
-                    Slider(value: $model.repairOpacity, in: 0.1...1).controlSize(.mini)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("Brush Size").font(.system(size: 10)).foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(Int((model.repairBrushRadius * 1000).rounded())) px").font(.system(size: 10, design: .monospaced))
-                }
-                Slider(value: $model.repairBrushRadius, in: 0.001...0.10).controlSize(.mini)
-            }
-
-            Divider().opacity(0.25)
-
-            AIModelDownloadRow(pack: .superResolution)
         }
     }
 
@@ -1236,7 +1261,9 @@ struct FloatSliderRow: View {
     var body: some View {
         let shown = localVal ?? value
         let pos = DevelopMath.normalizedPosition(value: shown, min: range.lowerBound, max: range.upperBound)
-        let defaultPos = DevelopMath.normalizedPosition(value: defaultValue, min: range.lowerBound, max: range.upperBound)
+        let fillAnchorPos: Float = (range.lowerBound < 0 && range.upperBound > 0)
+            ? DevelopMath.normalizedPosition(value: 0, min: range.lowerBound, max: range.upperBound)
+            : 0
         VStack(spacing: 2) {
             HStack {
                 Text(label)
@@ -1255,7 +1282,7 @@ struct FloatSliderRow: View {
 
             PrecisionSliderTrack(
                 position: pos,
-                defaultPosition: defaultPos,
+                defaultPosition: fillAnchorPos,
                 onDrag: { p, held in
                     let mapped = DevelopMath.valueFromPosition(position: p, min: range.lowerBound, max: range.upperBound)
                     localVal = held ? mapped : nil

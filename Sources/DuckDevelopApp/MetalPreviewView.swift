@@ -2,14 +2,19 @@
 //  MetalPreviewView.swift
 //  DuckDevelop
 //
-//  Hardware-accelerated MTKView preview canvas backed by a single reused MTLTexture.
-//  Eliminates per-frame CGImage / NSImage churn and reduces WindowServer backing-store pressure.
+//  Single fixed-viewport hardware-accelerated MTKView preview canvas.
+//  Composites BOTH the base photo texture and any 1:1 native-pixel zoom region tile
+//  in ONE GPU fragment shader pass, synchronized with Core Animation transactions
+//  (`presentsWithTransaction = true`) so zoom, pan, Repair strokes, Masks, and Crop
+//  overlays are 100% pixel-locked with zero double-layer tearing or jolt.
 //
 
 import AppKit
 import Metal
 import MetalKit
+import QuartzCore
 import SwiftUI
+import simd
 
 struct PreviewPixelBuffer: @unchecked Sendable {
     let width: Int
@@ -18,8 +23,20 @@ struct PreviewPixelBuffer: @unchecked Sendable {
     let revision: UInt64
 }
 
+private struct CanvasUniforms {
+    var imageRect: SIMD4<Float>    // (minX, minY, width, height) in viewport points
+    var regionRect: SIMD4<Float>   // (minX, minY, width, height) in normalized [0, 1] photo UV
+    var viewportSize: SIMD2<Float> // (width, height) in points
+    var hasRegion: Float           // 1.0 if regionTexture is active, else 0.0
+    var _pad: Float = 0
+}
+
 struct MetalPreviewView: NSViewRepresentable {
     let buffer: PreviewPixelBuffer
+    let viewportSize: CGSize
+    let imageRect: CGRect
+    let regionBuffer: PreviewPixelBuffer?
+    let regionNormRect: CGRect?
     let nearestNeighbor: Bool
 
     func makeCoordinator() -> Coordinator {
@@ -27,14 +44,27 @@ struct MetalPreviewView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> MTKView {
-        let view = MTKView()
+        let view = SmoothMetalCanvasView()
         view.device = context.coordinator.device
         view.framebufferOnly = true
-        view.enableSetNeedsDisplay = true
+        view.enableSetNeedsDisplay = false
         view.isPaused = true
         view.colorPixelFormat = .bgra8Unorm
-        view.clearColor = MTLClearColor(red: 0.145, green: 0.145, blue: 0.152, alpha: 1.0)
-        view.layer?.isOpaque = true
+        view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        view.layerContentsRedrawPolicy = .duringViewResize
+        view.layerContentsPlacement = .center
+        view.layer?.isOpaque = false
+        if let metalLayer = view.layer as? CAMetalLayer {
+            metalLayer.presentsWithTransaction = true
+            metalLayer.isOpaque = false
+            metalLayer.contentsGravity = .center
+            metalLayer.actions = [
+                "bounds": NSNull(),
+                "position": NSNull(),
+                "frame": NSNull(),
+                "contents": NSNull(),
+            ]
+        }
         view.delegate = context.coordinator
         return view
     }
@@ -42,12 +72,40 @@ struct MetalPreviewView: NSViewRepresentable {
     func updateNSView(_ nsView: MTKView, context: Context) {
         let coord = context.coordinator
         coord.nearestNeighbor = nearestNeighbor
-        if coord.lastRevision != buffer.revision {
-            coord.upload(buffer: buffer)
-            coord.lastRevision = buffer.revision
-            nsView.setNeedsDisplay(nsView.bounds)
+        coord.viewportSize = viewportSize
+        coord.imageRect = imageRect
+
+        if coord.lastBaseRevision != buffer.revision {
+            coord.uploadBase(buffer: buffer)
+            coord.lastBaseRevision = buffer.revision
+        }
+
+        if let regBuf = regionBuffer, let regRect = regionNormRect,
+           regRect.width > 0.0001, regRect.height > 0.0001 {
+            if coord.lastRegionRevision != regBuf.revision {
+                coord.uploadRegion(buffer: regBuf)
+                coord.lastRegionRevision = regBuf.revision
+            }
+            coord.regionNormRect = regRect
+            coord.hasRegion = true
         } else {
-            nsView.setNeedsDisplay(nsView.bounds)
+            coord.hasRegion = false
+        }
+
+        // Ensure drawableSize matches viewportSize before drawing so the very first frame
+        // is never rendered at a tiny/stale size in the corner.
+        let scale = nsView.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let targetW = max(1, (viewportSize.width * scale).rounded())
+        let targetH = max(1, (viewportSize.height * scale).rounded())
+        if viewportSize.width > 0 && viewportSize.height > 0 &&
+            (abs(nsView.drawableSize.width - targetW) > 0.5 || abs(nsView.drawableSize.height - targetH) > 0.5) {
+            nsView.drawableSize = CGSize(width: targetW, height: targetH)
+        }
+
+        // Draw synchronously inside SwiftUI's Core Animation transaction so
+        // the Metal photo and SwiftUI overlays (Repair, Masks, Crop) move in exact lockstep.
+        if viewportSize.width > 0 && viewportSize.height > 0 {
+            nsView.draw()
         }
     }
 
@@ -57,12 +115,22 @@ struct MetalPreviewView: NSViewRepresentable {
         private var pipeline: MTLRenderPipelineState?
         private var linearSampler: MTLSamplerState?
         private var nearestSampler: MTLSamplerState?
-        private var texture: MTLTexture?
-        private var texWidth = 0
-        private var texHeight = 0
 
-        var lastRevision: UInt64 = .max
+        private var baseTexture: MTLTexture?
+        private var baseTexWidth = 0
+        private var baseTexHeight = 0
+
+        private var regionTexture: MTLTexture?
+        private var regionTexWidth = 0
+        private var regionTexHeight = 0
+
+        var lastBaseRevision: UInt64 = .max
+        var lastRegionRevision: UInt64 = .max
         var nearestNeighbor = false
+        var viewportSize: CGSize = .zero
+        var imageRect: CGRect = .zero
+        var regionNormRect: CGRect = .zero
+        var hasRegion = false
 
         override init() {
             let dev = MTLCreateSystemDefaultDevice()
@@ -78,6 +146,14 @@ struct MetalPreviewView: NSViewRepresentable {
             let source = """
             #include <metal_stdlib>
             using namespace metal;
+
+            struct CanvasUniforms {
+                float4 imageRect;
+                float4 regionRect;
+                float2 viewportSize;
+                float  hasRegion;
+                float  _pad;
+            };
 
             struct VSOut {
                 float4 pos [[position]];
@@ -104,9 +180,26 @@ struct MetalPreviewView: NSViewRepresentable {
             }
 
             fragment float4 duck_fs(VSOut in [[stage_in]],
-                                    texture2d<float> tex [[texture(0)]],
+                                    constant CanvasUniforms &u [[buffer(0)]],
+                                    texture2d<float> baseTex [[texture(0)]],
+                                    texture2d<float> regionTex [[texture(1)]],
                                     sampler samp [[sampler(0)]]) {
-                return tex.sample(samp, in.uv);
+                float2 pt = in.uv * u.viewportSize;
+                float2 photoUV = (pt - u.imageRect.xy) / max(u.imageRect.zw, float2(1.0));
+                if (photoUV.x < 0.0 || photoUV.x > 1.0 || photoUV.y < 0.0 || photoUV.y > 1.0) {
+                    return float4(0.0, 0.0, 0.0, 0.0);
+                }
+                if (u.hasRegion > 0.5) {
+                    float2 rMin = u.regionRect.xy;
+                    float2 rSize = max(u.regionRect.zw, float2(1e-5));
+                    float2 rMax = rMin + rSize;
+                    if (photoUV.x >= rMin.x && photoUV.x <= rMax.x &&
+                        photoUV.y >= rMin.y && photoUV.y <= rMax.y) {
+                        float2 ruv = (photoUV - rMin) / rSize;
+                        return regionTex.sample(samp, ruv);
+                    }
+                }
+                return baseTex.sample(samp, photoUV);
             }
             """
             guard let lib = try? device.makeLibrary(source: source, options: nil),
@@ -134,11 +227,11 @@ struct MetalPreviewView: NSViewRepresentable {
             nearestSampler = device.makeSamplerState(descriptor: near)
         }
 
-        func upload(buffer: PreviewPixelBuffer) {
+        private func upload(buffer: PreviewPixelBuffer, into texture: inout MTLTexture?, width: inout Int, height: inout Int) {
             guard let device, buffer.width > 0, buffer.height > 0,
                   buffer.rgba.count >= buffer.width * buffer.height * 4 else { return }
 
-            if texture == nil || texWidth != buffer.width || texHeight != buffer.height {
+            if texture == nil || width != buffer.width || height != buffer.height {
                 let desc = MTLTextureDescriptor.texture2DDescriptor(
                     pixelFormat: .rgba8Unorm,
                     width: buffer.width,
@@ -147,8 +240,8 @@ struct MetalPreviewView: NSViewRepresentable {
                 )
                 desc.usage = [.shaderRead]
                 texture = device.makeTexture(descriptor: desc)
-                texWidth = buffer.width
-                texHeight = buffer.height
+                width = buffer.width
+                height = buffer.height
             }
 
             guard let tex = texture else { return }
@@ -164,24 +257,79 @@ struct MetalPreviewView: NSViewRepresentable {
             }
         }
 
-        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+        func uploadBase(buffer: PreviewPixelBuffer) {
+            upload(buffer: buffer, into: &baseTexture, width: &baseTexWidth, height: &baseTexHeight)
+        }
+
+        func uploadRegion(buffer: PreviewPixelBuffer) {
+            upload(buffer: buffer, into: &regionTexture, width: &regionTexWidth, height: &regionTexHeight)
+        }
+
+        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+            if view.bounds.width > 0 && view.bounds.height > 0 {
+                view.draw()
+            }
+        }
 
         func draw(in view: MTKView) {
             guard let pipeline,
                   let queue = commandQueue,
-                  let tex = texture,
+                  let baseTex = baseTexture,
+                  view.bounds.width > 0, view.bounds.height > 0,
                   let rpd = view.currentRenderPassDescriptor,
                   let drawable = view.currentDrawable,
                   let cmd = queue.makeCommandBuffer(),
                   let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return }
 
+            // Always use viewportSize when valid so coordinates match SwiftUI's imageRect 1:1
+            let effectiveViewport = (viewportSize.width > 0 && viewportSize.height > 0) ? viewportSize : view.bounds.size
+            let useRegion = hasRegion && regionTexture != nil
+            var uniforms = CanvasUniforms(
+                imageRect: SIMD4<Float>(
+                    Float(imageRect.minX),
+                    Float(imageRect.minY),
+                    Float(imageRect.width),
+                    Float(imageRect.height)
+                ),
+                regionRect: SIMD4<Float>(
+                    Float(regionNormRect.minX),
+                    Float(regionNormRect.minY),
+                    Float(regionNormRect.width),
+                    Float(regionNormRect.height)
+                ),
+                viewportSize: SIMD2<Float>(
+                    Float(max(1, effectiveViewport.width)),
+                    Float(max(1, effectiveViewport.height))
+                ),
+                hasRegion: useRegion ? 1.0 : 0.0
+            )
+
             enc.setRenderPipelineState(pipeline)
-            enc.setFragmentTexture(tex, index: 0)
+            enc.setFragmentBytes(&uniforms, length: MemoryLayout<CanvasUniforms>.stride, index: 0)
+            enc.setFragmentTexture(baseTex, index: 0)
+            enc.setFragmentTexture(useRegion ? regionTexture : baseTex, index: 1)
             enc.setFragmentSamplerState(nearestNeighbor ? nearestSampler : linearSampler, index: 0)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             enc.endEncoding()
-            cmd.present(drawable)
             cmd.commit()
+            cmd.waitUntilScheduled()
+            drawable.present()
+        }
+    }
+}
+
+private final class SmoothMetalCanvasView: MTKView {
+    override func layout() {
+        super.layout()
+        // Keep Metal drawable size strictly matched to live bounds with zero implicit CA stretch
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let targetW = max(1, (bounds.width * scale).rounded())
+        let targetH = max(1, (bounds.height * scale).rounded())
+        if abs(drawableSize.width - targetW) > 0.5 || abs(drawableSize.height - targetH) > 0.5 {
+            drawableSize = CGSize(width: targetW, height: targetH)
+            if bounds.width > 0 && bounds.height > 0 {
+                draw()
+            }
         }
     }
 }

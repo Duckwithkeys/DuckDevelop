@@ -1,0 +1,588 @@
+//! Phase 3 Depth Engine — clean-room original Rust implementation.
+//!
+//! - **Depth Anything V2 Small (ONNX FP16/FP32, Apache-2.0)** relative depth estimation
+//!   with O(N) Fast Guided Filter edge snapping.
+//! - **Depth Range Mask** (`build_depth_range_mask`) for native RAWmakase `BitmapMask`.
+//! - **Lens Blur (Depth of Field)** with golden-angle Vogel disc bokeh, foreground
+//!   occlusion protection, and specular highlight boost.
+//! - **3D Relight** using depth-derived surface normals and a movable 3D point light.
+//! - **Atmospheric Fog** using exponential Beer-Lambert distance haze + height falloff.
+
+use crate::ai_onnx::{ensure_session, session_cache, ProcessedRgbaImage};
+use crate::editor::{EditorError, Kind};
+use crate::smart_masks::{
+    guided_filter_mask, resize_mask_bilinear, resize_rgba_bilinear_nchw, rgba_to_resized_luma,
+    run_single_image_session, MaskBuffer,
+};
+use std::path::Path;
+
+fn err(kind: Kind, msg: impl Into<String>) -> EditorError {
+    EditorError::Library {
+        kind,
+        message: msg.into(),
+    }
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct DepthMapBuffer {
+    pub width: u32,
+    pub height: u32,
+    /// Normalized depth `[0..255]` where `255` = nearest (foreground) and `0` = farthest (background).
+    pub depth: Vec<u8>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct DepthEffectsParams {
+    // Lens Blur (Depth of Field)
+    pub blur_enabled: bool,
+    /// `0.0` (far) .. `1.0` (near)
+    pub focal_depth: f32,
+    /// Depth-of-field band around `focal_depth` that stays sharp (`0.0..0.5`)
+    pub focal_range: f32,
+    /// Maximum bokeh disc radius in pixels at 1000px reference edge (`0.0..32.0`)
+    pub blur_radius: f32,
+    /// Specular highlight bokeh boost (`0.0..1.0`)
+    pub bokeh_boost: f32,
+
+    // 3D Relight
+    pub relight_enabled: bool,
+    /// Normalized 2D light position (`0.0..1.0`)
+    pub light_x: f32,
+    pub light_y: f32,
+    /// Light depth elevation (`0.1..1.5`, higher = closer to camera)
+    pub light_z: f32,
+    /// Light intensity (`-1.0..2.0`)
+    pub relight_intensity: f32,
+    /// Falloff radius (`0.1..1.5`)
+    pub relight_radius: f32,
+    /// Warmth (`-1.0` cool blue .. `+1.0` warm golden)
+    pub relight_warmth: f32,
+    /// Ambient shadow lift (`-0.5..0.5`)
+    pub relight_ambient: f32,
+
+    // Atmospheric Fog
+    pub fog_enabled: bool,
+    /// Fog density (`0.0..1.0`)
+    pub fog_density: f32,
+    /// Distance threshold (`0.0..1.0`) where fog begins (0 = right at camera, 1 = only farthest horizon)
+    pub fog_start: f32,
+    /// Vertical height falloff (`0.0` uniform .. `1.0` hugs lower ground)
+    pub fog_height_falloff: f32,
+    /// Haze tint RGB (`0.0..1.0`)
+    pub fog_tint_r: f32,
+    pub fog_tint_g: f32,
+    pub fog_tint_b: f32,
+}
+
+/// Runs **Depth Anything V2 Small** (`518×518`) on `rgba` and returns an edge-snapped
+/// `[0..255]` depth map (`255 = near`, `0 = far`) at `(width, height)`.
+#[uniffi::export]
+pub fn estimate_depth_map(
+    model_path: String,
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+) -> Result<DepthMapBuffer, EditorError> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return Err(err(Kind::Invalid, "Invalid RGBA input for Depth Anything V2"));
+    }
+
+    let in_size = 518usize;
+    let input = resize_rgba_bilinear_nchw(
+        &rgba,
+        w,
+        h,
+        in_size,
+        in_size,
+        [0.485, 0.456, 0.406],
+        [0.229, 0.224, 0.225],
+    );
+
+    let (shape, raw_out) = {
+        let mut cache = session_cache()
+            .lock()
+            .map_err(|_| err(Kind::Other, "ONNX session cache lock poisoned"))?;
+        let session = ensure_session(&mut cache, Path::new(&model_path))?;
+        run_single_image_session(session, &input, [1, 3, in_size, in_size])?
+    };
+
+    let out_h = shape
+        .get(shape.len().saturating_sub(2))
+        .copied()
+        .unwrap_or(in_size as i64)
+        .max(1) as usize;
+    let out_w = shape.last().copied().unwrap_or(in_size as i64).max(1) as usize;
+    let n = (out_w * out_h).min(raw_out.len());
+    if n == 0 {
+        return Err(err(Kind::Other, "Depth model returned empty output"));
+    }
+
+    // Robust 1st..99th percentile normalization so outliers don't compress depth range
+    let mut sorted: Vec<f32> = raw_out[..n].iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
+        return Err(err(Kind::Other, "Depth model returned non-finite output"));
+    }
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let lo = sorted[(sorted.len() as f32 * 0.01) as usize];
+    let hi = sorted[((sorted.len() - 1) as f32 * 0.99) as usize];
+    let span = (hi - lo).max(1e-5);
+
+    let mut depth_small = vec![0u8; out_w * out_h];
+    for i in 0..n {
+        let v = ((raw_out[i] - lo) / span).clamp(0.0, 1.0);
+        depth_small[i] = (v * 255.0).round() as u8;
+    }
+
+    let resized = resize_mask_bilinear(&depth_small, out_w, out_h, w, h);
+    let guide = rgba_to_resized_luma(&rgba, w, h, w, h);
+    let refined = guided_filter_mask(&resized, &guide, w, h, 6, 1e-3);
+
+    Ok(DepthMapBuffer {
+        width,
+        height,
+        depth: refined,
+    })
+}
+
+/// Builds a smooth `[0..255]` depth-band mask (`far_bound..near_bound`, where `0 = far`, `1 = near`)
+/// ready to register as a native RAWmakase `BitmapMask`.
+#[uniffi::export]
+pub fn build_depth_range_mask(
+    depth: Vec<u8>,
+    width: u32,
+    height: u32,
+    far_bound: f32,
+    near_bound: f32,
+    feather: f32,
+    invert: bool,
+) -> MaskBuffer {
+    let w = width as usize;
+    let h = height as usize;
+    let n = (w * h).min(depth.len());
+    let lo = far_bound.min(near_bound).clamp(0.0, 1.0);
+    let hi = far_bound.max(near_bound).clamp(0.0, 1.0);
+    let f = feather.clamp(0.005, 0.5);
+
+    let mut coverage = vec![0u8; w * h];
+    for i in 0..n {
+        let d = depth[i] as f32 / 255.0;
+        let alpha = if d >= lo && d <= hi {
+            1.0
+        } else if d < lo {
+            let t = ((d - (lo - f)) / f).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        } else {
+            let t = (((hi + f) - d) / f).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let out = if invert { 1.0 - alpha } else { alpha };
+        coverage[i] = (out.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+
+    MaskBuffer {
+        width,
+        height,
+        coverage,
+    }
+}
+
+/// Applies Lens Blur, 3D Relight, and Atmospheric Fog in a single fast pipeline pass.
+/// Automatically resizes `depth` to `(width, height)` so the same cached depth map
+/// powers both live interactive preview and full-resolution export.
+#[uniffi::export]
+pub fn apply_depth_effects(
+    rgba: Vec<u8>,
+    depth: Vec<u8>,
+    width: u32,
+    height: u32,
+    depth_width: u32,
+    depth_height: u32,
+    params: DepthEffectsParams,
+) -> Result<ProcessedRgbaImage, EditorError> {
+    let w = width as usize;
+    let h = height as usize;
+    let dw = depth_width as usize;
+    let dh = depth_height as usize;
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 || dw == 0 || dh == 0 || depth.len() < dw * dh {
+        return Err(err(Kind::Invalid, "Invalid image or depth buffer dimensions"));
+    }
+
+    if !params.blur_enabled && !params.relight_enabled && !params.fog_enabled {
+        return Ok(ProcessedRgbaImage {
+            width,
+            height,
+            rgba,
+        });
+    }
+
+    let depth_full = if dw == w && dh == h {
+        depth[..w * h].to_vec()
+    } else {
+        resize_mask_bilinear(&depth, dw, dh, w, h)
+    };
+
+    let mut work = rgba[..w * h * 4].to_vec();
+
+    // 1. Optical Depth-of-Field Lens Blur (Golden-Angle Vogel Disc Bokeh)
+    if params.blur_enabled && params.blur_radius > 0.25 {
+        work = run_lens_blur(&work, &depth_full, w, h, &params);
+    }
+
+    // 2. 3D Relight (Depth-Derived Surface Normals + Point Light)
+    if params.relight_enabled
+        && (params.relight_intensity.abs() > 0.005 || params.relight_ambient.abs() > 0.005)
+    {
+        apply_3d_relight_in_place(&mut work, &depth_full, w, h, &params);
+    }
+
+    // 3. Atmospheric Fog (Exponential Beer-Lambert Haze + Height Falloff)
+    if params.fog_enabled && params.fog_density > 0.005 {
+        apply_atmospheric_fog_in_place(&mut work, &depth_full, w, h, &params);
+    }
+
+    Ok(ProcessedRgbaImage {
+        width,
+        height,
+        rgba: work,
+    })
+}
+
+fn run_lens_blur(
+    src: &[u8],
+    depth: &[u8],
+    w: usize,
+    h: usize,
+    params: &DepthEffectsParams,
+) -> Vec<u8> {
+    let focal = params.focal_depth.clamp(0.0, 1.0);
+    let band = params.focal_range.clamp(0.02, 0.5);
+    // Scale blur radius proportionally to image resolution (referenced to 1000px long edge)
+    let res_scale = (w.max(h) as f32) / 1000.0;
+    let max_rad = (params.blur_radius.clamp(0.0, 40.0) * res_scale).clamp(1.0, 64.0);
+    let bokeh_boost = params.bokeh_boost.clamp(0.0, 1.0);
+
+    // Precompute 24 golden-angle Vogel spiral offsets on the unit disc
+    const SAMPLES: usize = 24;
+    const GOLDEN_ANGLE: f32 = 2.399_963_2;
+    let mut offsets = [(0.0f32, 0.0f32); SAMPLES];
+    for i in 0..SAMPLES {
+        let r = ((i as f32 + 0.5) / SAMPLES as f32).sqrt();
+        let theta = i as f32 * GOLDEN_ANGLE;
+        offsets[i] = (r * theta.cos(), r * theta.sin());
+    }
+
+    let mut out = vec![255u8; w * h * 4];
+    let wm1 = (w - 1) as f32;
+    let hm1 = (h - 1) as f32;
+
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let idx = row + x;
+            let center_d = depth[idx] as f32 / 255.0;
+            let dist_from_focus = (center_d - focal).abs();
+            let coc = ((dist_from_focus - band) / (1.0 - band).max(0.05)).clamp(0.0, 1.0);
+
+            if coc < 0.015 {
+                let o = idx * 4;
+                out[o..o + 4].copy_from_slice(&src[o..o + 4]);
+                continue;
+            }
+
+            let radius = coc * max_rad;
+            let mut r_acc = 0.0f32;
+            let mut g_acc = 0.0f32;
+            let mut b_acc = 0.0f32;
+            let mut w_acc = 0.0f32;
+
+            // Include center pixel with small anchor weight
+            let c4 = idx * 4;
+            let cr = src[c4] as f32;
+            let cg = src[c4 + 1] as f32;
+            let cb = src[c4 + 2] as f32;
+            r_acc += cr;
+            g_acc += cg;
+            b_acc += cb;
+            w_acc += 1.0;
+
+            for &(ox, oy) in &offsets {
+                let sx = (x as f32 + ox * radius).clamp(0.0, wm1) as usize;
+                let sy = (y as f32 + oy * radius).clamp(0.0, hm1) as usize;
+                let sidx = sy * w + sx;
+                let sample_d = depth[sidx] as f32 / 255.0;
+
+                // Foreground occlusion guard: if sample is much closer & sharper than center, reject bleed
+                let sample_coc = (((sample_d - focal).abs() - band) / (1.0 - band).max(0.05)).clamp(0.0, 1.0);
+                let mut weight = if sample_d > center_d + 0.08 && sample_coc < coc * 0.5 {
+                    0.08
+                } else {
+                    1.0
+                };
+
+                let s4 = sidx * 4;
+                let sr = src[s4] as f32;
+                let sg = src[s4 + 1] as f32;
+                let sb = src[s4 + 2] as f32;
+
+                if bokeh_boost > 0.01 {
+                    let luma = (0.2126 * sr + 0.7152 * sg + 0.0722 * sb) / 255.0;
+                    if luma > 0.72 {
+                        weight *= 1.0 + bokeh_boost * 4.5 * (luma - 0.72);
+                    }
+                }
+
+                r_acc += sr * weight;
+                g_acc += sg * weight;
+                b_acc += sb * weight;
+                w_acc += weight;
+            }
+
+            let inv_w = 1.0 / w_acc.max(1e-5);
+            out[c4] = (r_acc * inv_w).clamp(0.0, 255.0).round() as u8;
+            out[c4 + 1] = (g_acc * inv_w).clamp(0.0, 255.0).round() as u8;
+            out[c4 + 2] = (b_acc * inv_w).clamp(0.0, 255.0).round() as u8;
+            out[c4 + 3] = src[c4 + 3];
+        }
+    }
+
+    out
+}
+
+fn apply_3d_relight_in_place(
+    rgba: &mut [u8],
+    depth: &[u8],
+    w: usize,
+    h: usize,
+    params: &DepthEffectsParams,
+) {
+    let lx = params.light_x.clamp(0.0, 1.0);
+    let ly = params.light_y.clamp(0.0, 1.0);
+    let lz = params.light_z.clamp(0.05, 2.0);
+    let intensity = params.relight_intensity.clamp(-1.0, 2.5);
+    let rad = params.relight_radius.clamp(0.08, 2.0);
+    let rad_sq = rad * rad;
+    let warmth = params.relight_warmth.clamp(-1.0, 1.0);
+    let ambient = params.relight_ambient.clamp(-0.5, 0.5);
+
+    // Warm golden tint for +warmth, cool cyan/blue for -warmth
+    let tint_r = 1.0 + warmth * 0.28;
+    let tint_g = 1.0 + warmth * 0.06;
+    let tint_b = 1.0 - warmth * 0.28;
+
+    let inv_w = 1.0 / (w.max(1) as f32);
+    let inv_h = 1.0 / (h.max(1) as f32);
+    let aspect = (w as f32) / (h.max(1) as f32);
+
+    for y in 0..h {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(h - 1);
+        let py = (y as f32 + 0.5) * inv_h;
+        for x in 0..w {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            let px = (x as f32 + 0.5) * inv_w;
+
+            let idx = y * w + x;
+            let d = depth[idx] as f32 / 255.0;
+
+            // Smooth surface normal from depth finite differences
+            let dx = (depth[y * w + xp] as f32 - depth[y * w + xm] as f32) / 255.0;
+            let dy = (depth[yp * w + x] as f32 - depth[ym * w + x] as f32) / 255.0;
+            let nx = -dx * 2.2;
+            let ny = -dy * 2.2;
+            let nz = 0.45f32;
+            let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-5);
+            let (nx, ny, nz) = (nx / nlen, ny / nlen, nz / nlen);
+
+            // 3D vector from pixel to light source
+            let vx = (lx - px) * aspect;
+            let vy = ly - py;
+            let vz = lz - d;
+            let dist_sq = vx * vx + vy * vy + vz * vz;
+            let dist = dist_sq.sqrt().max(1e-4);
+
+            let ndotl = ((nx * vx + ny * vy + nz * vz) / dist).clamp(0.0, 1.0);
+            let atten = (-dist_sq / (2.0 * rad_sq)).exp();
+            let light_factor = intensity * atten * (0.35 + 0.65 * ndotl);
+
+            let o = idx * 4;
+            let r = rgba[o] as f32 / 255.0;
+            let g = rgba[o + 1] as f32 / 255.0;
+            let b = rgba[o + 2] as f32 / 255.0;
+
+            let gain_r = (1.0 + ambient + light_factor * tint_r).max(0.0);
+            let gain_g = (1.0 + ambient + light_factor * tint_g).max(0.0);
+            let gain_b = (1.0 + ambient + light_factor * tint_b).max(0.0);
+
+            rgba[o] = ((r * gain_r).clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[o + 1] = ((g * gain_g).clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[o + 2] = ((b * gain_b).clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+}
+
+fn apply_atmospheric_fog_in_place(
+    rgba: &mut [u8],
+    depth: &[u8],
+    w: usize,
+    h: usize,
+    params: &DepthEffectsParams,
+) {
+    let density = params.fog_density.clamp(0.0, 1.0);
+    let start = params.fog_start.clamp(0.0, 0.98);
+    let height_falloff = params.fog_height_falloff.clamp(0.0, 1.0);
+    let fr = params.fog_tint_r.clamp(0.0, 1.0);
+    let fg = params.fog_tint_g.clamp(0.0, 1.0);
+    let fb = params.fog_tint_b.clamp(0.0, 1.0);
+    let inv_h = 1.0 / (h.max(1) as f32);
+
+    for y in 0..h {
+        // y_norm = 0 at top of frame (sky), 1 at bottom of frame (ground)
+        let y_norm = (y as f32 + 0.5) * inv_h;
+        let height_weight = 1.0 - height_falloff * (1.0 - y_norm);
+        let row = y * w;
+        for x in 0..w {
+            let idx = row + x;
+            // Distance from camera: 0 = near (foreground), 1 = far (background)
+            let dist = 1.0 - (depth[idx] as f32 / 255.0);
+            let eff_dist = ((dist - start) / (1.0 - start).max(0.02)).clamp(0.0, 1.0);
+            let fog = (1.0 - (-density * 3.2 * eff_dist * height_weight).exp()).clamp(0.0, 0.95);
+            if fog <= 0.001 {
+                continue;
+            }
+            let o = idx * 4;
+            let r = rgba[o] as f32 / 255.0;
+            let g = rgba[o + 1] as f32 / 255.0;
+            let b = rgba[o + 2] as f32 / 255.0;
+            rgba[o] = ((r * (1.0 - fog) + fr * fog).clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[o + 1] = ((g * (1.0 - fog) + fg * fog).clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[o + 2] = ((b * (1.0 - fog) + fb * fog).clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn neutral_params() -> DepthEffectsParams {
+        DepthEffectsParams {
+            blur_enabled: false,
+            focal_depth: 0.8,
+            focal_range: 0.1,
+            blur_radius: 0.0,
+            bokeh_boost: 0.0,
+            relight_enabled: false,
+            light_x: 0.5,
+            light_y: 0.5,
+            light_z: 0.9,
+            relight_intensity: 0.0,
+            relight_radius: 0.5,
+            relight_warmth: 0.0,
+            relight_ambient: 0.0,
+            fog_enabled: false,
+            fog_density: 0.0,
+            fog_start: 0.1,
+            fog_height_falloff: 0.0,
+            fog_tint_r: 0.88,
+            fog_tint_g: 0.91,
+            fog_tint_b: 0.96,
+        }
+    }
+
+    #[test]
+    fn depth_range_mask_selects_band_and_inverts() {
+        let w = 10u32;
+        let h = 1u32;
+        let depth: Vec<u8> = (0..10).map(|i| (i * 28).min(255) as u8).collect();
+        let mask = build_depth_range_mask(depth.clone(), w, h, 0.4, 0.8, 0.05, false);
+        assert!(mask.coverage[0] < 10);
+        assert!(mask.coverage[5] > 240);
+        assert!(mask.coverage[9] < 20);
+
+        let inv = build_depth_range_mask(depth, w, h, 0.4, 0.8, 0.05, true);
+        assert!(inv.coverage[0] > 240);
+        assert!(inv.coverage[5] < 15);
+    }
+
+    #[test]
+    fn lens_blur_preserves_focal_plane_and_blurs_background() {
+        let w = 40u32;
+        let h = 20u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let mut depth = vec![0u8; (w * h) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let idx = y * w as usize + x;
+                // Checkerboard texture
+                let v = if (x + y) % 2 == 0 { 240u8 } else { 20u8 };
+                rgba[idx * 4] = v;
+                rgba[idx * 4 + 1] = v;
+                rgba[idx * 4 + 2] = v;
+                rgba[idx * 4 + 3] = 255;
+                // Left half is near (in focus), right half is far (out of focus)
+                depth[idx] = if x < 20 { 220 } else { 20 };
+            }
+        }
+        let mut p = neutral_params();
+        p.blur_enabled = true;
+        p.focal_depth = 220.0 / 255.0;
+        p.focal_range = 0.1;
+        p.blur_radius = 12.0;
+        let out = apply_depth_effects(rgba.clone(), depth, w, h, w, h, p).unwrap();
+        // In-focus pixel on left stays sharp
+        assert_eq!(out.rgba[(10 * 40 + 5) * 4], rgba[(10 * 40 + 5) * 4]);
+        // Out-of-focus checkerboard on right averages toward mid-grey
+        let bg_px = out.rgba[(10 * 40 + 32) * 4];
+        assert!(bg_px > 70 && bg_px < 190, "expected blurred mid-grey, got {bg_px}");
+    }
+
+    #[test]
+    fn relight_brightens_surface_under_light() {
+        let w = 20u32;
+        let h = 20u32;
+        let mut rgba = vec![100u8; (w * h * 4) as usize];
+        for i in 0..(w * h) as usize {
+            rgba[i * 4 + 3] = 255;
+        }
+        let depth = vec![180u8; (w * h) as usize];
+        let mut p = neutral_params();
+        p.relight_enabled = true;
+        p.light_x = 0.5;
+        p.light_y = 0.5;
+        p.light_z = 0.9;
+        p.relight_intensity = 1.0;
+        p.relight_radius = 0.4;
+        let out = apply_depth_effects(rgba, depth, w, h, w, h, p).unwrap();
+        let center_r = out.rgba[(10 * 20 + 10) * 4];
+        let corner_r = out.rgba[0];
+        assert!(center_r > corner_r + 20, "center={center_r}, corner={corner_r}");
+    }
+
+    #[test]
+    fn atmospheric_fog_increases_haze_with_distance() {
+        let w = 20u32;
+        let h = 10u32;
+        let mut rgba = vec![30u8; (w * h * 4) as usize];
+        let mut depth = vec![0u8; (w * h) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let idx = y * w as usize + x;
+                rgba[idx * 4 + 3] = 255;
+                // Left is near (255), right is far (0)
+                depth[idx] = if x < 10 { 250 } else { 5 };
+            }
+        }
+        let mut p = neutral_params();
+        p.fog_enabled = true;
+        p.fog_density = 0.8;
+        p.fog_start = 0.1;
+        let out = apply_depth_effects(rgba, depth, w, h, w, h, p).unwrap();
+        let near_px = out.rgba[(5 * 20 + 3) * 4];
+        let far_px = out.rgba[(5 * 20 + 16) * 4];
+        assert!(near_px < 45, "near should stay clear, got {near_px}");
+        assert!(far_px > 160, "far should be heavily fogged, got {far_px}");
+    }
+}

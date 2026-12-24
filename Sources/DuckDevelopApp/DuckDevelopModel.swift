@@ -23,6 +23,7 @@ enum DevelopInspectorTab: String, CaseIterable, Identifiable {
     case edits = "Edits"
     case crop = "Crop"
     case masks = "Masks"
+    case depth = "Depth"
     case repair = "Repair"
     case history = "History"
 
@@ -33,6 +34,7 @@ enum DevelopInspectorTab: String, CaseIterable, Identifiable {
         case .edits: return "slider.horizontal.3"
         case .crop: return "crop"
         case .masks: return "circle.lefthalf.filled"
+        case .depth: return "square.3.layers.3d.top.filled"
         case .repair: return "bandage"
         case .history: return "clock.arrow.circlepath"
         }
@@ -96,6 +98,7 @@ enum CropOverlayType: String, CaseIterable, Identifiable {
 
 enum ExportFormat: String, CaseIterable, Identifiable {
     case jpeg = "JPEG"
+    case heif = "HEIF (.heic)"
     case tiff = "TIFF (16-bit)"
     case jxl = "JPEG XL"
 
@@ -103,6 +106,7 @@ enum ExportFormat: String, CaseIterable, Identifiable {
     var fileExtension: String {
         switch self {
         case .jpeg: return "jpg"
+        case .heif: return "heic"
         case .tiff: return "tif"
         case .jxl: return "jxl"
         }
@@ -119,6 +123,13 @@ struct HistoryEntry: Identifiable, Sendable {
     let id = UUID()
     let title: String
     let timestamp: Date
+    let fxSnapshot: DevelopFXSidecar?
+
+    init(title: String, timestamp: Date, fxSnapshot: DevelopFXSidecar? = nil) {
+        self.title = title
+        self.timestamp = timestamp
+        self.fxSnapshot = fxSnapshot
+    }
 }
 
 // MARK: - RAW + JPEG Pairing
@@ -329,6 +340,694 @@ final class DuckDevelopModel: ObservableObject {
     @Published var exportQuality: Double = 92
     @Published var exportSuperRes: SuperResolutionMode = .off
     @Published var exportDeband: DebandLevel = .off
+
+    // MARK: - Phase 1 Post-Stage FX (.cube LUT, JPEG/HEIF AI Denoise, Shake Reduction)
+    @Published var activeCubeLUT: ParsedCubeLUT? = nil
+    @Published var activeCubeLUTPath: String? = nil
+    @Published var cubeLUTIntensity: Float = 1.0
+
+    @Published var jpegDenoiseEnabled: Bool = false
+    @Published var jpegDenoiseStrength: Float = 0.75
+    @Published var isRunningJPEGDenoise: Bool = false
+
+    // Phase 3: Depth Engine (Depth Anything V2 -> Depth Mask, Lens Blur, 3D Relight, Atmospheric Fog)
+    @Published var depthFX: DepthEffectsFX = DepthEffectsFX()
+    @Published var cachedDepthMap: DepthMapBuffer? = nil
+    @Published var isEstimatingDepth: Bool = false
+    @Published var isDepthFocusPickerActive: Bool = false
+    @Published var isDepthRangePreviewActive: Bool = false
+    @Published var depthRangePreviewImage: NSImage? = nil
+    @Published var depthRangeFarBound: Float = 0.0
+    @Published var depthRangeNearBound: Float = 0.55
+    @Published var depthRangeFeather: Float = 0.12
+    @Published var depthRangeInvert: Bool = false
+    private var cachedDepthEffectsCG: CGImage? = nil
+    private var depthEffectsTask: Task<Void, Never>? = nil
+    private var cachedMaskSpaceDepthMap: DepthMapBuffer? = nil
+
+    // Phase 4: Guided Perspective (#8), Skin Retouch (#9), Licenses
+    @Published var isGuidedPerspectiveActive: Bool = false
+    @Published var perspectiveGuides: [PerspectiveGuideLine] = []
+
+    @Published var isSkinRetouchActive: Bool = false
+    @Published var showSkinRetouchMask: Bool = false
+    @Published var isComparingSkinRetouch: Bool = false
+    @Published var skinBrushRadius: Float = 0.04
+    @Published var skinStrength: Float = 0.65
+    @Published var skinTexturePreserve: Float = 0.50
+    @Published var skinRetouchStrokes: [SkinRetouchStrokeFX] = []
+
+    @Published var showLicensesSheet: Bool = false
+    private var cachedRetouchFXCG: CGImage? = nil
+    private var retouchFXTask: Task<Void, Never>? = nil
+
+    private var baseRenderedCG: CGImage? = nil
+    private var cachedJPEGDenoisedCG: CGImage? = nil
+    private var fxTask: Task<Void, Never>? = nil
+
+    var currentFXSidecar: DevelopFXSidecar {
+        DevelopFXSidecar(
+            lutPath: activeCubeLUTPath,
+            lutIntensity: cubeLUTIntensity,
+            jpegDenoiseEnabled: jpegDenoiseEnabled,
+            jpegDenoiseStrength: jpegDenoiseStrength,
+            depthEffects: depthFX.isActive ? depthFX : nil,
+            skinRetouchStrokes: skinRetouchStrokes.isEmpty ? nil : skinRetouchStrokes
+        )
+    }
+
+    func saveFXSidecar() {
+        guard let url = pairedSource?.activeURL else { return }
+        try? currentFXSidecar.save(for: url)
+    }
+
+    func loadFXSidecar(for source: PairedPhotoSource) {
+        fxTask?.cancel()
+        fxTask = nil
+        depthEffectsTask?.cancel()
+        depthEffectsTask = nil
+        retouchFXTask?.cancel()
+        retouchFXTask = nil
+        cachedJPEGDenoisedCG = nil
+        cachedDepthMap = nil
+        cachedMaskSpaceDepthMap = nil
+        cachedDepthEffectsCG = nil
+        cachedRetouchFXCG = nil
+        isRunningJPEGDenoise = false
+        isEstimatingDepth = false
+        isDepthFocusPickerActive = false
+        isDepthRangePreviewActive = false
+        depthRangePreviewImage = nil
+        isGuidedPerspectiveActive = false
+        perspectiveGuides = []
+        isSkinRetouchActive = false
+        showSkinRetouchMask = false
+        isComparingSkinRetouch = false
+
+        if let url = source.activeURL, let fx = DevelopFXSidecar.load(for: url) {
+            activeCubeLUTPath = fx.lutPath
+            cubeLUTIntensity = fx.lutIntensity
+            if let path = fx.lutPath, FileManager.default.fileExists(atPath: path) {
+                activeCubeLUT = try? CubeLUTParser.parse(url: URL(fileURLWithPath: path))
+            } else {
+                activeCubeLUT = nil
+            }
+            jpegDenoiseEnabled = fx.jpegDenoiseEnabled
+            jpegDenoiseStrength = fx.jpegDenoiseStrength
+            depthFX = fx.depthEffects ?? DepthEffectsFX()
+            skinRetouchStrokes = fx.skinRetouchStrokes ?? []
+            if let last = skinRetouchStrokes.last {
+                skinStrength = last.strength
+                skinTexturePreserve = last.texturePreserve
+            }
+        } else {
+            activeCubeLUT = nil
+            activeCubeLUTPath = nil
+            cubeLUTIntensity = 1.0
+            jpegDenoiseEnabled = false
+            jpegDenoiseStrength = 0.75
+            depthFX = DepthEffectsFX()
+            skinRetouchStrokes = []
+        }
+    }
+
+    // MARK: - Phase 3 Depth Engine Actions
+
+    private func makeRustDepthParams(_ fx: DepthEffectsFX) -> DepthEffectsParams {
+        DepthEffectsParams(
+            blurEnabled: fx.blurEnabled,
+            focalDepth: fx.focalDepth,
+            focalRange: fx.focalRange,
+            blurRadius: fx.blurRadius,
+            bokehBoost: fx.bokehBoost,
+            relightEnabled: fx.relightEnabled,
+            lightX: fx.lightX,
+            lightY: fx.lightY,
+            lightZ: fx.lightZ,
+            relightIntensity: fx.relightIntensity,
+            relightRadius: fx.relightRadius,
+            relightWarmth: fx.relightWarmth,
+            relightAmbient: fx.relightAmbient,
+            fogEnabled: fx.fogEnabled,
+            fogDensity: fx.fogDensity,
+            fogStart: fx.fogStart,
+            fogHeightFalloff: fx.fogHeightFalloff,
+            fogTintR: fx.fogTintR,
+            fogTintG: fx.fogTintG,
+            fogTintB: fx.fogTintB
+        )
+    }
+
+    func updateDepthFX(_ mutate: (inout DepthEffectsFX) -> Void, held: Bool = false) {
+        mutate(&depthFX)
+        if !depthFX.isActive {
+            depthEffectsTask?.cancel()
+            cachedDepthEffectsCG = nil
+            isDepthFocusPickerActive = false
+            recompositePreviewFX()
+            if !held { saveFXSidecar() }
+            return
+        }
+        guard AIModelPack.depthAnythingV2.onnxModelURL != nil else {
+            statusBanner = "Download Depth Anything V2 first to use Depth effects."
+            return
+        }
+        scheduleDepthEffectsRender(held: held)
+        if !held {
+            saveFXSidecar()
+        }
+    }
+
+    func resetDepthFX() {
+        depthEffectsTask?.cancel()
+        depthFX = DepthEffectsFX()
+        cachedDepthEffectsCG = nil
+        isDepthFocusPickerActive = false
+        recompositePreviewFX()
+        saveFXSidecar()
+        recordHistory("Reset Depth Effects")
+    }
+
+    func pickDepthFocusAtNormalizedPoint(_ nx: CGFloat, _ ny: CGFloat) {
+        isDepthFocusPickerActive = false
+        guard let map = cachedDepthMap, map.width > 0, map.height > 0 else { return }
+        let px = min(Int(map.width) - 1, max(0, Int((nx * CGFloat(map.width)).rounded(.down))))
+        let py = min(Int(map.height) - 1, max(0, Int((ny * CGFloat(map.height)).rounded(.down))))
+        let idx = py * Int(map.width) + px
+        guard idx < map.depth.count else { return }
+        let sampled = Float(map.depth[idx]) / 255.0
+        updateDepthFX({ fx in
+            fx.blurEnabled = true
+            fx.focalDepth = sampled
+        }, held: false)
+        statusBanner = "Focus depth set to \(Int((sampled * 100).rounded()))%"
+    }
+
+    func scheduleDepthEffectsRender(held: Bool) {
+        guard depthFX.isActive,
+              let base = baseRenderedCG,
+              let modelURL = AIModelPack.depthAnythingV2.onnxModelURL else { return }
+        let fxSnapshot = depthFX
+        let rustParams = makeRustDepthParams(fxSnapshot)
+        let existingDepth = cachedDepthMap
+        let baseW = UInt32(base.width)
+        let baseH = UInt32(base.height)
+
+        depthEffectsTask?.cancel()
+        if existingDepth == nil {
+            isEstimatingDepth = true
+            statusBanner = "Estimating 3D depth map (Depth Anything V2)…"
+        }
+
+        depthEffectsTask = Task.detached(priority: .userInitiated) {
+            if held {
+                // Lightweight 35ms debounce while dragging sliders
+                try? await Task.sleep(nanoseconds: 35_000_000)
+                if Task.isCancelled { return }
+            }
+            guard let rgba = OnnxImageHelpers.extractRGBA(from: base) else { return }
+            do {
+                let depthMap: DepthMapBuffer
+                if let existingDepth {
+                    depthMap = existingDepth
+                } else {
+                    depthMap = try estimateDepthMap(
+                        modelPath: modelURL.path,
+                        rgba: rgba,
+                        width: baseW,
+                        height: baseH
+                    )
+                }
+                if Task.isCancelled { return }
+                let processed = try applyDepthEffects(
+                    rgba: rgba,
+                    depth: depthMap.depth,
+                    width: baseW,
+                    height: baseH,
+                    depthWidth: depthMap.width,
+                    depthHeight: depthMap.height,
+                    params: rustParams
+                )
+                if Task.isCancelled { return }
+                let outCG = OnnxImageHelpers.makeCGImage(
+                    rgba: processed.rgba,
+                    width: Int(processed.width),
+                    height: Int(processed.height)
+                )
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isEstimatingDepth = false
+                    self.cachedDepthMap = depthMap
+                    self.cachedDepthEffectsCG = outCG
+                    if existingDepth == nil {
+                        self.statusBanner = "3D depth map ready"
+                    }
+                    self.recompositePreviewFX()
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.isEstimatingDepth = false
+                    self?.statusBanner = "Depth engine failed: \(Self.friendlyMessage(error))"
+                }
+            }
+        }
+    }
+
+    func beginDepthRangePreview() {
+        guard let editor, let key = currentKey,
+              let modelURL = AIModelPack.depthAnythingV2.onnxModelURL else {
+            return
+        }
+        isDepthRangePreviewActive = true
+        if cachedMaskSpaceDepthMap != nil {
+            updateDepthRangePreview()
+            return
+        }
+        isEstimatingDepth = true
+        statusBanner = "Estimating 3D depth map for live preview…"
+        Task.detached(priority: .userInitiated) {
+            do {
+                let frame = try editor.renderMaskSourceFrame(key: key)
+                let depthMap = try estimateDepthMap(
+                    modelPath: modelURL.path,
+                    rgba: frame.rgba,
+                    width: frame.width,
+                    height: frame.height
+                )
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isEstimatingDepth = false
+                    self.cachedMaskSpaceDepthMap = depthMap
+                    self.statusBanner = "Adjust Far/Near sliders or click photo to center depth band"
+                    if self.isDepthRangePreviewActive {
+                        self.updateDepthRangePreview()
+                    }
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.isEstimatingDepth = false
+                    self?.isDepthRangePreviewActive = false
+                    self?.statusBanner = "Depth preview failed: \(Self.friendlyMessage(error))"
+                }
+            }
+        }
+    }
+
+    func updateDepthRangePreview() {
+        guard isDepthRangePreviewActive, let depthMap = cachedMaskSpaceDepthMap,
+              let editor, let key = currentKey else { return }
+        let mask = buildDepthRangeMask(
+            depth: depthMap.depth,
+            width: depthMap.width,
+            height: depthMap.height,
+            farBound: depthRangeFarBound,
+            nearBound: depthRangeNearBound,
+            feather: depthRangeFeather,
+            invert: depthRangeInvert
+        )
+        if let warped = try? editor.warpMaskPreview(
+            key: key,
+            width: mask.width,
+            height: mask.height,
+            coverage: mask.coverage,
+            maxEdge: 640
+        ) {
+            depthRangePreviewImage = Self.makeRubyMaskOverlay(
+                coverage: warped.alpha,
+                width: Int(warped.width),
+                height: Int(warped.height)
+            )
+        } else {
+            depthRangePreviewImage = Self.makeRubyMaskOverlay(
+                coverage: mask.coverage,
+                width: Int(mask.width),
+                height: Int(mask.height)
+            )
+        }
+    }
+
+    func pickDepthRangeCenterAt(viewU: CGFloat, viewV: CGFloat) {
+        guard isDepthRangePreviewActive, let depthMap = cachedMaskSpaceDepthMap,
+              depthMap.width > 0, depthMap.height > 0 else { return }
+        let imgPt = maskViewToImage(u: Float(viewU), v: Float(viewV))
+        let px = min(Int(depthMap.width) - 1, max(0, Int((imgPt.x * Float(depthMap.width)).rounded(.down))))
+        let py = min(Int(depthMap.height) - 1, max(0, Int((imgPt.y * Float(depthMap.height)).rounded(.down))))
+        let idx = py * Int(depthMap.width) + px
+        guard idx < depthMap.depth.count else { return }
+        let center = Float(depthMap.depth[idx]) / 255.0
+        let halfSpan = max(0.08, (depthRangeNearBound - depthRangeFarBound) * 0.5)
+        depthRangeFarBound = max(0.0, center - halfSpan)
+        depthRangeNearBound = min(1.0, center + halfSpan)
+        updateDepthRangePreview()
+    }
+
+    func endDepthRangePreview() {
+        isDepthRangePreviewActive = false
+        depthRangePreviewImage = nil
+    }
+
+    func createDepthRangeMask(
+        farBound: Float,
+        nearBound: Float,
+        feather: Float,
+        invert: Bool = false,
+        addToMask: UInt32? = nil,
+        op: String = "Add"
+    ) {
+        guard let editor, let key = currentKey,
+              let modelURL = AIModelPack.depthAnythingV2.onnxModelURL else {
+            statusBanner = "Download Depth Anything V2 first to use Depth Range Mask."
+            return
+        }
+        isGeneratingAIMask = true
+        let cachedMaskDepth = cachedMaskSpaceDepthMap
+        statusBanner = cachedMaskDepth == nil ? "Estimating depth for Depth Range mask…" : "Building Depth Range mask…"
+        Task.detached(priority: .userInitiated) {
+            do {
+                let depthMap: DepthMapBuffer
+                if let cachedMaskDepth {
+                    depthMap = cachedMaskDepth
+                } else {
+                    let frame = try editor.renderMaskSourceFrame(key: key)
+                    depthMap = try estimateDepthMap(
+                        modelPath: modelURL.path,
+                        rgba: frame.rgba,
+                        width: frame.width,
+                        height: frame.height
+                    )
+                }
+                let mask = buildDepthRangeMask(
+                    depth: depthMap.depth,
+                    width: depthMap.width,
+                    height: depthMap.height,
+                    farBound: farBound,
+                    nearBound: nearBound,
+                    feather: feather,
+                    invert: invert
+                )
+                let ext = try editor.addCustomBitmapMask(
+                    key: key,
+                    name: "Depth Range",
+                    maskIndex: addToMask,
+                    op: op,
+                    width: mask.width,
+                    height: mask.height,
+                    coverage: mask.coverage
+                )
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isGeneratingAIMask = false
+                    self.cachedMaskSpaceDepthMap = depthMap
+                    self.extended = ext
+                    let mIdx = addToMask ?? (ext.masks.last?.index ?? 0)
+                    let cIdx = ext.masks.first(where: { $0.index == mIdx })?.components.last?.index ?? 0
+                    let ck = MaskComponentKey(maskIndex: mIdx, compIndex: cIdx)
+                    self.baseBitmapByComponent[ck] = mask
+                    self.refineParamsByComponent[ck] = (expand: 0, feather: 0, guided: true)
+                    self.selectedMaskIndex = mIdx
+                    self.selectedMaskComponentIndex = cIdx
+                    self.syncRefineSlidersForSelection()
+                    self.showMaskOverlay = true
+                    self.refreshHistoryAndState(label: addToMask != nil ? "\(op) Depth Range" : "Depth Range Mask")
+                    self.statusBanner = "Depth Range mask created"
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.isGeneratingAIMask = false
+                    self?.statusBanner = "Depth mask failed: \(Self.friendlyMessage(error))"
+                }
+            }
+        }
+    }
+
+    func importCubeLUT() {
+        let panel = NSOpenPanel()
+        panel.message = "Select a .cube 3D LUT file"
+        panel.allowedContentTypes = [UTType(filenameExtension: "cube") ?? .data]
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let parsed = try CubeLUTParser.parse(url: url)
+            activeCubeLUT = parsed
+            activeCubeLUTPath = url.path
+            if cubeLUTIntensity <= 0.01 { cubeLUTIntensity = 1.0 }
+            saveFXSidecar()
+            recompositePreviewFX()
+            recordHistory("Applied LUT: \(parsed.title)")
+            statusBanner = "Loaded 3D LUT “\(parsed.title)” (\(parsed.dimension)³)"
+        } catch {
+            statusBanner = "LUT error: \(error.localizedDescription)"
+        }
+    }
+
+    func clearCubeLUT() {
+        activeCubeLUT = nil
+        activeCubeLUTPath = nil
+        saveFXSidecar()
+        recompositePreviewFX()
+        recordHistory("Cleared 3D LUT")
+    }
+
+    func setCubeLUTIntensity(_ value: Float, held: Bool) {
+        cubeLUTIntensity = min(1, max(0, value))
+        recompositePreviewFX()
+        if !held {
+            saveFXSidecar()
+        }
+    }
+
+    func cancelOnnxPostProcessing() {
+        cancelOnnxJob()
+        fxTask?.cancel()
+        fxTask = nil
+        isRunningJPEGDenoise = false
+        statusBanner = "AI processing cancelled"
+    }
+
+    func scheduleJPEGDenoiseRender(debounceMs: UInt64 = 0, recordHistoryOnComplete: Bool = false) {
+        let isRAW = (pairedSource?.active == .raw && pairedSource?.rawURL != nil)
+        guard !isRAW, jpegDenoiseEnabled, AIModelManager.shared.isInstalled(.jpegDenoise) else { return }
+        guard let base = baseRenderedCG ?? previewImage?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        fxTask?.cancel()
+        if debounceMs == 0 {
+            isRunningJPEGDenoise = true
+            statusBanner = "Running NIND AI Denoise (JPEG/HEIF)…"
+        }
+        fxTask = Task { @MainActor [weak self] in
+            if debounceMs > 0 {
+                try? await Task.sleep(nanoseconds: debounceMs * 1_000_000)
+                guard !Task.isCancelled, let self, self.jpegDenoiseEnabled else { return }
+                self.isRunningJPEGDenoise = true
+            }
+            do {
+                let denoised = try await JPEGDenoiseService.denoise(image: base, strength: 1.0)
+                guard !Task.isCancelled, let self else { return }
+                self.cachedJPEGDenoisedCG = denoised
+                self.isRunningJPEGDenoise = false
+                self.regionImage = nil
+                self.regionBuffer = nil
+                self.regionRectNormalized = nil
+                self.recompositePreviewFX()
+                if recordHistoryOnComplete {
+                    self.recordHistory("JPEG/HEIF AI Denoise")
+                    self.statusBanner = "NIND AI Denoise applied"
+                }
+            } catch {
+                guard let self else { return }
+                self.isRunningJPEGDenoise = false
+                if recordHistoryOnComplete {
+                    self.jpegDenoiseEnabled = false
+                    self.statusBanner = "AI Denoise failed: \(Self.friendlyMessage(error))"
+                }
+            }
+        }
+    }
+
+    func toggleJPEGDenoise(_ enabled: Bool) {
+        let isRAW = (pairedSource?.active == .raw && pairedSource?.rawURL != nil)
+        guard !isRAW else { return }
+        jpegDenoiseEnabled = enabled
+        saveFXSidecar()
+        if !enabled {
+            fxTask?.cancel()
+            isRunningJPEGDenoise = false
+            cachedJPEGDenoisedCG = nil
+            recompositePreviewFX()
+            return
+        }
+        scheduleJPEGDenoiseRender(debounceMs: 0, recordHistoryOnComplete: true)
+    }
+
+    var hasActivePostStageFX: Bool {
+        let isRAW = (pairedSource?.active == .raw && pairedSource?.rawURL != nil)
+        let hasDenoise = !isRAW && jpegDenoiseEnabled && jpegDenoiseStrength > 0.001
+        let hasRetouch = !skinRetouchStrokes.isEmpty
+        let hasDepth = depthFX.isActive
+        let hasLUT = activeCubeLUT != nil && cubeLUTIntensity > 0.001
+        return hasDenoise || hasRetouch || hasDepth || hasLUT
+    }
+
+    func setJPEGDenoiseStrength(_ value: Float, held: Bool) {
+        jpegDenoiseStrength = min(1, max(0, value))
+        recompositePreviewFX()
+        if !held { saveFXSidecar() }
+    }
+
+    /// Re-applies live post-stage effects (cached JPEG/HEIF Denoise,
+    /// Depth Studio, and GPU `.cube` 3D LUT) on top of `baseRenderedCG`
+    /// without re-demosaicing the RAW.
+    // MARK: - Phase 4 Guided Perspective, Liquify & Skin Retouch
+
+    func applyGuidedPerspective() {
+        let aspect: Float = {
+            if let info = photoInfo, info.height > 0 {
+                return Float(info.width) / Float(info.height)
+            }
+            return 1.5
+        }()
+        guard let sol = GuidedPerspectiveSolver.solve(guides: perspectiveGuides, aspectRatio: aspect) else {
+            statusBanner = "Draw at least 2 vertical or horizontal guide lines first."
+            return
+        }
+        setControl(id: "transform_vertical", value: sol.vertical, held: true)
+        setControl(id: "transform_horizontal", value: sol.horizontal, held: true)
+        setControl(id: "transform_rotate", value: sol.rotate, held: true)
+        setControl(id: "transform_scale", value: sol.scale, held: false)
+        isGuidedPerspectiveActive = false
+        perspectiveGuides = []
+        recordHistory("Guided Perspective (Upright)")
+        statusBanner = "Applied Guided Perspective"
+    }
+
+    func resetPerspectiveTransform() {
+        perspectiveGuides = []
+        isGuidedPerspectiveActive = false
+        resetControl(id: "transform_vertical")
+        resetControl(id: "transform_horizontal")
+        resetControl(id: "transform_rotate")
+        resetControl(id: "transform_scale")
+        recordHistory("Reset Perspective")
+    }
+
+    func addSkinRetouchStroke(pointsXY: [Float]) {
+        guard pointsXY.count >= 2 else { return }
+        skinRetouchStrokes.append(SkinRetouchStrokeFX(
+            radius: skinBrushRadius,
+            strength: skinStrength,
+            texturePreserve: skinTexturePreserve,
+            pointsXY: pointsXY
+        ))
+        scheduleRetouchFXRender()
+        saveFXSidecar()
+        recordHistory("Skin Retouch")
+    }
+
+    func updateSkinRetouchSettings(held: Bool) {
+        guard !skinRetouchStrokes.isEmpty else { return }
+        for i in skinRetouchStrokes.indices {
+            skinRetouchStrokes[i].strength = skinStrength
+            skinRetouchStrokes[i].texturePreserve = skinTexturePreserve
+        }
+        scheduleRetouchFXRender()
+        if !held {
+            saveFXSidecar()
+            recordHistory("Skin Retouch Adjust")
+        }
+    }
+
+    func undoSkinRetouchStroke() {
+        guard !skinRetouchStrokes.isEmpty else { return }
+        skinRetouchStrokes.removeLast()
+        scheduleRetouchFXRender()
+        saveFXSidecar()
+        recordHistory("Undo Skin Retouch")
+    }
+
+    func clearSkinRetouchStrokes() {
+        guard !skinRetouchStrokes.isEmpty else { return }
+        skinRetouchStrokes.removeAll()
+        showSkinRetouchMask = false
+        isComparingSkinRetouch = false
+        scheduleRetouchFXRender()
+        saveFXSidecar()
+        recordHistory("Clear Skin Retouch")
+    }
+
+    func scheduleRetouchFXRender() {
+        retouchFXTask?.cancel()
+        guard !skinRetouchStrokes.isEmpty else {
+            cachedRetouchFXCG = nil
+            recompositePreviewFX()
+            return
+        }
+        guard let base = baseRenderedCG else { return }
+        let skin = skinRetouchStrokes.map {
+            SkinRetouchStrokeFfi(radius: $0.radius, strength: $0.strength, texturePreserve: $0.texturePreserve, pointsXy: $0.pointsXY)
+        }
+        let bw = UInt32(base.width)
+        let bh = UInt32(base.height)
+
+        retouchFXTask = Task.detached(priority: .userInitiated) {
+            guard let rgba = OnnxImageHelpers.extractRGBA(from: base) else { return }
+            do {
+                let res = try applySkinRetouchStrokes(rgba: rgba, width: bw, height: bh, strokes: skin)
+                if Task.isCancelled { return }
+                let outCG = OnnxImageHelpers.makeCGImage(rgba: res.rgba, width: Int(bw), height: Int(bh))
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.cachedRetouchFXCG = outCG
+                    self.recompositePreviewFX()
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.statusBanner = "Retouch error: \(Self.friendlyMessage(error))"
+                }
+            }
+        }
+    }
+
+    func recompositePreviewFX() {
+        guard let base = baseRenderedCG else { return }
+        let isRAW = (pairedSource?.active == .raw && pairedSource?.rawURL != nil)
+        let hasDenoise = !isRAW && jpegDenoiseEnabled && cachedJPEGDenoisedCG != nil && jpegDenoiseStrength > 0.001
+        let hasRetouch = !skinRetouchStrokes.isEmpty && !isComparingSkinRetouch && cachedRetouchFXCG != nil
+        let hasDepth = depthFX.isActive && cachedDepthEffectsCG != nil
+        let hasLUT = activeCubeLUT != nil && cubeLUTIntensity > 0.001
+
+        guard hasDenoise || hasRetouch || hasDepth || hasLUT else {
+            previewImage = NSImage(cgImage: base, size: NSSize(width: base.width, height: base.height))
+            if let rgba = latestFrameRGBA, latestFrameWidth > 0, latestFrameHeight > 0 {
+                previewBuffer = PreviewPixelBuffer(
+                    width: Int(latestFrameWidth),
+                    height: Int(latestFrameHeight),
+                    rgba: rgba,
+                    revision: shownRevision &+ 1
+                )
+                shownRevision &+= 1
+            } else {
+                previewBuffer = nil
+            }
+            return
+        }
+
+        var current = base
+        if hasRetouch, let retCG = cachedRetouchFXCG {
+            current = retCG
+        }
+        if hasDenoise, let denoised = cachedJPEGDenoisedCG {
+            current = OnnxImageHelpers.blend(original: current, processed: denoised, strength: jpegDenoiseStrength)
+        }
+        if hasDepth, let depthCG = cachedDepthEffectsCG {
+            current = depthCG
+        }
+        if let lut = activeCubeLUT, cubeLUTIntensity > 0.001 {
+            current = CubeLUTFilter.apply(to: current, lut: lut, intensity: cubeLUTIntensity)
+        }
+        previewImage = NSImage(cgImage: current, size: NSSize(width: current.width, height: current.height))
+        previewBuffer = nil
+    }
     @Published var repairMode: RepairMode = .aiRemove
     @Published var repairBrushRadius: CGFloat = 0.012
     @Published var repairBrushErase: Bool = false
@@ -365,6 +1064,7 @@ final class DuckDevelopModel: ObservableObject {
         previewImage = prev
         previewBuffer = nil
         regionImage = nil
+        regionBuffer = nil
         regionRectNormalized = nil
         statusBanner = "Undid last repair"
     }
@@ -433,6 +1133,7 @@ final class DuckDevelopModel: ObservableObject {
                     self.previewBuffer = nil
                     // Exit zoomed-in region tile mode so future Edits (Exposure, Color, etc.) render full-frame with repairs preserved!
                     self.regionImage = nil
+                    self.regionBuffer = nil
                     self.regionRectNormalized = nil
                     if self.isInRegionView {
                         self.isInRegionView = false
@@ -480,6 +1181,7 @@ final class DuckDevelopModel: ObservableObject {
     @Published var previewImage: NSImage?
     @Published var previewBuffer: PreviewPixelBuffer?
     @Published var regionImage: NSImage?
+    @Published var regionBuffer: PreviewPixelBuffer?
     @Published var regionRectNormalized: CGRect?
     @Published var scopeData: ScopeData?
     @Published var renderMs: Double = 0
@@ -543,6 +1245,504 @@ final class DuckDevelopModel: ObservableObject {
     @Published var isMixerTATActive = false
     @Published var isCurveTATActive = false
     @Published var curveHoverLuma: Float? = nil
+
+    // MARK: - Phase 2 Smart Masking State
+    struct MaskComponentKey: Hashable {
+        let maskIndex: UInt32
+        let compIndex: UInt32
+    }
+
+    @Published var isObjectSelectActive = false
+    @Published var isEncodingSAM = false
+    @Published var samPromptPoints: [SamPromptPoint] = []
+    @Published var samPreviewMask: MaskBuffer? = nil
+    @Published var samPreviewImage: NSImage? = nil
+    @Published var editingSamTarget: MaskComponentKey? = nil
+    @Published var samAddToMaskIndex: UInt32? = nil
+    @Published var samAddOp: String = "Add"
+    @Published var samPointsByComponent: [MaskComponentKey: [SamPromptPoint]] = [:]
+    @Published var portraitPartsByComponent: [MaskComponentKey: PortraitPartSelection] = [:]
+    @Published var refineParamsByComponent: [MaskComponentKey: (expand: Float, feather: Float, guided: Bool)] = [:]
+    private var baseBitmapByComponent: [MaskComponentKey: MaskBuffer] = [:]
+    @Published var maskRefineExpandPx: Float = 0
+    @Published var maskRefineFeatherPx: Float = 0
+    @Published var maskRefineGuided: Bool = true
+    @Published var isRefiningMask = false
+
+    func beginObjectSelectMask(
+        editing target: MaskComponentKey? = nil,
+        addToMask: UInt32? = nil,
+        op: String = "Add"
+    ) {
+        guard let editor, let key = currentKey,
+              let encURL = AIModelPack.samEncoder.onnxModelURL,
+              AIModelPack.samDecoder.onnxModelURL != nil else {
+            statusBanner = "Download SAM Encoder & Decoder first to use Click-to-Select Object."
+            return
+        }
+        isWBEyedropperActive = false
+        isPointColorPickerActive = false
+        isColorRangePickerActive = false
+        isMixerTATActive = false
+        isCurveTATActive = false
+        editingSamTarget = target
+        samAddToMaskIndex = target == nil ? addToMask : nil
+        samAddOp = op
+        isObjectSelectActive = true
+        samPromptPoints = target.flatMap { samPointsByComponent[$0] } ?? []
+        samPreviewMask = nil
+        samPreviewImage = nil
+        isEncodingSAM = true
+        statusBanner = target != nil
+            ? "Loading photo to edit Object mask points…"
+            : "Encoding photo for Click-to-Select Object…"
+
+        let existingPoints = samPromptPoints
+        Task.detached(priority: .userInitiated) {
+            do {
+                let frame = try editor.renderMaskSourceFrame(key: key)
+                try samEncodeImage(
+                    encoderPath: encURL.path,
+                    rgba: frame.rgba,
+                    width: frame.width,
+                    height: frame.height
+                )
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isEncodingSAM = false
+                    self.statusBanner = "Click object (+), ⌥-click exclude (−), click a pin to remove it"
+                    if !existingPoints.isEmpty {
+                        self.rerunSamPrediction()
+                    }
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.isEncodingSAM = false
+                    self?.isObjectSelectActive = false
+                    self?.editingSamTarget = nil
+                    self?.statusBanner = "SAM encode failed: \(Self.friendlyMessage(error))"
+                }
+            }
+        }
+    }
+
+    func addSamPromptPoint(viewU: CGFloat, viewV: CGFloat, positive: Bool) {
+        guard isObjectSelectActive, !isEncodingSAM else { return }
+        let imgPt = maskViewToImage(u: Float(viewU), v: Float(viewV))
+        let pt = SamPromptPoint(x: imgPt.x, y: imgPt.y, positive: positive)
+        samPromptPoints.append(pt)
+        rerunSamPrediction()
+    }
+
+    func removeSamPromptPoint(at index: Int) {
+        guard isObjectSelectActive, !isEncodingSAM,
+              samPromptPoints.indices.contains(index) else { return }
+        samPromptPoints.remove(at: index)
+        if samPromptPoints.isEmpty {
+            samPreviewMask = nil
+            samPreviewImage = nil
+        } else {
+            rerunSamPrediction()
+        }
+    }
+
+    func undoLastSamPromptPoint() {
+        guard !samPromptPoints.isEmpty else { return }
+        removeSamPromptPoint(at: samPromptPoints.count - 1)
+    }
+
+    private func rerunSamPrediction() {
+        guard isObjectSelectActive, !isEncodingSAM, !samPromptPoints.isEmpty,
+              let editor, let key = currentKey,
+              let decURL = AIModelPack.samDecoder.onnxModelURL else { return }
+        let pts = samPromptPoints
+        let guided = maskRefineGuided
+
+        Task.detached(priority: .userInitiated) {
+            do {
+                let mask = try samPredictMask(
+                    decoderPath: decURL.path,
+                    points: pts,
+                    guidedRefine: guided
+                )
+                let preview: NSImage?
+                if let warped = try? editor.warpMaskPreview(
+                    key: key,
+                    width: mask.width,
+                    height: mask.height,
+                    coverage: mask.coverage,
+                    maxEdge: 640
+                ) {
+                    preview = Self.makeRubyMaskOverlay(
+                        coverage: warped.alpha,
+                        width: Int(warped.width),
+                        height: Int(warped.height)
+                    )
+                } else {
+                    preview = Self.makeRubyMaskOverlay(
+                        coverage: mask.coverage,
+                        width: Int(mask.width),
+                        height: Int(mask.height)
+                    )
+                }
+                await MainActor.run { [weak self] in
+                    guard let self, self.isObjectSelectActive else { return }
+                    self.samPreviewMask = mask
+                    self.samPreviewImage = preview
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.statusBanner = "SAM predict failed: \(Self.friendlyMessage(error))"
+                }
+            }
+        }
+    }
+
+    func commitObjectSelectMask() {
+        guard let editor, let key = currentKey, let mask = samPreviewMask else {
+            cancelObjectSelectMask()
+            return
+        }
+        let savedPoints = samPromptPoints
+        let target = editingSamTarget
+        let addMaskIdx = samAddToMaskIndex
+        let addOp = samAddOp
+        isObjectSelectActive = false
+        editingSamTarget = nil
+        samAddToMaskIndex = nil
+        samAddOp = "Add"
+        samPromptPoints = []
+        samPreviewMask = nil
+        samPreviewImage = nil
+        do {
+            let ext: ExtendedState
+            let compKey: MaskComponentKey
+            if let target {
+                ext = try editor.replaceBitmapMaskComponent(
+                    key: key,
+                    maskIndex: target.maskIndex,
+                    compIndex: target.compIndex,
+                    name: nil,
+                    width: mask.width,
+                    height: mask.height,
+                    coverage: mask.coverage
+                )
+                compKey = target
+                selectedMaskIndex = target.maskIndex
+                selectedMaskComponentIndex = target.compIndex
+            } else {
+                ext = try editor.addCustomBitmapMask(
+                    key: key,
+                    name: "Object",
+                    maskIndex: addMaskIdx,
+                    op: addOp,
+                    width: mask.width,
+                    height: mask.height,
+                    coverage: mask.coverage
+                )
+                let mIdx = addMaskIdx ?? (ext.masks.last?.index ?? 0)
+                let cIdx = ext.masks.first(where: { $0.index == mIdx })?.components.last?.index ?? 0
+                compKey = MaskComponentKey(maskIndex: mIdx, compIndex: cIdx)
+                selectedMaskIndex = mIdx
+                selectedMaskComponentIndex = cIdx
+            }
+            samPointsByComponent[compKey] = savedPoints
+            baseBitmapByComponent[compKey] = mask
+            refineParamsByComponent[compKey] = (expand: 0, feather: 0, guided: true)
+            syncRefineSlidersForSelection()
+            extended = ext
+            cachedMaskOverlay = nil
+            maskOverlayImage = nil
+            showMaskOverlay = true
+            refreshMaskOverlayIfNeeded()
+            refreshHistoryAndState(label: target != nil ? "Updated Object Mask (SAM)" : "Object Mask (SAM)")
+            statusBanner = target != nil ? "Object mask updated" : "Object mask created"
+        } catch {
+            statusBanner = "Failed to save object mask: \(Self.friendlyMessage(error))"
+        }
+    }
+
+    func cancelObjectSelectMask() {
+        isObjectSelectActive = false
+        isEncodingSAM = false
+        editingSamTarget = nil
+        samAddToMaskIndex = nil
+        samAddOp = "Add"
+        samPromptPoints = []
+        samPreviewMask = nil
+        samPreviewImage = nil
+    }
+
+    /// Unified Subject / Background creator: automatically uses BiRefNet Lite (higher precision)
+    /// when installed, or falls back to RAWmakase's built-in Subject model.
+    func requestBestSubjectMask(invert: Bool, addToMask: UInt32? = nil, op: String = "Add") {
+        if AIModelManager.shared.isInstalled(.birefnetSubject) {
+            createBiRefNetMask(invert: invert, addToMask: addToMask, op: op)
+        } else if let addToMask {
+            addAIMaskComponent(maskIndex: addToMask, op: op, kind: invert ? "background" : "subject")
+        } else {
+            requestAIMask(kind: invert ? "background" : "subject")
+        }
+    }
+
+    func createBiRefNetMask(invert: Bool, addToMask: UInt32? = nil, op: String = "Add") {
+        guard let editor, let key = currentKey,
+              let modelURL = AIModelPack.birefnetSubject.onnxModelURL else {
+            statusBanner = "Download BiRefNet Lite first."
+            return
+        }
+        isGeneratingAIMask = true
+        let guided = maskRefineGuided
+        let label = invert ? "Background (HQ)" : "Subject (HQ)"
+        statusBanner = "Running BiRefNet Lite for \(label)…"
+        Task.detached(priority: .userInitiated) {
+            do {
+                let frame = try editor.renderMaskSourceFrame(key: key)
+                let mask = try runBirefnetMask(
+                    modelPath: modelURL.path,
+                    rgba: frame.rgba,
+                    width: frame.width,
+                    height: frame.height,
+                    invert: invert,
+                    guidedRefine: guided
+                )
+                let ext = try editor.addCustomBitmapMask(
+                    key: key,
+                    name: label,
+                    maskIndex: addToMask,
+                    op: op,
+                    width: mask.width,
+                    height: mask.height,
+                    coverage: mask.coverage
+                )
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isGeneratingAIMask = false
+                    self.extended = ext
+                    let mIdx = addToMask ?? (ext.masks.last?.index ?? 0)
+                    let cIdx = ext.masks.first(where: { $0.index == mIdx })?.components.last?.index ?? 0
+                    let ck = MaskComponentKey(maskIndex: mIdx, compIndex: cIdx)
+                    self.baseBitmapByComponent[ck] = mask
+                    self.refineParamsByComponent[ck] = (expand: 0, feather: 0, guided: true)
+                    self.selectedMaskIndex = mIdx
+                    self.selectedMaskComponentIndex = cIdx
+                    self.syncRefineSlidersForSelection()
+                    self.showMaskOverlay = true
+                    self.refreshHistoryAndState(label: addToMask != nil ? "\(op) \(label)" : label)
+                    self.statusBanner = addToMask != nil ? "\(op)ed \(label) to mask" : "\(label) mask created"
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.isGeneratingAIMask = false
+                    self?.statusBanner = "BiRefNet failed: \(Self.friendlyMessage(error))"
+                }
+            }
+        }
+    }
+
+    func createPortraitPartsMask(
+        _ parts: PortraitPartSelection,
+        title: String,
+        editing target: MaskComponentKey? = nil,
+        addToMask: UInt32? = nil,
+        op: String = "Add"
+    ) {
+        guard let editor, let key = currentKey,
+              let modelURL = AIModelPack.mediapipePortrait.onnxModelURL else {
+            statusBanner = "Download MediaPipe Portrait Parts model first."
+            return
+        }
+        isGeneratingAIMask = true
+        let guided = maskRefineGuided
+        statusBanner = target != nil ? "Updating portrait parts (\(title))…" : "Detecting portrait parts (\(title))…"
+        Task.detached(priority: .userInitiated) {
+            do {
+                let frame = try editor.renderMaskSourceFrame(key: key)
+                let mask = try runPortraitPartsMask(
+                    selfieModelPath: modelURL.path,
+                    rgba: frame.rgba,
+                    width: frame.width,
+                    height: frame.height,
+                    parts: parts,
+                    guidedRefine: guided
+                )
+                let ext: ExtendedState
+                if let target {
+                    ext = try editor.replaceBitmapMaskComponent(
+                        key: key,
+                        maskIndex: target.maskIndex,
+                        compIndex: target.compIndex,
+                        name: title,
+                        width: mask.width,
+                        height: mask.height,
+                        coverage: mask.coverage
+                    )
+                } else {
+                    ext = try editor.addCustomBitmapMask(
+                        key: key,
+                        name: title,
+                        maskIndex: addToMask,
+                        op: op,
+                        width: mask.width,
+                        height: mask.height,
+                        coverage: mask.coverage
+                    )
+                }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isGeneratingAIMask = false
+                    self.extended = ext
+                    let mIdx = target?.maskIndex ?? addToMask ?? (ext.masks.last?.index ?? 0)
+                    let cIdx = target?.compIndex ?? (ext.masks.first(where: { $0.index == mIdx })?.components.last?.index ?? 0)
+                    let ck = MaskComponentKey(maskIndex: mIdx, compIndex: cIdx)
+                    self.portraitPartsByComponent[ck] = parts
+                    self.baseBitmapByComponent[ck] = mask
+                    self.refineParamsByComponent[ck] = (expand: 0, feather: 0, guided: true)
+                    self.selectedMaskIndex = mIdx
+                    self.selectedMaskComponentIndex = cIdx
+                    self.syncRefineSlidersForSelection()
+                    self.cachedMaskOverlay = nil
+                    self.maskOverlayImage = nil
+                    self.showMaskOverlay = true
+                    self.refreshMaskOverlayIfNeeded()
+                    self.refreshHistoryAndState(label: target != nil ? "Updated Portrait: \(title)" : "Portrait: \(title)")
+                    self.statusBanner = target != nil ? "\(title) mask updated" : "\(title) mask created"
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.isGeneratingAIMask = false
+                    self?.statusBanner = "Portrait mask failed: \(Self.friendlyMessage(error))"
+                }
+            }
+        }
+    }
+
+    func syncRefineSlidersForSelection() {
+        guard let mIdx = selectedMaskIndex,
+              let mask = extended?.masks.first(where: { $0.index == mIdx }),
+              let cIdx = selectedMaskComponentIndex ?? mask.components.last?.index else { return }
+        let ck = MaskComponentKey(maskIndex: mIdx, compIndex: cIdx)
+        if let saved = refineParamsByComponent[ck] {
+            maskRefineExpandPx = saved.expand
+            maskRefineFeatherPx = saved.feather
+            maskRefineGuided = saved.guided
+        } else {
+            maskRefineExpandPx = 0
+            maskRefineFeatherPx = 0
+            maskRefineGuided = true
+        }
+    }
+
+    /// One-click Brush touch-up on ANY mask: ONLY reuses the TOPMOST (last) component
+    /// if it is already a Brush with the exact same op (`Add` / `Subtract`), so alternating
+    /// Erase (−) -> Paint (+) -> Erase (−) always stacks in the right order and never gets
+    /// overwritten by a later component!
+    func beginBrushTouchUp(maskIndex: UInt32, erase: Bool) {
+        guard let mask = extended?.masks.first(where: { $0.index == maskIndex }) else { return }
+        let targetOp = erase ? "Subtract" : "Add"
+        if let topBrush = mask.components.last, topBrush.kind == "Brush", topBrush.op == targetOp {
+            selectedMaskIndex = maskIndex
+            selectedMaskComponentIndex = topBrush.index
+            maskBrushErase = false
+            showMaskOverlay = true
+            statusBanner = erase
+                ? "Erasing from \(mask.name) — paint to remove areas"
+                : "Painting onto \(mask.name) — paint to add areas"
+        } else {
+            maskBrushErase = false
+            addMaskComponent(maskIndex: maskIndex, op: targetOp, kind: "brush")
+            statusBanner = erase
+                ? "Added Erase Brush to \(mask.name) — paint to remove areas"
+                : "Added Paint Brush to \(mask.name) — paint to add areas"
+        }
+    }
+
+    func refineSelectedBitmapMask(resetToOriginal: Bool = false) {
+        guard let editor, let key = currentKey,
+              let mIdx = selectedMaskIndex,
+              let mask = extended?.masks.first(where: { $0.index == mIdx }),
+              let cIdx = selectedMaskComponentIndex ?? mask.components.last?.index else { return }
+        let ck = MaskComponentKey(maskIndex: mIdx, compIndex: cIdx)
+        if resetToOriginal {
+            maskRefineExpandPx = 0
+            maskRefineFeatherPx = 0
+            maskRefineGuided = false
+        }
+        let exp = Int32(maskRefineExpandPx.rounded())
+        let feather = maskRefineFeatherPx
+        let guided = maskRefineGuided
+        let cachedBase = baseBitmapByComponent[ck]
+        isRefiningMask = true
+        statusBanner = resetToOriginal ? "Restoring original mask edges…" : "Refining mask edges…"
+        Task.detached(priority: .userInitiated) {
+            do {
+                let base: MaskBuffer
+                if let cachedBase {
+                    base = cachedBase
+                } else {
+                    base = try editor.readBitmapMaskCoverage(key: key, maskIndex: mIdx, compIndex: cIdx)
+                }
+                let ext = try editor.refineBitmapMask(
+                    key: key,
+                    maskIndex: mIdx,
+                    compIndex: cIdx,
+                    expandPx: exp,
+                    featherPx: feather,
+                    guidedFilter: guided,
+                    sourceCoverage: base.coverage,
+                    sourceWidth: base.width,
+                    sourceHeight: base.height
+                )
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isRefiningMask = false
+                    self.baseBitmapByComponent[ck] = base
+                    self.refineParamsByComponent[ck] = (expand: Float(exp), feather: feather, guided: guided)
+                    self.extended = ext
+                    self.cachedMaskOverlay = nil
+                    self.maskOverlayImage = nil
+                    self.showMaskOverlay = true
+                    self.refreshMaskOverlayIfNeeded()
+                    self.refreshHistoryAndState(label: resetToOriginal ? "Reset Mask Refinement" : "Refined Mask Edges")
+                    self.statusBanner = resetToOriginal ? "Restored original mask edges" : "Mask edges refined"
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.isRefiningMask = false
+                    self?.statusBanner = "Mask refine failed: \(Self.friendlyMessage(error))"
+                }
+            }
+        }
+    }
+
+    nonisolated private static func makeRubyMaskOverlay(coverage: Data, width: Int, height: Int) -> NSImage? {
+        guard width > 0, height > 0, coverage.count >= width * height else { return nil }
+        var rgba = Data(count: width * height * 4)
+        coverage.withUnsafeBytes { srcBuf in
+            rgba.withUnsafeMutableBytes { dstBuf in
+                let src = srcBuf.bindMemory(to: UInt8.self)
+                let dst = dstBuf.bindMemory(to: UInt8.self)
+                for i in 0..<(width * height) {
+                    let a = (Int(src[i]) * 145) / 255
+                    let o = i * 4
+                    // Premultiplied RGBA for CoreGraphics
+                    dst[o] = UInt8((235 * a) / 255)
+                    dst[o + 1] = UInt8((38 * a) / 255)
+                    dst[o + 2] = UInt8((48 * a) / 255)
+                    dst[o + 3] = UInt8(a)
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: rgba as CFData),
+              let cg = CGImage(
+                width: width, height: height,
+                bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+              ) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: width, height: height))
+    }
     @Published var mixerTATComponent: UInt8 = 0 // 0=Hue, 1=Sat, 2=Lum
     @Published var isPointColorPickerActive = false
     @Published var isColorRangePickerActive = false
@@ -587,6 +1787,7 @@ final class DuckDevelopModel: ObservableObject {
     @Published var pendingModelDownloadPrompt: String? // "subject" | "sky" | "denoise"
     @Published var isGeneratingAIMask = false
     @Published var historyEntries: [HistoryEntry] = []
+    @Published var currentHistoryIndex: Int = 0
 
     private var maskOverlayRevision: UInt64 = 0
     private var cachedMaskOverlay: (key: UInt64, maskIndex: UInt32, rev: UInt64, overlay: MaskOverlay)?
@@ -736,10 +1937,11 @@ final class DuckDevelopModel: ObservableObject {
                 self.renderMs = ms
                 if let reg = region, reg.count == 4,
                    let info = self.photoInfo, info.width > 0, info.height > 0 {
-                    // Never stomp over active Clone Stamp / LaMa repairs with an un-repaired RAWmakase region tile!
-                    // Also switch RAWmakase back to full-frame view so subsequent slider edits render immediately.
-                    guard self.appliedRepairOps.isEmpty else {
+                    // Never stomp over active Clone Stamp / LaMa repairs or post-stage FX (AI Denoise, Depth, Skin Smooth, LUT)
+                    // with an unprocessed RAWmakase region tile!
+                    guard self.appliedRepairOps.isEmpty && !self.hasActivePostStageFX else {
                         self.regionImage = nil
+                        self.regionBuffer = nil
                         self.regionRectNormalized = nil
                         if self.isInRegionView {
                             self.isInRegionView = false
@@ -751,6 +1953,7 @@ final class DuckDevelopModel: ObservableObject {
                     let fw = CGFloat(info.width)
                     let fh = CGFloat(info.height)
                     self.regionImage = image
+                    self.regionBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: rev)
                     self.regionRectNormalized = CGRect(
                         x: CGFloat(reg[0]) / fw,
                         y: CGFloat(reg[1]) / fh,
@@ -764,10 +1967,18 @@ final class DuckDevelopModel: ObservableObject {
                     self.latestFrameHeight = h
                     if self.zoomScale <= 1.05 {
                         self.regionImage = nil
+                        self.regionBuffer = nil
                         self.regionRectNormalized = nil
                     }
+                    self.baseRenderedCG = image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+                    self.cachedJPEGDenoisedCG = nil
+                    self.cachedDepthEffectsCG = nil
+                    self.cachedRetouchFXCG = nil
+                    let hasLiveLUT = self.activeCubeLUT != nil && self.cubeLUTIntensity > 0.001
+                    let hasDepthFX = self.depthFX.isActive && AIModelPack.depthAnythingV2.onnxModelURL != nil
+                    let hasRetouchFX = !self.skinRetouchStrokes.isEmpty
                     if !self.appliedRepairOps.isEmpty,
-                       let baseCG = image?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                       let baseCG = self.baseRenderedCG {
                         let ops = self.appliedRepairOps
                         let hasAI = ops.contains { $0.mode == .aiRemove }
                         // Show the updated edit frame immediately when LaMa is in the stack so dragging sliders stays 60fps!
@@ -813,10 +2024,25 @@ final class DuckDevelopModel: ObservableObject {
                                 self.previewBuffer = nil
                             }
                         }
+                    } else if hasLiveLUT, let baseCG = self.baseRenderedCG, let lut = self.activeCubeLUT {
+                        self.repairReplayTask?.cancel()
+                        let graded = CubeLUTFilter.apply(to: baseCG, lut: lut, intensity: self.cubeLUTIntensity)
+                        self.previewImage = NSImage(cgImage: graded, size: NSSize(width: graded.width, height: graded.height))
+                        self.previewBuffer = nil
                     } else {
                         self.repairReplayTask?.cancel()
                         self.previewImage = image
                         self.previewBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: rev)
+                    }
+                    if hasRetouchFX {
+                        self.scheduleRetouchFXRender()
+                    }
+                    let isRAWFrame = (self.pairedSource?.active == .raw && self.pairedSource?.rawURL != nil)
+                    if !isRAWFrame && self.jpegDenoiseEnabled && AIModelManager.shared.isInstalled(.jpegDenoise) {
+                        self.scheduleJPEGDenoiseRender(debounceMs: 250, recordHistoryOnComplete: false)
+                    }
+                    if hasDepthFX {
+                        self.scheduleDepthEffectsRender(held: true)
                     }
                 }
                 self.isLoading = false
@@ -1266,10 +2492,12 @@ final class DuckDevelopModel: ObservableObject {
         appliedRepairOps.removeAll()
         canUndoRepair = false
         cloneSourcePoint = nil
+        loadFXSidecar(for: source)
         let key = source.recipeSidecarURL?.path ?? source.activeURL?.path
         isAutoToneApplied = key.map { autoToneAppliedKeys.contains($0) } ?? false
         loadFlagsAndRating()
-        historyEntries = [HistoryEntry(title: "Opened \(source.baseName)", timestamp: Date())]
+        historyEntries = [HistoryEntry(title: "Opened \(source.baseName)", timestamp: Date(), fxSnapshot: currentFXSidecar)]
+        currentHistoryIndex = 0
         loadActiveSource()
     }
 
@@ -1364,6 +2592,7 @@ final class DuckDevelopModel: ObservableObject {
                     self.zoomScale = 1.0
                     self.panOffset = .zero
                     self.regionImage = nil
+                    self.regionBuffer = nil
                     self.regionRectNormalized = nil
                     if self.isInRegionView {
                         self.isInRegionView = false
@@ -1441,10 +2670,22 @@ final class DuckDevelopModel: ObservableObject {
     func updateViewportRegion(availRect: CGRect, imgRect: CGRect) {
         viewportRegionTask?.cancel()
         guard let editor, let info = photoInfo, info.width > 0, info.height > 0 else { return }
-        if zoomScale <= 1.05 || !appliedRepairOps.isEmpty {
-            if isInRegionView {
+
+        // Only use 1:1 View::Region when uncropped & unrotated so coordinates match 100.00% pixel-for-pixel,
+        // and never while Repair ops/strokes are active.
+        let isUncroppedAndUnrotated: Bool = {
+            guard let crop = extended?.crop else { return true }
+            let defaultBox = abs(crop.left) < 0.001 && abs(crop.top) < 0.001
+                && abs(crop.right - 1.0) < 0.001 && abs(crop.bottom - 1.0) < 0.001
+            let noRot = abs(crop.straighten) < 0.01 && crop.rotation == 0 && !crop.flipX && !crop.flipY
+            return defaultBox && noRot
+        }()
+
+        if zoomScale <= 1.2 || !appliedRepairOps.isEmpty || !isUncroppedAndUnrotated || hasRepairStrokes || hasActivePostStageFX {
+            if isInRegionView || regionBuffer != nil {
                 isInRegionView = false
                 regionImage = nil
+                regionBuffer = nil
                 regionRectNormalized = nil
                 if appliedRepairOps.isEmpty {
                     editor.setView(maxEdge: 2048)
@@ -1455,17 +2696,19 @@ final class DuckDevelopModel: ObservableObject {
         let fullW = Int(info.width)
         let fullH = Int(info.height)
         viewportRegionTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 45_000_000)
-            guard let self, !Task.isCancelled, self.zoomScale > 1.05 else { return }
+            // Debounce slightly longer (120ms) so fast pinch-zooming stays 100% silky on the base GPU texture
+            // and only sharpens to 1:1 native pixels once the zoom settles.
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard let self, !Task.isCancelled, self.zoomScale > 1.2 else { return }
             let visible = availRect.intersection(imgRect)
             guard !visible.isNull, visible.width > 4, visible.height > 4 else { return }
-            // Normalize visible rect to [0, 1] in image space with 12% overscan for silky micro-pans
+            // Normalize visible rect to [0, 1] in image space with 15% overscan for silky micro-pans
             let nx0 = (visible.minX - imgRect.minX) / max(1, imgRect.width)
             let ny0 = (visible.minY - imgRect.minY) / max(1, imgRect.height)
             let nw = visible.width / max(1, imgRect.width)
             let nh = visible.height / max(1, imgRect.height)
-            let padX = nw * 0.12
-            let padY = nh * 0.12
+            let padX = nw * 0.15
+            let padY = nh * 0.15
             let rx0 = max(0, Int(floor((nx0 - padX) * CGFloat(fullW))))
             let ry0 = max(0, Int(floor((ny0 - padY) * CGFloat(fullH))))
             let rx1 = min(fullW, Int(ceil((nx0 + nw + padX) * CGFloat(fullW))))
@@ -1524,15 +2767,18 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     func revealInDuckSort() {
-        guard let url = pairedSource?.activeURL else { return }
-        DistributedNotificationCenter.default().postNotificationName(
-            Notification.Name("com.ducksort.duckdevelop.reveal"),
-            object: nil,
-            userInfo: ["photoPath": url.path],
-            deliverImmediately: true
-        )
+        if let url = pairedSource?.activeURL {
+            DistributedNotificationCenter.default().postNotificationName(
+                Notification.Name("com.ducksort.duckdevelop.reveal"),
+                object: nil,
+                userInfo: ["photoPath": url.path],
+                deliverImmediately: true
+            )
+        }
         if let running = NSWorkspace.shared.runningApplications.first(where: {
-            $0.localizedName == "DuckSort" || $0.bundleIdentifier == "com.oliver.DuckSort"
+            $0.localizedName == "DuckSort" ||
+            $0.bundleIdentifier == "com.oliver.DuckSort" ||
+            $0.executableURL?.lastPathComponent == "DuckSort"
         }) {
             running.unhide()
             if let appURL = running.bundleURL, appURL.pathExtension == "app" {
@@ -1542,13 +2788,29 @@ final class DuckDevelopModel: ObservableObject {
             } else {
                 running.activate()
             }
+            return
+        }
+
+        let appURL = URL(fileURLWithPath: "/Applications/DuckSort.app")
+        if FileManager.default.fileExists(atPath: appURL.path) {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+            return
+        }
+
+        let fallbackBins = [
+            "/Users/oliver/Documents/Projects/DuckSort/DuckSort/DuckSort/.build/out/Products/Release/DuckSort",
+            "/Users/oliver/Documents/Projects/DuckSort/DuckSort/DuckSort/.build/arm64-apple-macosx/release/DuckSort",
+            "/Users/oliver/Documents/Projects/DuckSort/DuckSort/DuckSort/.build/release/DuckSort",
+            "/Users/oliver/Documents/Projects/DuckSort/DuckSort/DuckSort/.build/debug/DuckSort"
+        ]
+        if let bin = fallbackBins.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: bin)
+            try? proc.run()
         } else {
-            let appURL = URL(fileURLWithPath: "/Applications/DuckSort.app")
-            if FileManager.default.fileExists(atPath: appURL.path) {
-                let config = NSWorkspace.OpenConfiguration()
-                config.activates = true
-                NSWorkspace.shared.openApplication(at: appURL, configuration: config)
-            }
+            statusBanner = "DuckSort app not found."
         }
     }
 
@@ -1672,7 +2934,31 @@ final class DuckDevelopModel: ObservableObject {
         canUndoRepair = false
         cloneSourcePoint = nil
         regionImage = nil
+        regionBuffer = nil
         regionRectNormalized = nil
+        // Also reset all DuckDevelop post-stage FX (Depth Studio, LUT, JPEG Denoise, Skin Retouch)
+        fxTask?.cancel()
+        depthEffectsTask?.cancel()
+        retouchFXTask?.cancel()
+        depthFX = DepthEffectsFX()
+        cachedDepthEffectsCG = nil
+        isDepthFocusPickerActive = false
+        isDepthRangePreviewActive = false
+        depthRangePreviewImage = nil
+        isGuidedPerspectiveActive = false
+        perspectiveGuides = []
+        isSkinRetouchActive = false
+        showSkinRetouchMask = false
+        isComparingSkinRetouch = false
+        skinRetouchStrokes = []
+        cachedRetouchFXCG = nil
+        activeCubeLUT = nil
+        activeCubeLUTPath = nil
+        cubeLUTIntensity = 1.0
+        jpegDenoiseEnabled = false
+        cachedJPEGDenoisedCG = nil
+        saveFXSidecar()
+        recompositePreviewFX()
         if let st = try? editor.resetAll(key: key) {
             apply(state: st)
             refreshExtended()
@@ -2078,12 +3364,15 @@ final class DuckDevelopModel: ObservableObject {
             amount: amount
         ) {
             extended = ext
-            selectedMaskIndex = colorRangePendingMaskIndex
             if let mask = ext.masks.first(where: { $0.index == colorRangePendingMaskIndex }) {
+                selectedMaskIndex = mask.index
+                selectedMaskComponentIndex = mask.components.last?.index
+            } else if let mask = ext.masks.last {
+                selectedMaskIndex = mask.index
                 selectedMaskComponentIndex = mask.components.last?.index
             }
             showMaskOverlay = true
-            refreshHistoryAndState(label: "\(colorRangePendingOp) Color Range to Mask")
+            refreshHistoryAndState(label: colorRangePendingMaskIndex == UInt32.max ? "Added Color Range Mask" : "\(colorRangePendingOp) Color Range to Mask")
         }
     }
 
@@ -2209,7 +3498,7 @@ final class DuckDevelopModel: ObservableObject {
 
         maskOverlayTask?.cancel()
         maskOverlayTask = Task.detached(priority: .userInitiated) { [weak self] in
-            guard let overlay = try? editor.maskOverlayWeights(key: key, maskIndex: maskIdx, maxEdge: 960) else {
+            guard let overlay = try? editor.maskOverlayWeights(key: key, maskIndex: maskIdx, maxEdge: 640) else {
                 await MainActor.run { [weak self] in
                     guard let self, self.currentKey == key, self.selectedMaskIndex == maskIdx, self.maskOverlayRevision == rev else { return }
                     self.maskOverlayImage = nil
@@ -2399,10 +3688,48 @@ final class DuckDevelopModel: ObservableObject {
     func removeMaskComponent(maskIndex: UInt32, compIndex: UInt32) {
         guard let editor, let key = currentKey else { return }
         if let ext = try? editor.removeMaskComponent(key: key, maskIndex: maskIndex, compIndex: compIndex) {
+            reindexMaskMetadataAfterRemovingComponent(maskIndex: maskIndex, removedCompIndex: compIndex)
             extended = ext
             revalidateMaskSelection()
+            syncRefineSlidersForSelection()
             refreshHistoryAndState(label: "Removed Mask Component")
         }
+    }
+
+    private func reindexMaskMetadataAfterRemovingMask(removedIndex: UInt32) {
+        func shiftDict<V>(_ dict: [MaskComponentKey: V]) -> [MaskComponentKey: V] {
+            var out: [MaskComponentKey: V] = [:]
+            for (k, v) in dict {
+                if k.maskIndex == removedIndex { continue }
+                let newM = k.maskIndex > removedIndex ? k.maskIndex - 1 : k.maskIndex
+                out[MaskComponentKey(maskIndex: newM, compIndex: k.compIndex)] = v
+            }
+            return out
+        }
+        samPointsByComponent = shiftDict(samPointsByComponent)
+        portraitPartsByComponent = shiftDict(portraitPartsByComponent)
+        refineParamsByComponent = shiftDict(refineParamsByComponent)
+        baseBitmapByComponent = shiftDict(baseBitmapByComponent)
+    }
+
+    private func reindexMaskMetadataAfterRemovingComponent(maskIndex: UInt32, removedCompIndex: UInt32) {
+        func shiftDict<V>(_ dict: [MaskComponentKey: V]) -> [MaskComponentKey: V] {
+            var out: [MaskComponentKey: V] = [:]
+            for (k, v) in dict {
+                if k.maskIndex == maskIndex {
+                    if k.compIndex == removedCompIndex { continue }
+                    let newC = k.compIndex > removedCompIndex ? k.compIndex - 1 : k.compIndex
+                    out[MaskComponentKey(maskIndex: k.maskIndex, compIndex: newC)] = v
+                } else {
+                    out[k] = v
+                }
+            }
+            return out
+        }
+        samPointsByComponent = shiftDict(samPointsByComponent)
+        portraitPartsByComponent = shiftDict(portraitPartsByComponent)
+        refineParamsByComponent = shiftDict(refineParamsByComponent)
+        baseBitmapByComponent = shiftDict(baseBitmapByComponent)
     }
 
     func addMaskBrushStroke(index: UInt32, compIndex: UInt32, pointsXY: [Float], eraseOverride: Bool? = nil) {
@@ -2745,8 +4072,10 @@ final class DuckDevelopModel: ObservableObject {
         isEditingMaskSlider = false
         isColorRangePickerActive = false
         if let ext = try? editor.removeMask(key: key, index: index) {
+            reindexMaskMetadataAfterRemovingMask(removedIndex: index)
             extended = ext
             revalidateMaskSelection()
+            syncRefineSlidersForSelection()
             refreshHistoryAndState(label: "Removed Mask")
         }
     }
@@ -2755,6 +4084,11 @@ final class DuckDevelopModel: ObservableObject {
         guard let editor, let key = currentKey else { return }
         isEditingMaskSlider = false
         isColorRangePickerActive = false
+        cancelObjectSelectMask()
+        samPointsByComponent.removeAll()
+        portraitPartsByComponent.removeAll()
+        refineParamsByComponent.removeAll()
+        baseBitmapByComponent.removeAll()
         cachedMaskOverlay = nil
         maskOverlayImage = nil
         maskOverlayTask?.cancel()
@@ -2768,24 +4102,95 @@ final class DuckDevelopModel: ObservableObject {
 
     // MARK: - Undo / Redo / Save / Export
 
+    var canStepUndo: Bool {
+        (history?.canUndo ?? false) || currentHistoryIndex > 0
+    }
+
+    var canStepRedo: Bool {
+        (history?.canRedo ?? false) || currentHistoryIndex < historyEntries.count - 1
+    }
+
+    private func restoreFXSnapshot(_ fx: DevelopFXSidecar?) {
+        guard let fx else { return }
+        if activeCubeLUTPath != fx.lutPath {
+            activeCubeLUTPath = fx.lutPath
+            if let path = fx.lutPath, FileManager.default.fileExists(atPath: path) {
+                activeCubeLUT = try? CubeLUTParser.parse(url: URL(fileURLWithPath: path))
+            } else {
+                activeCubeLUT = nil
+            }
+        }
+        cubeLUTIntensity = fx.lutIntensity
+        jpegDenoiseEnabled = fx.jpegDenoiseEnabled
+        jpegDenoiseStrength = fx.jpegDenoiseStrength
+        let nextSkin = fx.skinRetouchStrokes ?? []
+        let retouchChanged = (skinRetouchStrokes != nextSkin)
+        skinRetouchStrokes = nextSkin
+        if retouchChanged {
+            scheduleRetouchFXRender()
+        }
+        let nextDepth = fx.depthEffects ?? DepthEffectsFX()
+        let depthChanged = (depthFX != nextDepth)
+        depthFX = nextDepth
+        if !depthFX.isActive {
+            depthEffectsTask?.cancel()
+            cachedDepthEffectsCG = nil
+            recompositePreviewFX()
+        } else if depthChanged {
+            scheduleDepthEffectsRender(held: false)
+        } else {
+            recompositePreviewFX()
+        }
+        saveFXSidecar()
+    }
+
     func undo() {
         guard let editor, let key = currentKey else { return }
+        var didStep = false
         if let st = try? editor.undo(key: key) {
             pendingResetSidecarDeletion = false
             apply(state: st)
             refreshExtended()
             revalidateMaskSelection()
-            recordHistory("Undo")
+            didStep = true
+        }
+        if currentHistoryIndex > 0 {
+            currentHistoryIndex -= 1
+            restoreFXSnapshot(historyEntries[currentHistoryIndex].fxSnapshot)
+            didStep = true
+        }
+        if didStep {
+            history = editor.history()
         }
     }
 
     func redo() {
         guard let editor, let key = currentKey else { return }
+        var didStep = false
         if let st = try? editor.redo(key: key) {
             apply(state: st)
             refreshExtended()
             revalidateMaskSelection()
-            recordHistory("Redo")
+            didStep = true
+        }
+        if currentHistoryIndex < historyEntries.count - 1 {
+            currentHistoryIndex += 1
+            restoreFXSnapshot(historyEntries[currentHistoryIndex].fxSnapshot)
+            didStep = true
+        }
+        if didStep {
+            history = editor.history()
+        }
+    }
+
+    func jumpToHistoryIndex(_ targetIndex: Int) {
+        guard historyEntries.indices.contains(targetIndex),
+              targetIndex != currentHistoryIndex else { return }
+        let delta = targetIndex - currentHistoryIndex
+        if delta < 0 {
+            for _ in 0..<(-delta) { undo() }
+        } else {
+            for _ in 0..<delta { redo() }
         }
     }
 
@@ -2798,6 +4203,7 @@ final class DuckDevelopModel: ObservableObject {
                 notifyDuckSortEdited(sidecarURL: dest, removed: true)
             }
             history = editor.history()
+            saveFXSidecar()
             if !silent {
                 statusBanner = "Reverted to original"
             }
@@ -2812,12 +4218,14 @@ final class DuckDevelopModel: ObservableObject {
                 try? FileManager.default.removeItem(at: dest)
                 notifyDuckSortEdited(sidecarURL: dest, removed: true)
                 history = editor.history()
+            saveFXSidecar()
                 if !silent {
                     statusBanner = "No edits to save"
                 }
                 return
             }
             history = editor.history()
+            saveFXSidecar()
             notifyDuckSortEdited(sidecarURL: dest, removed: false)
             if !silent {
                 statusBanner = "Saved \(dest.lastPathComponent)"
@@ -2942,12 +4350,43 @@ final class DuckDevelopModel: ObservableObject {
         let superRes = exportSuperRes
         let deband = exportDeband
         let repairOps = appliedRepairOps
+        let isRAW = (pairedSource?.active == .raw && pairedSource?.rawURL != nil)
+        let runJPEGDenoise = !isRAW && jpegDenoiseEnabled && jpegDenoiseStrength > 0.001
+        let jpegDenoiseStr = jpegDenoiseStrength
+        let exportDepthFX = depthFX
+        let runDepth = exportDepthFX.isActive && AIModelPack.depthAnythingV2.onnxModelURL != nil
+        let depthModelURL = AIModelPack.depthAnythingV2.onnxModelURL
+        let exportCachedDepth = cachedDepthMap
+        let exportDepthParams = makeRustDepthParams(exportDepthFX)
+        let exportSkin = skinRetouchStrokes.map {
+            SkinRetouchStrokeFfi(radius: $0.radius, strength: $0.strength, texturePreserve: $0.texturePreserve, pointsXy: $0.pointsXY)
+        }
+        let lut = activeCubeLUT
+        let lutStr = cubeLUTIntensity
         isExporting = true
         statusBanner = "Exporting \(dest.lastPathComponent)..."
         Task.detached(priority: .userInitiated) {
             do {
                 let snap = try editor.snapshot(key: key)
-                let notice = try snap.exportWithQuality(path: dest.path, quality: quality)
+                let needsPostPass = format == .heif
+                    || !repairOps.isEmpty
+                    || !exportSkin.isEmpty
+                    || runJPEGDenoise
+                    || runDepth
+                    || (lut != nil && lutStr > 0.001)
+                    || deband != .off
+                    || superRes != .off
+
+                // For HEIF, RAWmakase exports a lossless temp TIFF first, then ImageIO encodes HEIC.
+                let intermediateURL: URL = format == .heif
+                    ? FileManager.default.temporaryDirectory.appendingPathComponent("dd-heif-\(UUID().uuidString).tif")
+                    : dest
+                defer {
+                    if format == .heif {
+                        try? FileManager.default.removeItem(at: intermediateURL)
+                    }
+                }
+                let notice = try snap.exportWithQuality(path: intermediateURL.path, quality: quality)
 
                 var finalDest = dest
                 var outFormat = format
@@ -2955,11 +4394,11 @@ final class DuckDevelopModel: ObservableObject {
                 var finalH = 0
                 var jxlFallbackNote: String? = nil
 
-                if !repairOps.isEmpty || deband != .off || superRes != .off {
-                    guard let srcImg = CGImageSourceCreateWithURL(dest as CFURL, nil),
+                if needsPostPass {
+                    guard let srcImg = CGImageSourceCreateWithURL(intermediateURL as CFURL, nil),
                           var cg = CGImageSourceCreateImageAtIndex(srcImg, 0, nil) else {
                         throw NSError(domain: "DuckDevelopExport", code: -1, userInfo: [
-                            NSLocalizedDescriptionKey: "Could not read exported image for AI post-processing."
+                            NSLocalizedDescriptionKey: "Could not read exported image for post-processing."
                         ])
                     }
                     if !repairOps.isEmpty {
@@ -2988,6 +4427,52 @@ final class DuckDevelopModel: ObservableObject {
                             }
                         }
                     }
+                    if !exportSkin.isEmpty, let rgba = OnnxImageHelpers.extractRGBA(from: cg) {
+                        await MainActor.run { [weak self] in
+                            self?.statusBanner = "Applying Skin Retouch at full resolution..."
+                        }
+                        let res = try applySkinRetouchStrokes(rgba: rgba, width: UInt32(cg.width), height: UInt32(cg.height), strokes: exportSkin)
+                        if let outCG = OnnxImageHelpers.makeCGImage(rgba: res.rgba, width: Int(res.width), height: Int(res.height)) {
+                            cg = outCG
+                        }
+                    }
+                    if runJPEGDenoise {
+                        await MainActor.run { [weak self] in
+                            self?.statusBanner = "Running NIND AI Denoise at full resolution..."
+                        }
+                        cg = try await JPEGDenoiseService.denoise(image: cg, strength: jpegDenoiseStr)
+                    }
+                    if runDepth, let depthModelURL, let rgba = OnnxImageHelpers.extractRGBA(from: cg) {
+                        await MainActor.run { [weak self] in
+                            self?.statusBanner = "Applying 3D Depth Effects at full resolution..."
+                        }
+                        let depthMap: DepthMapBuffer
+                        if let exportCachedDepth {
+                            depthMap = exportCachedDepth
+                        } else {
+                            depthMap = try estimateDepthMap(
+                                modelPath: depthModelURL.path,
+                                rgba: rgba,
+                                width: UInt32(cg.width),
+                                height: UInt32(cg.height)
+                            )
+                        }
+                        let res = try applyDepthEffects(
+                            rgba: rgba,
+                            depth: depthMap.depth,
+                            width: UInt32(cg.width),
+                            height: UInt32(cg.height),
+                            depthWidth: depthMap.width,
+                            depthHeight: depthMap.height,
+                            params: exportDepthParams
+                        )
+                        if let depthCG = OnnxImageHelpers.makeCGImage(rgba: res.rgba, width: Int(res.width), height: Int(res.height)) {
+                            cg = depthCG
+                        }
+                    }
+                    if let lut, lutStr > 0.001 {
+                        cg = CubeLUTFilter.apply(to: cg, lut: lut, intensity: lutStr)
+                    }
                     if deband != .off {
                         await MainActor.run { [weak self] in
                             self?.statusBanner = "Debanding (\(deband.rawValue))..."
@@ -2996,17 +4481,16 @@ final class DuckDevelopModel: ObservableObject {
                     }
                     if superRes != .off {
                         await MainActor.run { [weak self] in
-                            self?.statusBanner = "Upscaling \(superRes.rawValue) with Real-ESRGAN..."
+                            self?.statusBanner = "Upscaling \(superRes.rawValue) with 2× SPAN..."
                         }
                         cg = try await SuperResolutionService.upscale(image: cg, mode: superRes) { done, total in
                             Task { @MainActor [weak self] in
-                                self?.statusBanner = "Upscaling \(superRes.rawValue) with Real-ESRGAN (\(done)/\(total) tiles)..."
+                                self?.statusBanner = "Upscaling \(superRes.rawValue) with 2× SPAN (pass \(done)/\(total))..."
                             }
                         }
                     }
                     finalW = cg.width
                     finalH = cg.height
-                    // macOS ImageIO can read JXL but cannot encode JXL — write lossless 16-bit TIFF cleanly
                     if format == .jxl {
                         let tiffURL = dest.deletingPathExtension().appendingPathExtension("tiff")
                         try? FileManager.default.removeItem(at: dest)
@@ -3036,10 +4520,11 @@ final class DuckDevelopModel: ObservableObject {
         }
     }
 
-    nonisolated private static func writeCGImage(_ image: CGImage, to url: URL, format: ExportFormat, quality: UInt8) throws {
+    nonisolated static func writeCGImage(_ image: CGImage, to url: URL, format: ExportFormat, quality: UInt8) throws {
         let utType: UTType = {
             switch format {
             case .jpeg: return .jpeg
+            case .heif: return .heic
             case .tiff: return .tiff
             case .jxl: return UTType("public.jpeg-xl") ?? .tiff
             }
@@ -3125,10 +4610,14 @@ final class DuckDevelopModel: ObservableObject {
         if title != "Reset All Edits" && title != "Undo" && title != "Redo" {
             pendingResetSidecarDeletion = false
         }
-        historyEntries.append(HistoryEntry(title: title, timestamp: Date()))
+        if currentHistoryIndex >= 0 && currentHistoryIndex < historyEntries.count - 1 {
+            historyEntries.removeSubrange((currentHistoryIndex + 1)...)
+        }
+        historyEntries.append(HistoryEntry(title: title, timestamp: Date(), fxSnapshot: currentFXSidecar))
         if historyEntries.count > 100 {
             historyEntries.removeFirst(historyEntries.count - 100)
         }
+        currentHistoryIndex = max(0, historyEntries.count - 1)
     }
 
     private func refreshHistoryAndState(label: String) {

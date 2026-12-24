@@ -14,60 +14,149 @@ import AppKit
 import CoreGraphics
 import CoreImage
 import CoreML
+import CryptoKit
+import DuckDevelopBinding
 import DuckDevelopCore
 import Foundation
 import SwiftUI
 
-// MARK: - On-Demand Core ML Model Registry
+// MARK: - On-Demand AI Model Registry (Core ML + ONNX Runtime)
 
 enum AIModelPack: String, CaseIterable, Identifiable, Sendable {
     case superResolution
     case lamaRepair
+    case jpegDenoise
+    case birefnetSubject
+    case samEncoder
+    case samDecoder
+    case mediapipePortrait
+    case depthAnythingV2
 
     var id: String { rawValue }
 
+    var isONNX: Bool {
+        switch self {
+        case .lamaRepair: return false
+        case .superResolution, .jpegDenoise,
+             .birefnetSubject, .samEncoder, .samDecoder, .mediapipePortrait, .depthAnythingV2:
+            return true
+        }
+    }
+
     var displayName: String {
         switch self {
-        case .superResolution: return "Real-ESRGAN x4 (Super Resolution)"
+        case .superResolution: return "2× SPAN (Super Resolution)"
         case .lamaRepair: return "LaMa (AI Object Removal)"
+        case .jpegDenoise: return "NIND UTNet (JPEG/HEIF AI Denoise)"
+        case .birefnetSubject: return "BiRefNet Lite (HQ Subject Mask)"
+        case .samEncoder: return "SAM ViT-B Encoder (Click-to-Select)"
+        case .samDecoder: return "SAM ViT-B Decoder (Click-to-Select)"
+        case .mediapipePortrait: return "MediaPipe Selfie (Portrait Parts)"
+        case .depthAnythingV2: return "Depth Anything V2 Small (Depth Engine)"
         }
     }
 
     var shortName: String {
         switch self {
-        case .superResolution: return "Real-ESRGAN x4"
+        case .superResolution: return "2× SPAN"
         case .lamaRepair: return "LaMa"
+        case .jpegDenoise: return "NIND Denoise"
+        case .birefnetSubject: return "BiRefNet Lite"
+        case .samEncoder: return "SAM Encoder"
+        case .samDecoder: return "SAM Decoder"
+        case .mediapipePortrait: return "Portrait Parts"
+        case .depthAnythingV2: return "Depth Anything V2"
         }
     }
 
     var sizeLabel: String {
         switch self {
-        case .superResolution: return "59 MB"
+        case .superResolution: return "~2 MB"
         case .lamaRepair: return "187 MB"
+        case .jpegDenoise: return "~13 MB"
+        case .birefnetSubject: return "~88 MB"
+        case .samEncoder: return "~96 MB"
+        case .samDecoder: return "~8 MB"
+        case .mediapipePortrait: return "~16 MB"
+        case .depthAnythingV2: return "~50 MB"
         }
     }
 
     var licenseLabel: String {
         switch self {
-        case .superResolution: return "BSD-3 • Apple Neural Engine"
+        case .superResolution: return "Apache-2.0 • ONNX Runtime"
         case .lamaRepair: return "Apache-2.0 • Apple Neural Engine"
+        case .jpegDenoise: return "MIT • ONNX Runtime"
+        case .birefnetSubject: return "MIT • ONNX Runtime"
+        case .samEncoder, .samDecoder: return "Apache-2.0 • ONNX Runtime"
+        case .mediapipePortrait: return "Apache-2.0 • ONNX Runtime"
+        case .depthAnythingV2: return "Apache-2.0 • ONNX Runtime"
         }
     }
 
-    /// Verified HTTP 200 direct `.mlpackage.zip` download URLs.
     var downloadURL: URL {
         switch self {
         case .superResolution:
-            return URL(string: "https://huggingface.co/mlboydaisuke/coreml-zoo/resolve/main/realesrgan/RealESRGAN_x4.mlpackage.zip")!
+            return URL(string: "https://huggingface.co/CyberTimon/RapidRAW-Models/resolve/main/2xBHI_small_span_rapidraw_v4.onnx?download=true")!
         case .lamaRepair:
             return URL(string: "https://huggingface.co/mlboydaisuke/coreml-zoo/resolve/main/lama/LaMa.mlpackage.zip")!
+        case .jpegDenoise:
+            return URL(string: "https://huggingface.co/CyberTimon/RapidRAW-Models/resolve/main/nind_denoise_utnet_684.onnx?download=true")!
+        case .birefnetSubject:
+            return URL(string: "https://huggingface.co/CyberTimon/RapidRAW-Models/resolve/main/birefnet_general_lite_rapidraw_fp16.onnx?download=true")!
+        case .samEncoder:
+            return URL(string: "https://huggingface.co/CyberTimon/RapidRAW-Models/resolve/main/sam_vit_b_01ec64_encoder.onnx?download=true")!
+        case .samDecoder:
+            return URL(string: "https://huggingface.co/CyberTimon/RapidRAW-Models/resolve/main/sam_vit_b_01ec64_decoder.onnx?download=true")!
+        case .mediapipePortrait:
+            return URL(string: "https://huggingface.co/CyberTimon/RapidRAW-Models/resolve/main/mediapipe_selfie_multiclass.onnx?download=true")!
+        case .depthAnythingV2:
+            return URL(string: "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_fp16.onnx?download=true")!
+        }
+    }
+
+    var expectedSHA256: String? {
+        switch self {
+        case .superResolution:
+            return "9a635d77f101558d696da18cfa2b1821cf6d8f4c547e0ba699e6008eb3945c70"
+        case .jpegDenoise:
+            return "ee3586279d514df557ff3f7dec6df37fafc51ba5d3a3435b2cc9ac2d9017e7fe"
+        case .birefnetSubject:
+            return "99fe118092e9f17f47f52dcd5bd3581fc444e826bf85b6e2facdbbc032ad0bd6"
+        case .samEncoder:
+            return "16ab73d9c824886f0de2938c19df22fb9ec3deebfd0de58e65177e479213d7d1"
+        case .samDecoder:
+            return "85d0d672cf5b7fe763edcde429e5533e62f674af4b15c7d688b7673b0ef00bf7"
+        case .mediapipePortrait:
+            return "a198470a4edec350a33b8182c149e417effc5e61c0506b947f226e7a81b9a08e"
+        case .lamaRepair, .depthAnythingV2:
+            return nil
+        }
+    }
+
+    var onnxFilename: String? {
+        switch self {
+        case .superResolution: return "2xBHI_small_span_rapidraw_v4.onnx"
+        case .jpegDenoise: return "nind_denoise_utnet_684.onnx"
+        case .birefnetSubject: return "birefnet_general_lite_rapidraw_fp16.onnx"
+        case .samEncoder: return "sam_vit_b_01ec64_encoder.onnx"
+        case .samDecoder: return "sam_vit_b_01ec64_decoder.onnx"
+        case .mediapipePortrait: return "mediapipe_selfie_multiclass.onnx"
+        case .depthAnythingV2: return "depth_anything_v2_vits_fp16.onnx"
+        case .lamaRepair: return nil
         }
     }
 
     var folderName: String {
         switch self {
-        case .superResolution: return "RealESRGAN_x4"
+        case .superResolution: return "SPAN_2x"
         case .lamaRepair: return "LaMa"
+        case .jpegDenoise: return "NIND_Denoise"
+        case .birefnetSubject: return "BiRefNet_Lite"
+        case .samEncoder: return "SAM_Encoder"
+        case .samDecoder: return "SAM_Decoder"
+        case .mediapipePortrait: return "MediaPipe_Portrait"
+        case .depthAnythingV2: return "Depth_Anything_V2"
         }
     }
 
@@ -82,7 +171,21 @@ enum AIModelPack: String, CaseIterable, Identifiable, Sendable {
         Self.modelsRootDirectory.appendingPathComponent(folderName, isDirectory: true)
     }
 
+    var onnxModelURL: URL? {
+        guard isONNX else { return nil }
+        if let name = onnxFilename {
+            let exact = installDirectory.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: exact.path) { return exact }
+        }
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: installDirectory,
+            includingPropertiesForKeys: nil
+        ) else { return nil }
+        return items.first { $0.pathExtension.lowercased() == "onnx" }
+    }
+
     var compiledModelURL: URL? {
+        guard !isONNX else { return nil }
         guard let items = try? FileManager.default.contentsOfDirectory(
             at: installDirectory,
             includingPropertiesForKeys: nil
@@ -91,6 +194,7 @@ enum AIModelPack: String, CaseIterable, Identifiable, Sendable {
     }
 
     var packageModelURL: URL? {
+        guard !isONNX else { return nil }
         guard let items = try? FileManager.default.contentsOfDirectory(
             at: installDirectory,
             includingPropertiesForKeys: nil
@@ -99,7 +203,10 @@ enum AIModelPack: String, CaseIterable, Identifiable, Sendable {
     }
 
     var isInstalled: Bool {
-        compiledModelURL != nil || packageModelURL != nil
+        if isONNX {
+            return onnxModelURL != nil
+        }
+        return compiledModelURL != nil || packageModelURL != nil
     }
 }
 
@@ -160,45 +267,67 @@ final class AIModelManager: ObservableObject {
                     ])
                 }
 
-                downloadStatus[pack] = "Extracting…"
-                downloadProgress[pack] = 0.92
                 let installDir = pack.installDirectory
-                try await Task.detached(priority: .userInitiated) {
-                    let fm = FileManager.default
-                    let staging = fm.temporaryDirectory.appendingPathComponent("dd-model-\(UUID().uuidString)", isDirectory: true)
-                    try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-                    defer { try? fm.removeItem(at: staging) }
+                if pack.isONNX {
+                    downloadStatus[pack] = "Verifying checksum…"
+                    downloadProgress[pack] = 0.94
+                    let filename = pack.onnxFilename ?? "model.onnx"
+                    let expected = pack.expectedSHA256
+                    try await Task.detached(priority: .userInitiated) {
+                        let fm = FileManager.default
+                        let data = try Data(contentsOf: tmpZip, options: .mappedIfSafe)
+                        if let expected {
+                            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                            guard digest == expected.lowercased() else {
+                                throw NSError(domain: "AIModelManager", code: -2, userInfo: [
+                                    NSLocalizedDescriptionKey: "Downloaded model failed SHA-256 verification."
+                                ])
+                            }
+                        }
+                        try? fm.removeItem(at: installDir)
+                        try fm.createDirectory(at: installDir, withIntermediateDirectories: true)
+                        try fm.moveItem(at: tmpZip, to: installDir.appendingPathComponent(filename))
+                    }.value
+                } else {
+                    downloadStatus[pack] = "Extracting…"
+                    downloadProgress[pack] = 0.92
+                    try await Task.detached(priority: .userInitiated) {
+                        let fm = FileManager.default
+                        let staging = fm.temporaryDirectory.appendingPathComponent("dd-model-\(UUID().uuidString)", isDirectory: true)
+                        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+                        defer { try? fm.removeItem(at: staging) }
 
-                    let zipDest = staging.appendingPathComponent("model.zip")
-                    try fm.moveItem(at: tmpZip, to: zipDest)
+                        let zipDest = staging.appendingPathComponent("model.zip")
+                        try fm.moveItem(at: tmpZip, to: zipDest)
 
-                    let unzip = Process()
-                    unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-                    unzip.arguments = ["-q", "-o", zipDest.path, "-d", staging.path]
-                    try unzip.run()
-                    unzip.waitUntilExit()
-                    guard unzip.terminationStatus == 0 else {
-                        throw NSError(domain: "AIModelManager", code: Int(unzip.terminationStatus), userInfo: [
-                            NSLocalizedDescriptionKey: "Could not unzip downloaded model archive."
-                        ])
-                    }
+                        let unzip = Process()
+                        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+                        unzip.arguments = ["-q", "-o", zipDest.path, "-d", staging.path]
+                        try unzip.run()
+                        unzip.waitUntilExit()
+                        guard unzip.terminationStatus == 0 else {
+                            throw NSError(domain: "AIModelManager", code: Int(unzip.terminationStatus), userInfo: [
+                                NSLocalizedDescriptionKey: "Could not unzip downloaded model archive."
+                            ])
+                        }
 
-                    guard let foundURL = Self.findCoreMLModel(inside: staging) else {
-                        throw NSError(domain: "AIModelManager", code: -1, userInfo: [
-                            NSLocalizedDescriptionKey: "Archive did not contain an .mlpackage or .mlmodelc."
-                        ])
-                    }
+                        guard let foundURL = Self.findCoreMLModel(inside: staging) else {
+                            throw NSError(domain: "AIModelManager", code: -1, userInfo: [
+                                NSLocalizedDescriptionKey: "Archive did not contain an .mlpackage or .mlmodelc."
+                            ])
+                        }
 
-                    try? fm.removeItem(at: installDir)
-                    try fm.createDirectory(at: installDir, withIntermediateDirectories: true)
+                        try? fm.removeItem(at: installDir)
+                        try fm.createDirectory(at: installDir, withIntermediateDirectories: true)
 
-                    let destModel = installDir.appendingPathComponent(foundURL.lastPathComponent)
-                    try fm.moveItem(at: foundURL, to: destModel)
-                }.value
+                        let destModel = installDir.appendingPathComponent(foundURL.lastPathComponent)
+                        try fm.moveItem(at: foundURL, to: destModel)
+                    }.value
 
-                downloadStatus[pack] = "Compiling for Neural Engine…"
-                downloadProgress[pack] = 0.97
-                _ = try await Self.ensureCompiled(pack)
+                    downloadStatus[pack] = "Compiling for Neural Engine…"
+                    downloadProgress[pack] = 0.97
+                    _ = try await Self.ensureCompiled(pack)
+                }
 
                 downloadProgress[pack] = nil
                 downloadStatus[pack] = nil
@@ -212,12 +341,32 @@ final class AIModelManager: ObservableObject {
 
     func importModelPanel(for pack: AIModelPack) {
         let panel = NSOpenPanel()
-        panel.message = "Select a \(pack.shortName) .mlpackage or .mlmodelc bundle"
+        panel.message = pack.isONNX
+            ? "Select a \(pack.shortName) .onnx model file"
+            : "Select a \(pack.shortName) .mlpackage or .mlmodelc bundle"
         panel.canChooseFiles = true
-        panel.canChooseDirectories = true
+        panel.canChooseDirectories = !pack.isONNX
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let ext = url.pathExtension.lowercased()
+        if pack.isONNX {
+            guard ext == "onnx" else {
+                downloadStatus[pack] = "Please select a .onnx file."
+                return
+            }
+            do {
+                let fm = FileManager.default
+                try? fm.removeItem(at: pack.installDirectory)
+                try fm.createDirectory(at: pack.installDirectory, withIntermediateDirectories: true)
+                let target = pack.installDirectory.appendingPathComponent(pack.onnxFilename ?? url.lastPathComponent)
+                try fm.copyItem(at: url, to: target)
+                downloadStatus[pack] = nil
+                refreshInstalled()
+            } catch {
+                downloadStatus[pack] = "Import failed: \(error.localizedDescription)"
+            }
+            return
+        }
         guard ext == "mlpackage" || ext == "mlmodelc" else {
             downloadStatus[pack] = "Please select an .mlpackage or .mlmodelc."
             return
@@ -373,7 +522,74 @@ enum DebandFilter {
     }
 }
 
-// MARK: - Tiled Core ML Super Resolution (Real-ESRGAN x4 -> 2× or 4×)
+// MARK: - Tiled ONNX Image Helpers (2× SPAN, NIND JPEG/HEIF Denoise, FFTformer Shake Reduction)
+
+enum OnnxImageHelpers {
+    static func extractRGBA(from image: CGImage) -> Data? {
+        let w = image.width
+        let h = image.height
+        guard w > 0, h > 0 else { return nil }
+        var data = Data(count: w * h * 4)
+        let ok = data.withUnsafeMutableBytes { raw -> Bool in
+            guard let ptr = raw.baseAddress,
+                  let ctx = CGContext(
+                    data: ptr, width: w, height: h,
+                    bitsPerComponent: 8, bytesPerRow: w * 4,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                  ) else { return false }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        return ok ? data : nil
+    }
+
+    static func makeCGImage(rgba: Data, width: Int, height: Int) -> CGImage? {
+        guard width > 0, height > 0, rgba.count >= width * height * 4,
+              let provider = CGDataProvider(data: rgba as CFData) else { return nil }
+        return CGImage(
+            width: width, height: height,
+            bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        )
+    }
+
+    static func blend(original: CGImage, processed: CGImage, strength: Float) -> CGImage {
+        let t = min(1.0, max(0.0, strength))
+        if t >= 0.999 { return processed }
+        if t <= 0.001 { return original }
+        let w = original.width
+        let h = original.height
+        guard processed.width == w, processed.height == h,
+              let a = extractRGBA(from: original),
+              let b = extractRGBA(from: processed) else { return processed }
+        var out = Data(count: w * h * 4)
+        let inv = 1.0 - t
+        a.withUnsafeBytes { aBuf in
+            b.withUnsafeBytes { bBuf in
+                out.withUnsafeMutableBytes { oBuf in
+                    let ap = aBuf.bindMemory(to: UInt8.self)
+                    let bp = bBuf.bindMemory(to: UInt8.self)
+                    let op = oBuf.bindMemory(to: UInt8.self)
+                    let count = w * h * 4
+                    var i = 0
+                    while i < count {
+                        op[i]     = UInt8(min(255, max(0, Int((Float(ap[i]) * inv + Float(bp[i]) * t).rounded()))))
+                        op[i + 1] = UInt8(min(255, max(0, Int((Float(ap[i + 1]) * inv + Float(bp[i + 1]) * t).rounded()))))
+                        op[i + 2] = UInt8(min(255, max(0, Int((Float(ap[i + 2]) * inv + Float(bp[i + 2]) * t).rounded()))))
+                        op[i + 3] = 255
+                        i += 4
+                    }
+                }
+            }
+        }
+        return makeCGImage(rgba: out, width: w, height: h) ?? processed
+    }
+}
+
+// MARK: - Tiled 2× SPAN Super Resolution (2× single pass or 4× chained passes)
 
 enum SuperResolutionService {
     static func upscale(
@@ -382,93 +598,117 @@ enum SuperResolutionService {
         onProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> CGImage {
         guard mode != .off else { return image }
-        let compiledURL = try await AIModelManager.ensureCompiled(.superResolution)
+        guard let modelURL = AIModelPack.superResolution.onnxModelURL else {
+            throw NSError(domain: "SuperResolutionService", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "2× SPAN Super Resolution model is not installed. Download it in Tools → Super Resolution."
+            ])
+        }
 
+        let passes = mode == .x4 ? 2 : 1
         return try await Task.detached(priority: .userInitiated) {
-            let config = MLModelConfiguration()
-            config.computeUnits = .all
-            let model = try MLModel(contentsOf: compiledURL, configuration: config)
-            let desc = model.modelDescription
-            guard let inDesc = desc.inputDescriptionsByName.first,
-                  let outName = desc.outputDescriptionsByName.keys.first else {
-                throw NSError(domain: "SuperResolutionService", code: -1, userInfo: [
-                    NSLocalizedDescriptionKey: "Unexpected Core ML model signature."
-                ])
-            }
-
-            let tileInW = inDesc.value.imageConstraint?.pixelsWide ?? 512
-            let tileInH = inDesc.value.imageConstraint?.pixelsHigh ?? 512
-            let inputName = inDesc.key
-
-            let srcW = image.width
-            let srcH = image.height
-            let modelScale = 4 // Real-ESRGAN x4 native scale
-            let outScale = mode.scale // 2 or 4
-            let outW = srcW * outScale
-            let outH = srcH * outScale
-
-            // Allocate directly at target resolution (2× = 4× less RAM and safely within 16K limits!)
-            guard let canvas = CGContext(
-                data: nil, width: outW, height: outH,
-                bitsPerComponent: 8, bytesPerRow: 0,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else {
-                throw NSError(domain: "SuperResolutionService", code: -2, userInfo: [
-                    NSLocalizedDescriptionKey: "Could not allocate \(outW)×\(outH) output buffer for Super Resolution."
-                ])
-            }
-            canvas.interpolationQuality = .high
-
-            let xRanges = DevelopMath.tileRanges(length: srcW, tileSize: tileInW, overlap: min(24, tileInW / 8))
-            let yRanges = DevelopMath.tileRanges(length: srcH, tileSize: tileInH, overlap: min(24, tileInH / 8))
-            let totalTiles = xRanges.count * yRanges.count
-            let ciCtx = CIContext(options: [.useSoftwareRenderer: false])
-            var doneTiles = 0
-
-            for yr in yRanges {
-                for xr in xRanges {
-                    try autoreleasepool {
-                        let cropRect = CGRect(x: xr.lowerBound, y: yr.lowerBound, width: xr.count, height: yr.count)
-                        guard let tile = image.cropping(to: cropRect),
-                              let paddedBuf = makeUnstretchedPixelBuffer(from: tile, width: tileInW, height: tileInH) else {
-                            return
-                        }
-                        let provider = try MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(pixelBuffer: paddedBuf)])
-                        let output = try model.prediction(from: provider)
-                        guard let outBuf = output.featureValue(for: outName)?.imageBufferValue else { return }
-
-                        let ci = CIImage(cvPixelBuffer: outBuf)
-                        guard let outTile = ciCtx.createCGImage(ci, from: ci.extent) else { return }
-
-                        let validModelW = min(xr.count * modelScale, outTile.width)
-                        let validModelH = min(yr.count * modelScale, outTile.height)
-                        let validCrop = CGRect(x: 0, y: 0, width: validModelW, height: validModelH)
-                        guard let trimmed = outTile.cropping(to: validCrop) else { return }
-
-                        // Draw directly at target 2× (supersampled) or 4× scale into canvas!
-                        let destW = xr.count * outScale
-                        let destH = yr.count * outScale
-                        let destY = outH - (yr.lowerBound * outScale + destH)
-                        canvas.draw(trimmed, in: CGRect(
-                            x: xr.lowerBound * outScale,
-                            y: destY,
-                            width: destW,
-                            height: destH
-                        ))
-                    }
-                    doneTiles += 1
-                    onProgress?(doneTiles, totalTiles)
+            var current = image
+            for pass in 0..<passes {
+                onProgress?(pass, passes)
+                guard let rgba = OnnxImageHelpers.extractRGBA(from: current) else {
+                    throw NSError(domain: "SuperResolutionService", code: -2, userInfo: [
+                        NSLocalizedDescriptionKey: "Could not read pixels for 2× SPAN upscaling."
+                    ])
                 }
+                let result = try runOnnxTiledRgbModel(
+                    modelPath: modelURL.path,
+                    rgba: rgba,
+                    width: UInt32(current.width),
+                    height: UInt32(current.height),
+                    tileSize: 256,
+                    overlap: 16,
+                    scale: 2,
+                    padMultiple: 1
+                )
+                guard let nextCG = OnnxImageHelpers.makeCGImage(
+                    rgba: result.rgba,
+                    width: Int(result.width),
+                    height: Int(result.height)
+                ) else {
+                    throw NSError(domain: "SuperResolutionService", code: -3, userInfo: [
+                        NSLocalizedDescriptionKey: "Failed to create upscaled image."
+                    ])
+                }
+                current = nextCG
+                onProgress?(pass + 1, passes)
             }
+            return current
+        }.value
+    }
+}
 
-            guard let result = canvas.makeImage() else {
-                throw NSError(domain: "SuperResolutionService", code: -3, userInfo: [
-                    NSLocalizedDescriptionKey: "Failed to finalize \(outW)×\(outH) upscaled image."
+// MARK: - JPEG / HEIF AI Denoise (NIND UTNet — non-RAW only)
+
+enum JPEGDenoiseService {
+    static func denoise(image: CGImage, strength: Float = 1.0) async throws -> CGImage {
+        guard let modelURL = AIModelPack.jpegDenoise.onnxModelURL else {
+            throw NSError(domain: "JPEGDenoiseService", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "NIND JPEG/HEIF AI Denoise model is not installed."
+            ])
+        }
+        return try await Task.detached(priority: .userInitiated) {
+            guard let rgba = OnnxImageHelpers.extractRGBA(from: image) else {
+                throw NSError(domain: "JPEGDenoiseService", code: -2, userInfo: [
+                    NSLocalizedDescriptionKey: "Could not read image pixels for AI Denoise."
                 ])
             }
-            return result
+            let result = try runOnnxTiledRgbModel(
+                modelPath: modelURL.path,
+                rgba: rgba,
+                width: UInt32(image.width),
+                height: UInt32(image.height),
+                tileSize: 512,
+                overlap: 32,
+                scale: 1,
+                padMultiple: 16
+            )
+            guard let denoised = OnnxImageHelpers.makeCGImage(
+                rgba: result.rgba,
+                width: Int(result.width),
+                height: Int(result.height)
+            ) else {
+                throw NSError(domain: "JPEGDenoiseService", code: -3, userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to build denoised image."
+                ])
+            }
+            return OnnxImageHelpers.blend(original: image, processed: denoised, strength: strength)
         }.value
+    }
+}
+
+// MARK: - Shake Reduction / Deblur (FFTformer RealBlur-J)
+
+
+// MARK: - GPU .cube 3D LUT Filter (Core Image CIColorCubeWithColorSpace)
+
+enum CubeLUTFilter {
+    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    static func apply(to image: CGImage, lut: ParsedCubeLUT, intensity: Float) -> CGImage {
+        let t = min(1.0, max(0.0, intensity))
+        guard t > 0.001 else { return image }
+        let inputCI = CIImage(cgImage: image)
+        guard let cubeFilter = CIFilter(name: "CIColorCubeWithColorSpace") else { return image }
+        cubeFilter.setValue(inputCI, forKey: kCIInputImageKey)
+        cubeFilter.setValue(lut.dimension, forKey: "inputCubeDimension")
+        cubeFilter.setValue(lut.rgbaData, forKey: "inputCubeData")
+        cubeFilter.setValue(CGColorSpace(name: CGColorSpace.sRGB), forKey: "inputColorSpace")
+        guard let lutCI = cubeFilter.outputImage else { return image }
+
+        let finalCI: CIImage
+        if t < 0.999, let dissolve = CIFilter(name: "CIDissolveTransition") {
+            dissolve.setValue(inputCI, forKey: kCIInputImageKey)
+            dissolve.setValue(lutCI, forKey: kCIInputTargetImageKey)
+            dissolve.setValue(t, forKey: kCIInputTimeKey)
+            finalCI = dissolve.outputImage ?? lutCI
+        } else {
+            finalCI = lutCI
+        }
+        return ciContext.createCGImage(finalCI, from: inputCI.extent) ?? image
     }
 }
 

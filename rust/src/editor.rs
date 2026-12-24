@@ -581,6 +581,80 @@ impl Editor {
         })?
     }
 
+    /// Warps an arbitrary uncropped `[0, 1]²` coverage mask (e.g. live SAM Object
+    /// preview or live Depth Range preview) through RAWmakase's EXACT lens distortion,
+    /// crop, straighten, transform, rotation, and flip pipeline so the on-canvas preview
+    /// aligns 100% pixel-for-pixel with the displayed photo.
+    pub fn warp_mask_preview(
+        &self,
+        key: u64,
+        width: u32,
+        height: u32,
+        coverage: Vec<u8>,
+        max_edge: u32,
+    ) -> Result<MaskOverlay> {
+        let sw = width as usize;
+        let sh = height as usize;
+        if sw == 0 || sh == 0 || coverage.len() < sw * sh {
+            return Err(EditorError::Library {
+                kind: Kind::Invalid,
+                message: "Invalid mask dimensions for preview warp".into(),
+            });
+        }
+        self.read(key, |c| {
+            let recipe = c.session().recipe();
+            let edge = if max_edge == 0 {
+                640
+            } else {
+                max_edge.clamp(64, 2048)
+            };
+            let (out_w_u32, out_h_u32) = c
+                .image()
+                .size_in(recipe, View::Fit(edge))
+                .unwrap_or((width, height));
+            let ow = (out_w_u32 as usize).max(1);
+            let oh = (out_h_u32 as usize).max(1);
+            let mut alpha = vec![0u8; ow * oh];
+            let inv_ow = 1.0 / ow as f32;
+            let inv_oh = 1.0 / oh as f32;
+            let sw_f = (sw - 1) as f32;
+            let sh_f = (sh - 1) as f32;
+
+            for oy in 0..oh {
+                let v = (oy as f32 + 0.5) * inv_oh;
+                let row = oy * ow;
+                for ox in 0..ow {
+                    let u = (ox as f32 + 0.5) * inv_ow;
+                    let [ix, iy] = c.image().view_to_image(recipe, u, v);
+                    if ix < 0.0 || ix > 1.0 || iy < 0.0 || iy > 1.0 {
+                        continue;
+                    }
+                    let fx = (ix * sw_f).clamp(0.0, sw_f);
+                    let fy = (iy * sh_f).clamp(0.0, sh_f);
+                    let x0 = fx.floor() as usize;
+                    let y0 = fy.floor() as usize;
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let y1 = (y0 + 1).min(sh - 1);
+                    let wx = fx - x0 as f32;
+                    let wy = fy - y0 as f32;
+
+                    let v00 = coverage[y0 * sw + x0] as f32;
+                    let v10 = coverage[y0 * sw + x1] as f32;
+                    let v01 = coverage[y1 * sw + x0] as f32;
+                    let v11 = coverage[y1 * sw + x1] as f32;
+                    let top = v00 * (1.0 - wx) + v10 * wx;
+                    let bot = v01 * (1.0 - wx) + v11 * wx;
+                    alpha[row + ox] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            MaskOverlay {
+                width: ow as u32,
+                height: oh as u32,
+                alpha,
+            }
+        })
+    }
+
     pub fn mask_view_to_image(&self, key: u64, u: f32, v: f32) -> Result<MaskPoint> {
         self.read(key, |c| {
             let [x, y] = c.image().view_to_image(c.session().recipe(), u, v);
@@ -1272,6 +1346,289 @@ impl Editor {
                 full.masks.push(extended::make_bitmap_mask_group(
                     name, bitmap_id, bw, bh,
                 ));
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    /// Renders the uncropped, camera-oriented RGB preview frame in `[0, 1]²`
+    /// image space for Phase 2 Smart Masking (BiRefNet, SAM3, MediaPipe).
+    pub fn render_mask_source_frame(&self, key: u64) -> Result<crate::ai_onnx::ProcessedRgbaImage> {
+        let (rgba, width, height) = self.render_mask_input_frame(key)?;
+        Ok(crate::ai_onnx::ProcessedRgbaImage {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    /// Registers an arbitrary `[0..255]` greyscale coverage buffer as a native
+    /// RAWmakase `BitmapMask` (either as a new mask group or as an Add/Subtract/Intersect
+    /// component on `mask_index`).
+    pub fn add_custom_bitmap_mask(
+        &self,
+        key: u64,
+        name: String,
+        mask_index: Option<u32>,
+        op: String,
+        width: u32,
+        height: u32,
+        coverage: Vec<u8>,
+    ) -> Result<ExtendedState> {
+        use rawmakase_model::model::masks::{BITMAP_SAMPLING, BitmapMask, MaskComponent, MaskShape};
+        use rawmakase_model::storage::bitmaps::Bitmap;
+        use rawmakase_model::storage::mask_assets;
+
+        if width == 0 || height == 0 || coverage.len() < (width as usize) * (height as usize) {
+            return Err(EditorError::Library {
+                kind: Kind::Invalid,
+                message: "Invalid custom bitmap mask dimensions".into(),
+            });
+        }
+        let bitmap = Bitmap {
+            width,
+            height,
+            channels: 1,
+            depth: 1,
+            data: coverage[..(width as usize) * (height as usize)].to_vec(),
+        };
+        let bitmap_id = mask_assets::register(bitmap).map_err(|e| EditorError::Library {
+            kind: Kind::Other,
+            message: format!("Failed to register bitmap mask: {e}"),
+        })?;
+
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m_idx) = mask_index {
+                    if let Some(group) = full.masks.get_mut(m_idx as usize) {
+                        let shape = MaskShape::Bitmap(BitmapMask {
+                            id: bitmap_id,
+                            width,
+                            height,
+                            sampling: BITMAP_SAMPLING,
+                            source: None,
+                        });
+                        let mut comp = MaskComponent::new(shape);
+                        comp.op = extended::parse_mask_op(&op);
+                        group.components.push(comp);
+                        return Ok(());
+                    }
+                }
+                full.masks.push(extended::make_bitmap_mask_group(
+                    name, bitmap_id, width, height,
+                ));
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    /// Replaces an existing native `BitmapMask` component's coverage in-place
+    /// (preserving the mask group's local adjustments, invert, amount, and other
+    /// components so users can re-edit SAM Object / Portrait / Refined masks later).
+    pub fn replace_bitmap_mask_component(
+        &self,
+        key: u64,
+        mask_index: u32,
+        comp_index: u32,
+        name: Option<String>,
+        width: u32,
+        height: u32,
+        coverage: Vec<u8>,
+    ) -> Result<ExtendedState> {
+        use rawmakase_model::model::masks::MaskShape;
+        use rawmakase_model::storage::bitmaps::Bitmap;
+        use rawmakase_model::storage::mask_assets;
+
+        if width == 0 || height == 0 || coverage.len() < (width as usize) * (height as usize) {
+            return Err(EditorError::Library {
+                kind: Kind::Invalid,
+                message: "Invalid replacement bitmap mask dimensions".into(),
+            });
+        }
+        let bitmap = Bitmap {
+            width,
+            height,
+            channels: 1,
+            depth: 1,
+            data: coverage[..(width as usize) * (height as usize)].to_vec(),
+        };
+        let new_id = mask_assets::register(bitmap).map_err(|e| EditorError::Library {
+            kind: Kind::Other,
+            message: format!("Failed to register replacement bitmap mask: {e}"),
+        })?;
+
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                let Some(group) = full.masks.get_mut(mask_index as usize) else {
+                    return Ok(());
+                };
+                if let Some(new_name) = name.clone() {
+                    group.name = new_name;
+                }
+                if let Some(comp) = group.components.get_mut(comp_index as usize) {
+                    if let MaskShape::Bitmap(bm) = &mut comp.shape {
+                        bm.id = new_id;
+                        bm.width = width;
+                        bm.height = height;
+                    }
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    /// Reads the raw `[0..255]` coverage buffer of an existing `BitmapMask` component
+    /// (used to cache the original unrefined mask so edge refinements stay non-destructive).
+    pub fn read_bitmap_mask_coverage(
+        &self,
+        key: u64,
+        mask_index: u32,
+        comp_index: u32,
+    ) -> Result<crate::smart_masks::MaskBuffer> {
+        use rawmakase_model::model::masks::MaskShape;
+        use rawmakase_model::storage::mask_assets;
+
+        self.read(key, |c| {
+            let full = extended::decode_full(c.session().recipe())?;
+            let group = full.masks.get(mask_index as usize).ok_or_else(|| EditorError::Library {
+                kind: Kind::Missing,
+                message: "Mask index out of range".into(),
+            })?;
+            let comp = group.components.get(comp_index as usize).ok_or_else(|| EditorError::Library {
+                kind: Kind::Missing,
+                message: "Mask component index out of range".into(),
+            })?;
+            if let MaskShape::Bitmap(bm) = &comp.shape {
+                let existing = mask_assets::resolve_coverage(&bm.id).map_err(|e| EditorError::Library {
+                    kind: Kind::Missing,
+                    message: format!("Could not resolve bitmap mask: {e}"),
+                })?;
+                Ok(crate::smart_masks::MaskBuffer {
+                    width: existing.width,
+                    height: existing.height,
+                    coverage: existing.data.clone(),
+                })
+            } else {
+                Err(EditorError::Library {
+                    kind: Kind::Invalid,
+                    message: "Component is not a bitmap mask".into(),
+                })
+            }
+        })?
+    }
+
+    /// Refines an existing native `BitmapMask` component in-place using
+    /// Morphological Expand/Contract, Gaussian Feathering, and optional
+    /// O(N) Fast Guided Filter edge snapping against the photo's luminance.
+    /// If `source_coverage` is provided, refinement runs non-destructively from
+    /// that original unrefined mask instead of compounding on the previous output.
+    pub fn refine_bitmap_mask(
+        &self,
+        key: u64,
+        mask_index: u32,
+        comp_index: u32,
+        expand_px: i32,
+        feather_px: f32,
+        guided_filter: bool,
+        source_coverage: Option<Vec<u8>>,
+        source_width: u32,
+        source_height: u32,
+    ) -> Result<ExtendedState> {
+        use rawmakase_model::model::masks::MaskShape;
+        use rawmakase_model::storage::bitmaps::Bitmap;
+        use rawmakase_model::storage::mask_assets;
+
+        let guide_frame = if guided_filter {
+            self.render_mask_input_frame(key).ok()
+        } else {
+            None
+        };
+
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                let Some(group) = full.masks.get_mut(mask_index as usize) else {
+                    return Ok(());
+                };
+                let Some(comp) = group.components.get_mut(comp_index as usize) else {
+                    return Ok(());
+                };
+                if let MaskShape::Bitmap(bm) = &mut comp.shape {
+                    let (src_w, src_h, src_data) = if let Some(ref raw) = source_coverage {
+                        if source_width > 0
+                            && source_height > 0
+                            && raw.len() >= (source_width as usize) * (source_height as usize)
+                        {
+                            (
+                                source_width,
+                                source_height,
+                                raw[..(source_width as usize) * (source_height as usize)].to_vec(),
+                            )
+                        } else {
+                            let existing = mask_assets::resolve_coverage(&bm.id).map_err(|e| {
+                                EditorError::Library {
+                                    kind: Kind::Missing,
+                                    message: format!("Could not load bitmap mask for refinement: {e}"),
+                                }
+                            })?;
+                            (existing.width, existing.height, existing.data.clone())
+                        }
+                    } else {
+                        let existing = mask_assets::resolve_coverage(&bm.id).map_err(|e| {
+                            EditorError::Library {
+                                kind: Kind::Missing,
+                                message: format!("Could not load bitmap mask for refinement: {e}"),
+                            }
+                        })?;
+                        (existing.width, existing.height, existing.data.clone())
+                    };
+                    let w = src_w as usize;
+                    let h = src_h as usize;
+                    let mut refined = if expand_px == 0 && feather_px <= 0.01 {
+                        src_data
+                    } else {
+                        crate::smart_masks::morph_and_feather_mask(
+                            &src_data,
+                            w,
+                            h,
+                            expand_px,
+                            feather_px,
+                        )
+                    };
+                    if let Some((ref rgba, gw, gh)) = guide_frame {
+                        let guide_luma = crate::smart_masks::rgba_to_resized_luma(
+                            rgba,
+                            gw as usize,
+                            gh as usize,
+                            w,
+                            h,
+                        );
+                        refined = crate::smart_masks::guided_filter_mask(
+                            &refined,
+                            &guide_luma,
+                            w,
+                            h,
+                            8,
+                            1e-3,
+                        );
+                    }
+                    let new_id = mask_assets::register(Bitmap {
+                        width: src_w,
+                        height: src_h,
+                        channels: 1,
+                        depth: 1,
+                        data: refined,
+                    })
+                    .map_err(|e| EditorError::Library {
+                        kind: Kind::Other,
+                        message: format!("Failed to register refined bitmap mask: {e}"),
+                    })?;
+                    bm.id = new_id;
+                    bm.width = src_w;
+                    bm.height = src_h;
+                }
                 Ok(())
             })
         })?;

@@ -109,10 +109,9 @@ struct DuckDevelopView: View {
                             .frame(width: 340)
                             .frame(maxHeight: .infinity)
                     }
-                    .transition(.move(edge: .trailing))
                 }
             }
-            .animation(panelAnimation, value: model.showInspector)
+            .transaction { $0.animation = nil }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .ignoresSafeArea(edges: isFullScreen ? [] : .top)
@@ -126,7 +125,16 @@ struct DuckDevelopView: View {
             NSApp.keyWindow?.toolbar?.isVisible = true
         }
         .onExitCommand {
-            if model.isWBEyedropperActive {
+            if model.isObjectSelectActive {
+                model.cancelObjectSelectMask()
+            } else if model.isDepthRangePreviewActive {
+                model.endDepthRangePreview()
+            } else if model.isDepthFocusPickerActive {
+                model.isDepthFocusPickerActive = false
+            } else if model.isGuidedPerspectiveActive {
+                model.isGuidedPerspectiveActive = false
+                model.perspectiveGuides = []
+            } else if model.isWBEyedropperActive {
                 model.isWBEyedropperActive = false
             } else if model.isPointColorPickerActive {
                 model.isPointColorPickerActive = false
@@ -146,6 +154,9 @@ struct DuckDevelopView: View {
         }
         .sheet(isPresented: $model.showExtensionsSheet) {
             ExtensionsSheetView()
+        }
+        .sheet(isPresented: $model.showLicensesSheet) {
+            OpenSourceLicensesSheet()
         }
         .onAppear {
             // Stop dragging/pinching inside the canvas from moving the entire window
@@ -198,12 +209,13 @@ struct DuckDevelopView: View {
                     applyZoomAroundCursor(next: next, event: event, window: win)
                     return nil
                 }
-                // Trackpad two-finger scroll pans when zoomed in
+                // Trackpad two-finger scroll pans smoothly when zoomed in
                 guard model.zoomScale > 1.01 else { return event }
-                model.panOffset = CGSize(
+                let rawPan = CGSize(
                     width: model.panOffset.width + event.scrollingDeltaX,
                     height: model.panOffset.height + event.scrollingDeltaY
                 )
+                model.panOffset = clampedPanOffset(rawPan, zoom: model.zoomScale, window: win)
                 return nil
             }
             if keyMonitor == nil {
@@ -386,6 +398,14 @@ struct DuckDevelopView: View {
                 .help("Open Photos or Folder (⌘O)")
                 .accessibilityLabel("Open Photos or Folder")
 
+                Button { model.revealInDuckSort() } label: {
+                    Image(systemName: "square.grid.2x2")
+                        .font(.system(size: 15, weight: .medium))
+                }
+                .buttonStyle(ToolbarHoverButtonStyle())
+                .help(model.pairedSource != nil ? "Open & Reveal Photo in DuckSort (G)" : "Open DuckSort")
+                .accessibilityLabel("Open in DuckSort")
+
                 if model.pairedSource != nil {
                     Button { model.closeAllPhotos() } label: {
                         Image(systemName: "checkmark.circle")
@@ -427,9 +447,19 @@ struct DuckDevelopView: View {
                             value: Binding(
                                 get: { log2(Double(model.zoomScale)) },
                                 set: { nextLog in
+                                    let oldZoom = max(0.01, model.zoomScale)
                                     let next = CGFloat(pow(2.0, nextLog))
+                                    let ratio = next / oldZoom
+                                    let scaledPan = CGSize(
+                                        width: model.panOffset.width * ratio,
+                                        height: model.panOffset.height * ratio
+                                    )
                                     model.zoomScale = next
-                                    if next <= 1.01 { model.panOffset = .zero }
+                                    if let win = NSApp.keyWindow ?? NSApp.windows.first {
+                                        model.panOffset = clampedPanOffset(scaledPan, zoom: next, window: win)
+                                    } else if next <= 1.0 {
+                                        model.panOffset = .zero
+                                    }
                                 }
                             ),
                             range: -1...4
@@ -564,37 +594,7 @@ struct DuckDevelopView: View {
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
                         }
 
-                        Menu {
-                            Button("Undo (⌘Z)") { model.undo() }
-                                .disabled(model.pairedSource == nil)
-                            Button("Redo (⇧⌘Z)") { model.redo() }
-                                .disabled(model.pairedSource == nil)
-                            Divider()
-                            Button("Merge to HDR…") {
-                                model.mergeMode = 0
-                                model.showMergeSheet = true
-                            }
-                            .disabled(model.filmstrip.compactMap(\.source.rawURL).count < 2)
-                            Button("Merge to Panorama…") {
-                                model.mergeMode = 1
-                                model.showMergeSheet = true
-                            }
-                            .disabled(model.filmstrip.compactMap(\.source.rawURL).count < 2)
-                            Button("Plugins…") {
-                                model.showExtensionsSheet = true
-                            }
-                            Divider()
-                            Button("Save Recipe (⌘S)") { model.saveRecipe() }
-                            Button("Revert to Original", role: .destructive) { model.resetAll() }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                                .font(.system(size: 15, weight: .medium))
-                                .frame(width: 30, height: 28)
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .help("More Actions")
-                        .accessibilityLabel("More Actions")
+                        ToolbarMoreActionsButton(model: model)
                     }
                     .padding(.horizontal, 4)
                     .frame(height: 36)
@@ -700,21 +700,32 @@ struct DuckDevelopView: View {
                         && !model.isColorRangePickerActive
                         && !model.isMixerTATActive
                         && !model.isCurveTATActive
+                        && !model.isObjectSelectActive
+                        && !model.isDepthFocusPickerActive
                         && !(model.showInspector && (model.activeTab == .crop || model.activeTab == .masks || model.activeTab == .repair))
 
-                    Group {
-                        if let buf = model.previewBuffer {
-                            MetalPreviewView(buffer: buf, nearestNeighbor: model.zoomScale >= 4)
-                                .allowsHitTesting(false)
-                        } else {
-                            Image(nsImage: img)
-                                .resizable()
-                                .interpolation(model.zoomScale >= 4 ? .none : .high)
-                                .allowsHitTesting(false)
-                        }
+                    // Single fixed-viewport GPU canvas: renders BOTH the base texture AND the 1:1
+                    // native-pixel zoom tile in ONE Metal pass, synchronized with Core Animation so
+                    // zoom, pan, Repair strokes, Masks, and Crop overlays never drift or jolt.
+                    if let buf = model.previewBuffer {
+                        MetalPreviewView(
+                            buffer: buf,
+                            viewportSize: geo.size,
+                            imageRect: imgRect,
+                            regionBuffer: model.zoomScale > 1.2 ? model.regionBuffer : nil,
+                            regionNormRect: model.zoomScale > 1.2 ? model.regionRectNormalized : nil,
+                            nearestNeighbor: model.zoomScale >= 6
+                        )
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .allowsHitTesting(false)
+                    } else {
+                        Image(nsImage: img)
+                            .resizable()
+                            .interpolation(model.zoomScale >= 6 ? .none : .high)
+                            .frame(width: imgRect.width, height: imgRect.height)
+                            .position(x: imgRect.midX, y: imgRect.midY)
+                            .allowsHitTesting(false)
                     }
-                    .frame(width: imgRect.width, height: imgRect.height)
-                    .position(x: imgRect.midX, y: imgRect.midY)
 
                     // Single persistent gesture layer above MTKView (never swaps on canPan, never blocks Crop/Masks!)
                     let allowCanvasGestures = !model.isWBEyedropperActive
@@ -722,6 +733,8 @@ struct DuckDevelopView: View {
                         && !model.isColorRangePickerActive
                         && !model.isMixerTATActive
                         && !model.isCurveTATActive
+                        && !model.isObjectSelectActive
+                        && !model.isDepthFocusPickerActive
                         && !(model.showInspector && (model.activeTab == .crop || model.activeTab == .masks || model.activeTab == .repair))
                     if allowCanvasGestures {
                         Color.clear
@@ -740,31 +753,16 @@ struct DuckDevelopView: View {
                                         guard canPan else { return }
                                         if panStartOffset == nil { panStartOffset = model.panOffset }
                                         let base = panStartOffset ?? .zero
-                                        model.panOffset = CGSize(
+                                        let rawPan = CGSize(
                                             width: base.width + val.translation.width,
                                             height: base.height + val.translation.height
                                         )
+                                        model.panOffset = clampedPanOffset(rawPan, zoom: model.zoomScale, availRect: availRect)
                                     }
                                     .onEnded { _ in
                                         panStartOffset = nil
                                     }
                             )
-                    }
-
-                    // Razor-sharp 100% native-pixel Metal tile overlay when zoomed in!
-                    if model.zoomScale > 1.05,
-                       let regImg = model.regionImage,
-                       let norm = model.regionRectNormalized {
-                        let regW = norm.width * imgRect.width
-                        let regH = norm.height * imgRect.height
-                        let regMidX = imgRect.minX + norm.midX * imgRect.width
-                        let regMidY = imgRect.minY + norm.midY * imgRect.height
-                        Image(nsImage: regImg)
-                            .resizable()
-                            .interpolation(model.zoomScale >= 6 ? .none : .high)
-                            .frame(width: regW, height: regH)
-                            .position(x: regMidX, y: regMidY)
-                            .allowsHitTesting(false)
                     }
 
                     // Before / After overlay (Full Before or Split Compare divider)
@@ -874,10 +872,11 @@ struct DuckDevelopView: View {
                                     .onChanged { val in
                                         if panStartOffset == nil { panStartOffset = model.panOffset }
                                         let base = panStartOffset ?? .zero
-                                        model.panOffset = CGSize(
+                                        let rawPan = CGSize(
                                             width: base.width + val.translation.width,
                                             height: base.height + val.translation.height
                                         )
+                                        model.panOffset = clampedPanOffset(rawPan, zoom: model.zoomScale, availRect: availRect)
                                     }
                                     .onEnded { _ in
                                         panStartOffset = nil
@@ -885,9 +884,9 @@ struct DuckDevelopView: View {
                             )
                     }
 
-                    // Interactive Repair / Clone painting overlay when Repair tab is active
+                    // Interactive Repair / Clone painting overlay when Repair tab is active (and neither Liquify nor Skin Retouch is active)
                     // Strictly viewport-sized (geo.size) so hover, drag, cursor ring, and strokes share ONE exact coordinate space at any zoom!
-                    if model.showInspector && model.activeTab == .repair {
+                    if model.showInspector && model.activeTab == .repair && !model.isSkinRetouchActive {
                         RepairPaintingOverlay(model: model, viewportSize: geo.size, imageRect: imgRect)
                     }
                 } else if model.isLoading {
@@ -910,17 +909,13 @@ struct DuckDevelopView: View {
     private func applyZoomAroundCursor(next: CGFloat, event: NSEvent, window: NSWindow) {
         let oldZoom = model.zoomScale
         guard oldZoom > 0, next != oldZoom else { return }
-        if next <= 1.01 {
-            model.zoomScale = next
-            model.panOffset = .zero
-            return
-        }
         let contentH = window.contentLayoutRect.height
         let inspectorWidth: CGFloat = model.showInspector ? 341 : 0
         let canvasW = canvasSizeBox.size.width > 0 ? canvasSizeBox.size.width : max(1, window.contentLayoutRect.width - inspectorWidth)
         let canvasH = canvasSizeBox.size.height > 0 ? canvasSizeBox.size.height : contentH
         let bottomInset: CGFloat = model.filmstrip.count > 1 ? 96 : 16
         let availH = max(1, canvasH - bottomInset)
+        let availRect = CGRect(x: 0, y: 8, width: canvasW, height: availH)
         let canvasTopY = contentH - canvasH
         let centerX = canvasW / 2
         let centerYFromTop = canvasTopY + 8 + availH / 2
@@ -932,10 +927,40 @@ struct DuckDevelopView: View {
 
         let ratio = next / oldZoom
         let oldPan = model.panOffset
-        model.zoomScale = next
-        model.panOffset = CGSize(
+        let rawPan = CGSize(
             width: dx - (dx - oldPan.width) * ratio,
             height: dy - (dy - oldPan.height) * ratio
+        )
+        model.zoomScale = next
+        model.panOffset = clampedPanOffset(rawPan, zoom: next, availRect: availRect)
+    }
+
+    private func clampedPanOffset(_ pan: CGSize, zoom: CGFloat, window: NSWindow) -> CGSize {
+        let contentH = window.contentLayoutRect.height
+        let inspectorWidth: CGFloat = model.showInspector ? 341 : 0
+        let canvasW = canvasSizeBox.size.width > 0 ? canvasSizeBox.size.width : max(1, window.contentLayoutRect.width - inspectorWidth)
+        let canvasH = canvasSizeBox.size.height > 0 ? canvasSizeBox.size.height : contentH
+        let bottomInset: CGFloat = model.filmstrip.count > 1 ? 96 : 16
+        let availRect = CGRect(x: 0, y: 8, width: canvasW, height: max(1, canvasH - bottomInset))
+        return clampedPanOffset(pan, zoom: zoom, availRect: availRect)
+    }
+
+    private func clampedPanOffset(_ pan: CGSize, zoom: CGFloat, availRect: CGRect) -> CGSize {
+        guard zoom > 1.0, let img = model.previewImage, img.size.width > 0, img.size.height > 0 else {
+            return .zero
+        }
+        let pad: CGFloat = 16
+        let maxW = max(1, availRect.width - pad * 2)
+        let maxH = max(1, availRect.height - pad * 2)
+        let baseScale = min(maxW / img.size.width, maxH / img.size.height)
+        let scaledW = img.size.width * baseScale * zoom
+        let scaledH = img.size.height * baseScale * zoom
+        // Continuously shrinks to 0 as zoom -> 1.0, so zooming back out glides smoothly to center with zero snap!
+        let maxPanX = max(0, (scaledW - maxW) / 2)
+        let maxPanY = max(0, (scaledH - maxH) / 2)
+        return CGSize(
+            width: min(maxPanX, max(-maxPanX, pan.width)),
+            height: min(maxPanY, max(-maxPanY, pan.height))
         )
     }
 
@@ -1009,6 +1034,8 @@ struct DuckDevelopView: View {
                         CropPanelView(model: model)
                     case .masks:
                         MaskingPanelView(model: model)
+                    case .depth:
+                        DepthPanelView(model: model)
                     case .repair:
                         RepairPanelView(model: model)
                     case .history:
@@ -1157,6 +1184,7 @@ struct ExportOptionsSheet: View {
     private func subtitle(for fmt: ExportFormat) -> String {
         switch fmt {
         case .jpeg: return "Universal • Small file"
+        case .heif: return "Apple HEIC • Compact & sharp"
         case .tiff: return "Lossless 16-bit • Print"
         case .jxl: return "Next-gen • High efficiency"
         }
@@ -1359,9 +1387,12 @@ struct PrecisionSliderTrack: View {
                     Capsule()
                         .fill(Color.primary.opacity(0.14))
                         .frame(height: 4)
-                    // Active fill from default tick to thumb
-                    let fillStart = min(defaultX, thumbX + thumbDiameter * 0.5)
-                    let fillWidth = abs((thumbX + thumbDiameter * 0.5) - defaultX)
+                    // Active fill from default tick to thumb (flush to track edge when unipolar!)
+                    let thumbCenter = thumbX + thumbDiameter * 0.5
+                    let anchorX: CGFloat = defaultPosition <= 0.001 ? 0 : (defaultPosition >= 0.999 ? w : defaultX)
+                    let endX: CGFloat = shown >= 0.999 ? w : (shown <= 0.001 ? 0 : thumbCenter)
+                    let fillStart = min(anchorX, endX)
+                    let fillWidth = abs(endX - anchorX)
                     Capsule()
                         .fill(Color.accentColor.opacity(0.85))
                         .frame(width: max(0, fillWidth), height: 4)
@@ -1819,12 +1850,107 @@ struct ToolbarHoverButtonStyle: ButtonStyle {
             .background(
                 Capsule().fill(
                     configuration.isPressed
-                        ? Color.white.opacity(0.22)
-                        : (isHovered ? Color.white.opacity(0.14) : (isSelected ? selectedTint.opacity(0.22) : Color.clear))
+                        ? selectedTint.opacity(0.28)
+                        : (isSelected ? selectedTint.opacity(0.22) : (isHovered ? Color.white.opacity(0.14) : Color.clear))
                 )
             )
+            .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
+            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
             .contentShape(Capsule())
             .onHover { isHovered = $0 }
+    }
+}
+
+private final class ToolbarMenuActionTarget: NSObject {
+    let handler: () -> Void
+    init(_ handler: @escaping () -> Void) { self.handler = handler }
+    @objc func invoke() { handler() }
+}
+
+private final class FlippedMenuAnchorView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+private struct MenuAnchorRepresentable: NSViewRepresentable {
+    let onView: (NSView) -> Void
+    func makeNSView(context: Context) -> NSView {
+        let v = FlippedMenuAnchorView()
+        DispatchQueue.main.async { onView(v) }
+        return v
+    }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+struct ToolbarMoreActionsButton: View {
+    @ObservedObject var model: DuckDevelopModel
+    @State private var isOpen = false
+    @State private var anchorView: NSView?
+
+    var body: some View {
+        Button {
+            isOpen = true
+            DispatchQueue.main.async {
+                showMenu()
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(isOpen ? Color.accentColor : .primary)
+        }
+        .buttonStyle(ToolbarHoverButtonStyle(isSelected: isOpen))
+        .background(MenuAnchorRepresentable { anchorView = $0 })
+        .help("More Actions")
+        .accessibilityLabel("More Actions")
+        .accessibilityAddTraits(isOpen ? .isSelected : [])
+    }
+
+    private func makeItem(
+        _ title: String,
+        enabled: Bool = true,
+        destructive: Bool = false,
+        action: @escaping () -> Void
+    ) -> NSMenuItem {
+        let target = ToolbarMenuActionTarget(action)
+        let item = NSMenuItem(title: title, action: #selector(ToolbarMenuActionTarget.invoke), keyEquivalent: "")
+        item.target = target
+        item.representedObject = target
+        item.isEnabled = enabled
+        if destructive {
+            item.attributedTitle = NSAttributedString(
+                string: title,
+                attributes: [.foregroundColor: NSColor.systemRed]
+            )
+        }
+        return item
+    }
+
+    private func showMenu() {
+        defer { isOpen = false }
+        guard let anchor = anchorView else { return }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let hasPhoto = model.pairedSource != nil
+        let canMerge = model.filmstrip.compactMap(\.source.rawURL).count >= 2
+
+        menu.addItem(makeItem("Undo (⌘Z)", enabled: hasPhoto) { model.undo() })
+        menu.addItem(makeItem("Redo (⇧⌘Z)", enabled: hasPhoto) { model.redo() })
+        menu.addItem(.separator())
+        menu.addItem(makeItem("Merge to HDR…", enabled: canMerge) {
+            model.mergeMode = 0
+            model.showMergeSheet = true
+        })
+        menu.addItem(makeItem("Merge to Panorama…", enabled: canMerge) {
+            model.mergeMode = 1
+            model.showMergeSheet = true
+        })
+        menu.addItem(makeItem("Plugins…") { model.showExtensionsSheet = true })
+        menu.addItem(makeItem("Open-Source Licenses…") { model.showLicensesSheet = true })
+        menu.addItem(.separator())
+        menu.addItem(makeItem("Save Recipe (⌘S)") { model.saveRecipe() })
+        menu.addItem(makeItem("Revert to Original", destructive: true) { model.resetAll() })
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height + 6), in: anchor)
     }
 }
 

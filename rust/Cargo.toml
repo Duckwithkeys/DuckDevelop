@@ -34,6 +34,8 @@ rawmakase-selection = { path = "../vendor/rawmakase/crates/rawmakase-selection" 
 rawmakase-denoise = { path = "../vendor/rawmakase/crates/rawmakase-denoise" }
 rawmakase-install = { path = "../vendor/rawmakase/crates/rawmakase-install" }
 rawmakase-protocol = { path = "../vendor/rawmakase/crates/rawmakase-protocol" }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "coreml", "half"] }
+half = "2.7"
 uniffi = "0.33"
 
 [profile.dev]
