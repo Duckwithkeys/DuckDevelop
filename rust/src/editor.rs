@@ -642,32 +642,41 @@ impl Editor {
             let sw_f = (sw - 1) as f32;
             let sh_f = (sh - 1) as f32;
 
+            // Batch-map all (u, v) pixel centers in ONE ViewMapping::new() call instead of
+            // reconstructing LensMap on every single pixel (~270k times for a 640px preview).
+            let mut points_uv = Vec::with_capacity(ow * oh * 2);
             for oy in 0..oh {
                 let v = (oy as f32 + 0.5) * inv_oh;
-                let row = oy * ow;
                 for ox in 0..ow {
                     let u = (ox as f32 + 0.5) * inv_ow;
-                    let [ix, iy] = c.image().view_to_image(recipe, u, v);
-                    if !(0.0..=1.0).contains(&ix) || !(0.0..=1.0).contains(&iy) {
-                        continue;
-                    }
-                    let fx = (ix * sw_f).clamp(0.0, sw_f);
-                    let fy = (iy * sh_f).clamp(0.0, sh_f);
-                    let x0 = fx.floor() as usize;
-                    let y0 = fy.floor() as usize;
-                    let x1 = (x0 + 1).min(sw - 1);
-                    let y1 = (y0 + 1).min(sh - 1);
-                    let wx = fx - x0 as f32;
-                    let wy = fy - y0 as f32;
-
-                    let v00 = coverage[y0 * sw + x0] as f32;
-                    let v10 = coverage[y0 * sw + x1] as f32;
-                    let v01 = coverage[y1 * sw + x0] as f32;
-                    let v11 = coverage[y1 * sw + x1] as f32;
-                    let top = v00 * (1.0 - wx) + v10 * wx;
-                    let bot = v01 * (1.0 - wx) + v11 * wx;
-                    alpha[row + ox] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+                    points_uv.push(u);
+                    points_uv.push(v);
                 }
+            }
+            let mapped = c.image().view_points_to_image(recipe, &points_uv);
+
+            for (idx, xy) in mapped.chunks_exact(2).enumerate() {
+                let ix = xy[0];
+                let iy = xy[1];
+                if !(0.0..=1.0).contains(&ix) || !(0.0..=1.0).contains(&iy) {
+                    continue;
+                }
+                let fx = (ix * sw_f).clamp(0.0, sw_f);
+                let fy = (iy * sh_f).clamp(0.0, sh_f);
+                let x0 = fx.floor() as usize;
+                let y0 = fy.floor() as usize;
+                let x1 = (x0 + 1).min(sw - 1);
+                let y1 = (y0 + 1).min(sh - 1);
+                let wx = fx - x0 as f32;
+                let wy = fy - y0 as f32;
+
+                let v00 = coverage[y0 * sw + x0] as f32;
+                let v10 = coverage[y0 * sw + x1] as f32;
+                let v01 = coverage[y1 * sw + x0] as f32;
+                let v11 = coverage[y1 * sw + x1] as f32;
+                let top = v00 * (1.0 - wx) + v10 * wx;
+                let bot = v01 * (1.0 - wx) + v11 * wx;
+                alpha[idx] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
             }
             MaskOverlay {
                 width: ow as u32,

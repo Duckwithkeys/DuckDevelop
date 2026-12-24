@@ -691,36 +691,53 @@ final class DuckDevelopModel: ObservableObject {
         }
     }
 
+    private var depthRangePreviewTask: Task<Void, Never>?
+
     func updateDepthRangePreview() {
+        depthRangePreviewTask?.cancel()
         guard isDepthRangePreviewActive, let depthMap = cachedMaskSpaceDepthMap,
               let editor, let key = currentKey else { return }
-        let mask = buildDepthRangeMask(
-            depth: depthMap.depth,
-            width: depthMap.width,
-            height: depthMap.height,
-            farBound: depthRangeFarBound,
-            nearBound: depthRangeNearBound,
-            feather: depthRangeFeather,
-            invert: depthRangeInvert
-        )
-        if let warped = try? editor.warpMaskPreview(
-            key: key,
-            width: mask.width,
-            height: mask.height,
-            coverage: mask.coverage,
-            maxEdge: 640
-        ) {
-            depthRangePreviewImage = Self.makeRubyMaskOverlay(
-                coverage: warped.alpha,
-                width: Int(warped.width),
-                height: Int(warped.height)
+        let farBound = depthRangeFarBound
+        let nearBound = depthRangeNearBound
+        let feather = depthRangeFeather
+        let invert = depthRangeInvert
+
+        depthRangePreviewTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let mask = buildDepthRangeMask(
+                depth: depthMap.depth,
+                width: depthMap.width,
+                height: depthMap.height,
+                farBound: farBound,
+                nearBound: nearBound,
+                feather: feather,
+                invert: invert
             )
-        } else {
-            depthRangePreviewImage = Self.makeRubyMaskOverlay(
+            if Task.isCancelled { return }
+            let preview: NSImage?
+            if let warped = try? editor.warpMaskPreview(
+                key: key,
+                width: mask.width,
+                height: mask.height,
                 coverage: mask.coverage,
-                width: Int(mask.width),
-                height: Int(mask.height)
-            )
+                maxEdge: 640
+            ) {
+                preview = Self.makeRubyMaskOverlay(
+                    coverage: warped.alpha,
+                    width: Int(warped.width),
+                    height: Int(warped.height)
+                )
+            } else {
+                preview = Self.makeRubyMaskOverlay(
+                    coverage: mask.coverage,
+                    width: Int(mask.width),
+                    height: Int(mask.height)
+                )
+            }
+            if Task.isCancelled { return }
+            await MainActor.run {
+                guard let self, self.currentKey == key, self.isDepthRangePreviewActive else { return }
+                self.depthRangePreviewImage = preview
+            }
         }
     }
 
@@ -740,6 +757,8 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     func endDepthRangePreview() {
+        depthRangePreviewTask?.cancel()
+        depthRangePreviewTask = nil
         isDepthRangePreviewActive = false
         depthRangePreviewImage = nil
     }

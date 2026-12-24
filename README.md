@@ -2,7 +2,7 @@
 
 A **Develop-only**, native **macOS SwiftUI + Liquid Glass** RAW photo editor built as a companion to [**DuckSort**](https://github.com/Duckwithkeys/DuckSort), powered by [**RAWmakase**](https://github.com/pch/rawmakase)'s Rust + Metal + ONNX engine (`vendor/rawmakase`) via UniFFI.
 
-> **v0.2.2 — Reliability, Data Safety & Engine Hardening!** Actively evolving — contributions, bug reports, and ideas are very welcome.
+> **v0.2.3 — Instant Mask Previews (Fixed Beachball Hang)!** Actively evolving — contributions, bug reports, and ideas are very welcome.
 >
 > **100% open source (MIT)** — huge thanks to the [RAWmakase](https://github.com/pch/rawmakase) team and contributors for the fast, cross-platform Rust/Metal developing engine that powers DuckDevelop.
 
@@ -10,7 +10,7 @@ A **Develop-only**, native **macOS SwiftUI + Liquid Glass** RAW photo editor bui
 
 ## Release Notes
 
-See [CHANGELOG.md](CHANGELOG.md) for the full version history (currently **v0.2.2**).
+See [CHANGELOG.md](CHANGELOG.md) for the full version history (currently **v0.2.3**).
 
 ---
 
@@ -67,7 +67,7 @@ Most photo editors try to do everything in one heavy catalog app. DuckDevelop de
 
 ## Download
 
-Grab the latest macOS release from [GitHub Releases](https://github.com/Duckwithkeys/DuckDevelop/releases) (**`DuckDevelop-v0.2.2.dmg`** — currently **v0.2.2**).
+Grab the latest macOS release from [GitHub Releases](https://github.com/Duckwithkeys/DuckDevelop/releases) (**`DuckDevelop-v0.2.3.dmg`** — currently **v0.2.3**).
 
 - Companion app: [**DuckSort**](https://github.com/Duckwithkeys/DuckSort/releases)
 

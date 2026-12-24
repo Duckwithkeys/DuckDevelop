@@ -2,6 +2,10 @@
 
 All notable changes to **DuckDevelop** are documented in this file.
 
+## [0.2.3] — 2026-12-24
+
+- **Fixed Mask Preview Beachball Hang** — switched `warp_mask_preview` in Rust to batch-map all pixels in a single `view_points_to_image` call (constructing `ViewMapping`/`LensMap` once instead of ~273k times per frame) and moved `updateDepthRangePreview()` off the main thread into a cancellable detached task, eliminating multi-second UI freezes in Depth Range and SAM Object masks.
+
 ## [0.2.2] — 2026-12-24
 
 - **Data Safety & Export Reliability** — stopped silent `.duckdevelop` sidecar deletion on open/save (sidecars are only removed on explicit Reset All), propagated sidecar load errors in Rust `Editor::open`, unified Undo/Redo across Rust engine, FX, Repair, and metadata domains, and routed batch & DuckSort headless exports through a shared FX-aware atomic export pipeline on a dedicated `Editor` instance.
