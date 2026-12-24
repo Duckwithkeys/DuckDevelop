@@ -117,6 +117,8 @@ struct FilmstripItem: Identifiable, Equatable {
     let id = UUID()
     let source: PairedPhotoSource
     var thumbnail: NSImage?
+    var rating: Int = 0
+    var flag: PhotoFlag = .none
 }
 
 struct HistoryEntry: Identifiable, Sendable {
@@ -1211,6 +1213,7 @@ final class DuckDevelopModel: ObservableObject {
     @Published var showScopeHUD = true
     @Published var isAutoToneApplied = false
     private var autoToneAppliedKeys: Set<String> = []
+    private var preAutoToneValues: [String: Float] = [:]
 
     private var currentAutoToneKey: String? {
         pairedSource?.recipeSidecarURL?.path ?? pairedSource?.activeURL?.path
@@ -2386,7 +2389,13 @@ final class DuckDevelopModel: ObservableObject {
             let pair = PairedPhotoSource.discover(for: url)
             let stemKey = (pair.rawURL ?? pair.jpegURL)?.deletingPathExtension().path.lowercased() ?? url.path.lowercased()
             if seenStems.insert(stemKey).inserted {
-                items.append(FilmstripItem(source: pair, thumbnail: nil))
+                let xmpMeta = pair.xmpSidecarURL.map { XMPRatingFlagStore.read(from: $0) }
+                items.append(FilmstripItem(
+                    source: pair,
+                    thumbnail: nil,
+                    rating: xmpMeta?.rating ?? 0,
+                    flag: xmpMeta?.flag ?? .none
+                ))
             }
         }
         guard !items.isEmpty else {
@@ -2736,6 +2745,9 @@ final class DuckDevelopModel: ObservableObject {
     func setRating(_ newRating: Int) {
         let clamped = min(5, max(0, newRating))
         rating = (rating == clamped) ? 0 : clamped
+        if currentFilmstripIndex >= 0 && currentFilmstripIndex < filmstrip.count {
+            filmstrip[currentFilmstripIndex].rating = rating
+        }
         if let xmp = pairedSource?.xmpSidecarURL {
             XMPRatingFlagStore.write(rating: rating, flag: flag, to: xmp)
             notifyDuckSortXMPUpdated(xmpURL: xmp)
@@ -2745,6 +2757,9 @@ final class DuckDevelopModel: ObservableObject {
 
     func setFlag(_ newFlag: PhotoFlag) {
         flag = (flag == newFlag) ? .none : newFlag
+        if currentFilmstripIndex >= 0 && currentFilmstripIndex < filmstrip.count {
+            filmstrip[currentFilmstripIndex].flag = flag
+        }
         if let xmp = pairedSource?.xmpSidecarURL {
             XMPRatingFlagStore.write(rating: rating, flag: flag, to: xmp)
             notifyDuckSortXMPUpdated(xmpURL: xmp)
@@ -2766,12 +2781,17 @@ final class DuckDevelopModel: ObservableObject {
         )
     }
 
-    func revealInDuckSort() {
-        if let url = pairedSource?.activeURL {
+    func revealInFinder(url: URL? = nil) {
+        guard let target = url ?? pairedSource?.activeURL else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([target])
+    }
+
+    func revealInDuckSort(url: URL? = nil) {
+        if let target = url ?? pairedSource?.activeURL {
             DistributedNotificationCenter.default().postNotificationName(
                 Notification.Name("com.ducksort.duckdevelop.reveal"),
                 object: nil,
-                userInfo: ["photoPath": url.path],
+                userInfo: ["photoPath": target.path],
                 deliverImmediately: true
             )
         }
@@ -2818,6 +2838,9 @@ final class DuckDevelopModel: ObservableObject {
 
     func setControl(id: String, value: Float, held: Bool) {
         guard let editor, let key = currentKey else { return }
+        if isAutoToneApplied {
+            clearAutoToneBadge()
+        }
         if let updated = try? editor.setParameter(key: key, name: id, value: value, held: held) {
             controls[updated.id] = updated
             if !held {
@@ -2834,13 +2857,55 @@ final class DuckDevelopModel: ObservableObject {
         }
     }
 
+    private func clearAutoToneBadge() {
+        isAutoToneApplied = false
+        preAutoToneValues.removeAll()
+        if let k = currentAutoToneKey { autoToneAppliedKeys.remove(k) }
+    }
+
+    func toggleAutoTone() {
+        guard let editor, let key = currentKey else { return }
+        if isAutoToneApplied {
+            // Turn Auto Tone OFF by restoring the exact control values captured right before Auto Tone
+            let saved = preAutoToneValues
+            clearAutoToneBadge()
+            if !saved.isEmpty {
+                var changed = false
+                for (id, prevVal) in saved {
+                    if let cur = controls[id], abs(cur.value - prevVal) > 1e-4 {
+                        if let updated = try? editor.setParameter(key: key, name: id, value: prevVal, held: false) {
+                            controls[updated.id] = updated
+                            changed = true
+                        }
+                    }
+                }
+                if changed {
+                    history = editor.history()
+                    recordHistory("Auto Tone Off")
+                    scheduleAutoSave()
+                    statusBanner = "Auto Enhance off"
+                }
+            } else if let st = try? editor.undo(key: key) {
+                apply(state: st)
+                recordHistory("Auto Tone Off")
+                scheduleAutoSave()
+                statusBanner = "Auto Enhance off"
+            }
+            return
+        }
+        applyAutoTone()
+    }
+
     func applyAutoTone() {
         guard let editor, let key = currentKey else { return }
+        let before = controls.mapValues(\.value)
         if let st = try? editor.autoTone(key: key) {
             apply(state: st)
+            preAutoToneValues = before
             isAutoToneApplied = true
             if let k = currentAutoToneKey { autoToneAppliedKeys.insert(k) }
             recordHistory("Auto Tone")
+            scheduleAutoSave()
         }
     }
 
@@ -3049,6 +3114,33 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     // MARK: - Crop, Straighten & Orientation
+
+    func handleTabTransition(from oldTab: DevelopInspectorTab, to newTab: DevelopInspectorTab) {
+        guard oldTab != newTab else { return }
+        showInspector = true
+        isEditingMaskSlider = false
+        isColorRangePickerActive = false
+        isSpacePanning = false
+        if oldTab == .crop, let box = draftCrop, let editor, let key = currentKey {
+            draftCrop = nil
+            preCropSnapshot = nil
+            if let ext = try? editor.setCrop(key: key, left: box.l, top: box.t, right: box.r, bottom: box.b, held: false) {
+                extended = ext
+                recordHistory("Crop")
+            }
+        }
+        if newTab == .crop {
+            previousTab = oldTab
+            let cur = extended?.crop
+            let box = (l: cur?.left ?? 0, t: cur?.top ?? 0, r: cur?.right ?? 1, b: cur?.bottom ?? 1)
+            preCropSnapshot = box
+            draftCrop = box
+            if let editor, let key = currentKey, (box.l > 0.001 || box.t > 0.001 || box.r < 0.999 || box.b < 0.999) {
+                _ = try? editor.setCrop(key: key, left: 0, top: 0, right: 1, bottom: 1, held: true)
+            }
+        }
+        if newTab == .masks { refreshModelStatuses() }
+    }
 
     func enterTab(_ tab: DevelopInspectorTab) {
         guard tab != activeTab else { return }
@@ -4659,6 +4751,16 @@ final class DuckDevelopModel: ObservableObject {
     private func recordHistory(_ title: String) {
         if title != "Reset All Edits" && title != "Undo" && title != "Redo" {
             pendingResetSidecarDeletion = false
+        }
+        // Any real edit after Auto Tone clears the Auto Tone active state (keeping the user's edits)
+        let isNonEditHistory = title == "Auto Tone"
+            || title == "Auto Tone Off"
+            || title == "Opened"
+            || title.hasPrefix("Rated ")
+            || title == "Cleared Star Rating"
+            || title.hasPrefix("Flag: ")
+        if isAutoToneApplied && !isNonEditHistory {
+            clearAutoToneBadge()
         }
         if currentHistoryIndex >= 0 && currentHistoryIndex < historyEntries.count - 1 {
             historyEntries.removeSubrange((currentHistoryIndex + 1)...)

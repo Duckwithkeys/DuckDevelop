@@ -73,9 +73,31 @@ private struct DuckGlassPanelModifier: ViewModifier {
     }
 }
 
+private struct DuckGlassTintedCapsuleModifier: ViewModifier {
+    let tint: Color
+    let interactive: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            if interactive {
+                content.glassEffect(.regular.tint(tint).interactive(), in: .capsule)
+            } else {
+                content.glassEffect(.regular.tint(tint), in: .capsule)
+            }
+        } else {
+            content.background(reduceTransparency ? tint : tint.opacity(0.92), in: Capsule())
+        }
+    }
+}
+
 extension View {
     func duckGlassCapsule(interactive: Bool = false) -> some View {
         modifier(DuckGlassCapsuleModifier(interactive: interactive))
+    }
+
+    func duckGlassTintedCapsule(_ tint: Color, interactive: Bool = true) -> some View {
+        modifier(DuckGlassTintedCapsuleModifier(tint: tint, interactive: interactive))
     }
 
     func duckGlassPanel(cornerRadius: CGFloat = 18) -> some View {
