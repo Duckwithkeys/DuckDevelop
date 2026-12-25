@@ -420,6 +420,21 @@ final class DuckDevelopModel {
     private var retouchFXTask: Task<Void, Never>? = nil
 
     private var baseRenderedCG: CGImage? = nil
+
+    /// Returns `baseRenderedCG` if already built, or lazily wraps `latestFrameRGBA` on demand
+    /// so normal RAW editing stays zero-NSImage while Depth Studio, LUTs, Skin Retouch, and
+    /// JPEG AI Denoise always have a valid CGImage the instant they are enabled.
+    private func ensureBaseRenderedCG() -> CGImage? {
+        if let base = baseRenderedCG { return base }
+        guard let rgba = latestFrameRGBA, latestFrameWidth > 0, latestFrameHeight > 0 else { return nil }
+        let cg = OnnxImageHelpers.makeCGImage(
+            rgba: rgba,
+            width: Int(latestFrameWidth),
+            height: Int(latestFrameHeight)
+        )
+        baseRenderedCG = cg
+        return cg
+    }
     private var cachedJPEGDenoisedCG: CGImage? = nil
     private var fxTask: Task<Void, Never>? = nil
 
@@ -582,7 +597,7 @@ final class DuckDevelopModel {
 
     func scheduleDepthEffectsRender(held: Bool) {
         guard depthFX.isActive,
-              let base = baseRenderedCG,
+              let base = ensureBaseRenderedCG(),
               let expectedKey = currentKey,
               let modelURL = AIModelPack.depthAnythingV2.onnxModelURL else { return }
         let fxSnapshot = depthFX
@@ -889,7 +904,7 @@ final class DuckDevelopModel {
     func scheduleJPEGDenoiseRender(debounceMs: UInt64 = 0, recordHistoryOnComplete: Bool = false) {
         let isRAW = (pairedSource?.active == .raw && pairedSource?.rawURL != nil)
         guard !isRAW, jpegDenoiseEnabled, AIModelManager.shared.isInstalled(.jpegDenoise) else { return }
-        guard let base = baseRenderedCG ?? currentPreviewNSImage()?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        guard let base = ensureBaseRenderedCG() ?? currentPreviewNSImage()?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
         fxTask?.cancel()
         if debounceMs == 0 {
             isRunningJPEGDenoise = true
@@ -1045,7 +1060,7 @@ final class DuckDevelopModel {
             recompositePreviewFX()
             return
         }
-        guard let base = baseRenderedCG, let expectedKey = currentKey else { return }
+        guard let base = ensureBaseRenderedCG(), let expectedKey = currentKey else { return }
         let skin = skinRetouchStrokes.map {
             SkinRetouchStrokeFfi(radius: $0.radius, strength: $0.strength, texturePreserve: $0.texturePreserve, pointsXy: $0.pointsXY)
         }
@@ -1073,7 +1088,7 @@ final class DuckDevelopModel {
     }
 
     func recompositePreviewFX() {
-        guard let base = baseRenderedCG else { return }
+        guard let base = ensureBaseRenderedCG() else { return }
         let isRAW = (pairedSource?.active == .raw && pairedSource?.rawURL != nil)
         let hasDenoise = !isRAW && jpegDenoiseEnabled && cachedJPEGDenoisedCG != nil && jpegDenoiseStrength > 0.001
         let hasRetouch = !skinRetouchStrokes.isEmpty && !isComparingSkinRetouch && cachedRetouchFXCG != nil
