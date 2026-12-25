@@ -11,11 +11,11 @@ import SwiftUI
 
 @main
 struct DuckDevelopApp: App {
-    @StateObject private var model: DuckDevelopModel
+    @State private var model: DuckDevelopModel
 
     init() {
         _ = HeadlessExportRunner.runIfRequested()
-        _model = StateObject(wrappedValue: DuckDevelopModel())
+        _model = State(initialValue: DuckDevelopModel())
     }
 
     var body: some Scene {
@@ -113,7 +113,10 @@ struct DuckDevelopApp: App {
                 }
                 .disabled(model.pairedSource == nil)
 
-                Toggle("Show Scope HUD", isOn: $model.showScopeHUD)
+                Toggle("Show Scope HUD", isOn: Binding(
+                    get: { model.showScopeHUD },
+                    set: { model.showScopeHUD = $0 }
+                ))
                     .disabled(model.pairedSource == nil)
             }
             CommandMenu("Photo") {

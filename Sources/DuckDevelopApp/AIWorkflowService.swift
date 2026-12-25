@@ -48,7 +48,7 @@ enum AIModelPack: String, CaseIterable, Identifiable, Sendable {
         case .superResolution: return "2× SPAN (Super Resolution)"
         case .lamaRepair: return "LaMa (AI Object Removal)"
         case .jpegDenoise: return "NIND UTNet (JPEG/HEIF AI Denoise)"
-        case .birefnetSubject: return "BiRefNet Lite (HQ Subject Mask)"
+        case .birefnetSubject: return "Lightweight Classic (BiRefNet Lite)"
         case .samEncoder: return "SAM ViT-B Encoder (Click-to-Select)"
         case .samDecoder: return "SAM ViT-B Decoder (Click-to-Select)"
         case .mediapipePortrait: return "MediaPipe Selfie (Portrait Parts)"
@@ -884,7 +884,8 @@ enum RepairService {
         return outImg
     }
 
-    /// Runs local LaMa Core ML inpainting on a cropped context patch around continuous `strokes` (normalized `0...1`).
+    /// Runs local AI object removal: prefers macOS 27 Native Core AI **Big-LaMa** (832²/1024² GPU)
+    /// when installed, and seamlessly falls back to Core ML LaMa otherwise.
     static func applyLaMa(
         to image: CGImage,
         strokes: [RepairStroke],
@@ -892,6 +893,51 @@ enum RepairService {
     ) async throws -> CGImage {
         let allPoints = strokes.filter { !$0.erase }.flatMap(\.points)
         guard !allPoints.isEmpty else { return image }
+
+        // Prefer macOS 27 Native Core AI Big-LaMa (832² / 1024² GPU) when installed
+        if HairMattingModelAsset.bigLamaCoreAI.isInstalled {
+            let w = image.width
+            let h = image.height
+            let radius = max(2, Int((radiusFraction * CGFloat(min(w, h))).rounded()))
+            let xs = allPoints.map { Int($0.x * CGFloat(w)) }
+            let ys = allPoints.map { Int($0.y * CGFloat(h)) }
+            let rawSpan = max(
+                ((xs.max() ?? 0) - (xs.min() ?? 0)) + radius * 2,
+                ((ys.max() ?? 0) - (ys.min() ?? 0)) + radius * 2
+            )
+            let use1024 = rawSpan > 480
+            let targetSide = use1024 ? 1024 : 832
+            let box = DevelopMath.repairCropBox(
+                maskMinX: (xs.min() ?? 0) - radius,
+                maskMinY: (ys.min() ?? 0) - radius,
+                maskMaxX: (xs.max() ?? 0) + radius,
+                maskMaxY: (ys.max() ?? 0) + radius,
+                imageWidth: w, imageHeight: h,
+                targetSize: targetSide, padding: max(128, targetSide / 5)
+            )
+            let cropRect = CGRect(x: box.x, y: box.y, width: box.width, height: box.height)
+            guard let cropped = image.cropping(to: cropRect),
+                  let maskCG = makeStrokeMaskCGImage(
+                    strokes: strokes, cropBox: box,
+                    imageWidth: w, imageHeight: h,
+                    radius: radius, outWidth: targetSide, outHeight: targetSide
+                  ) else {
+                return image
+            }
+            let healedPatch = try await SubjectMattingManager.shared.inpaintWithBigLaMa(
+                image: cropped,
+                mask: maskCG,
+                prefer1024: use1024
+            )
+            return compositeMaskedPatch(
+                original: image,
+                patch: healedPatch,
+                cropBox: box,
+                strokes: strokes,
+                radius: radius
+            )
+        }
+
         let compiledURL = try await AIModelManager.ensureCompiled(.lamaRepair)
 
         return try await Task.detached(priority: .userInitiated) {
@@ -960,6 +1006,54 @@ enum RepairService {
 }
 
 // MARK: - CoreVideo PixelBuffer Helpers
+
+private func makeStrokeMaskCGImage(
+    strokes: [RepairStroke],
+    cropBox: (x: Int, y: Int, width: Int, height: Int),
+    imageWidth: Int,
+    imageHeight: Int,
+    radius: Int,
+    outWidth: Int,
+    outHeight: Int
+) -> CGImage? {
+    guard cropBox.width > 0, cropBox.height > 0 else { return nil }
+    guard let ctx = CGContext(
+        data: nil, width: outWidth, height: outHeight,
+        bitsPerComponent: 8, bytesPerRow: outWidth,
+        space: CGColorSpaceCreateDeviceGray(),
+        bitmapInfo: CGImageAlphaInfo.none.rawValue
+    ) else { return nil }
+    ctx.setFillColor(gray: 0, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: outWidth, height: outHeight))
+    let scaleX = CGFloat(outWidth) / CGFloat(cropBox.width)
+    let scaleY = CGFloat(outHeight) / CGFloat(cropBox.height)
+    let minDim = CGFloat(min(imageWidth, imageHeight))
+    ctx.setLineCap(.round)
+    ctx.setLineJoin(.round)
+    for stroke in strokes where !stroke.points.isEmpty {
+        let gray: CGFloat = stroke.erase ? 0.0 : 1.0
+        ctx.setStrokeColor(gray: gray, alpha: 1)
+        ctx.setFillColor(gray: gray, alpha: 1)
+        let baseR = stroke.radiusFraction > 0 ? max(2.0, stroke.radiusFraction * minDim) : CGFloat(radius)
+        // Slight 1.12x dilation so Big-LaMa sees clean context just outside painted edges
+        let r = (stroke.erase ? baseR : max(2.0, baseR * 1.12)) * (scaleX + scaleY) * 0.5
+        ctx.setLineWidth(r * 2)
+        let mapped = stroke.points.map { pt -> CGPoint in
+            let px = (pt.x * CGFloat(imageWidth) - CGFloat(cropBox.x)) * scaleX
+            let py = CGFloat(outHeight) - (pt.y * CGFloat(imageHeight) - CGFloat(cropBox.y)) * scaleY
+            return CGPoint(x: px, y: py)
+        }
+        if mapped.count == 1 {
+            let p = mapped[0]
+            ctx.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
+        } else {
+            ctx.move(to: mapped[0])
+            for p in mapped.dropFirst() { ctx.addLine(to: p) }
+            ctx.strokePath()
+        }
+    }
+    return ctx.makeImage()
+}
 
 private func compositeMaskedPatch(
     original: CGImage,

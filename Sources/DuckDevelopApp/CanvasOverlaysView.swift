@@ -18,7 +18,7 @@ import DuckDevelopCore
 import SwiftUI
 
 struct CanvasInteractiveOverlay: View {
-    @ObservedObject var model: DuckDevelopModel
+    var model: DuckDevelopModel
     var viewportSize: CGSize = .zero
     let imageRect: CGRect
     @State private var tatChannel: UInt8?
@@ -406,8 +406,16 @@ struct CanvasInteractiveOverlay: View {
                     HStack(spacing: 10) {
                         if model.isEncodingSAM {
                             ProgressView().controlSize(.small)
-                            Text("Encoding image for Click-to-Select…")
+                            Text(model.aiMaskProgressLabel.isEmpty ? "Encoding image…" : model.aiMaskProgressLabel)
                                 .font(.system(size: 11, weight: .medium))
+                            if let pct = model.aiMaskProgress {
+                                ProgressView(value: pct)
+                                    .progressViewStyle(.linear)
+                                    .frame(width: 72)
+                                Text("\(Int((pct * 100).rounded()))%")
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(Color.accentColor)
+                            }
                         } else {
                             Image(systemName: "cursorarrow.click.2")
                                 .font(.system(size: 11))
@@ -442,6 +450,32 @@ struct CanvasInteractiveOverlay: View {
             }
 
             // 3g. Depth Range Mask Live Ruby Preview (warped through RAWmakase's exact lens/crop/transform pipeline!)
+            if model.isGeneratingAIMask && !model.isObjectSelectActive {
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text(model.aiMaskProgressLabel.isEmpty ? "Generating AI mask…" : model.aiMaskProgressLabel)
+                            .font(.system(size: 11, weight: .medium))
+                        if let pct = model.aiMaskProgress {
+                            ProgressView(value: pct)
+                                .progressViewStyle(.linear)
+                                .frame(width: 110)
+                            Text("\(Int((pct * 100).rounded()))%")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.78), in: Capsule())
+                    .padding(.top, 64)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
+            }
+
             if model.isDepthRangePreviewActive {
                 ZStack(alignment: .topLeading) {
                     if let preview = model.depthRangePreviewImage {
@@ -1033,7 +1067,7 @@ struct CropGuidePath: Shape {
 // MARK: - RAWmakase-Style Multi-Component Mask Canvas Overlay
 
 struct MaskCanvasOverlay: View {
-    @ObservedObject var model: DuckDevelopModel
+    var model: DuckDevelopModel
     var viewportSize: CGSize = .zero
     let imageRect: CGRect
 

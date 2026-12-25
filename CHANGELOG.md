@@ -2,6 +2,14 @@
 
 All notable changes to **DuckDevelop** are documented in this file.
 
+## [0.2.5] — 2026-12-24
+
+- **macOS 27 Native Hair-Preserving AI Subject Matting** — added `Pro High-Res Hair (2048² MLX)` (`BiRefNet_HR-matting-fp16`) for 32 GB+ Macs, `Standard Hair & Subject (1024² Core AI)` (`cutout-birefnet-float16.aimodel`, ~3.5 GB peak GPU) for 8–24 GB Macs, and instant zero-download Apple Vision fallback behind a clean `SubjectMattingProvider` protocol with SHA-256 on-demand downloads, automatic memory step-down, and idle memory unloading.
+- **4096px Hair-Strand Precision & Photomator-Bright Ruby Overlay** — upgraded mask proxy rendering to 4096px, added a zoomed hair-crown refinement pass + multi-core tight-bbox Guided Filter hair-edge snap, boosted mask overlay previews to 3072px, and brightened the Ruby Red overlay (`rgb(255, 28, 28)` with gamma lift for translucent hair wisps).
+- **Core AI SAM 2.1 Click-to-Select Object + BiRefNet Edge Fusion** — replaced slow ONNX SAM 1 with macOS 27 Native Core AI `SAM 2.1 Hiera Tiny` (63 MB, ~5 ms GPU click decode with per-click caching) and automatic BiRefNet hair/edge fusion on commit, plus a live 0%–100% progress bar in both the Masks panel and canvas HUD.
+- **Big-LaMa Core AI Cleanup (Object Removal)** — upgraded AI Remove to macOS 27 Native Core AI `Big-LaMa FFCResNet` (54 MB, 8-bit palettized with custom Metal FFT kernels) with automatic `832×832` / `1024×1024` sizing and zero-seam feathered compositing.
+- **Whole-App Snappiness Overhaul** — migrated `DuckDevelopModel` (140 properties) from `ObservableObject` to Swift's `@Observable` for per-property UI updates, added dirty-checking to `MetalPreviewView`, eliminated per-frame CPU `NSImage` allocations on the Metal render path, added filmstrip neighbor read-ahead (`F_RDADVISE`) + bounded 4-worker thumbnails, and added fast 1280px interactive draft rendering on slider drags with ~15 fps scope throttling.
+
 ## [0.2.3] — 2026-12-24
 
 - **Fixed Mask Preview Beachball Hang** — switched `warp_mask_preview` in Rust to batch-map all pixels in a single `view_points_to_image` call (constructing `ViewMapping`/`LensMap` once instead of ~273k times per frame) and moved `updateDepthRangePreview()` off the main thread into a cancellable detached task, eliminating multi-second UI freezes in Depth Range and SAM Object masks.

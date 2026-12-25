@@ -15,6 +15,7 @@ import DuckDevelopBinding
 import DuckDevelopCore
 import Foundation
 import ImageIO
+import Observation
 import UniformTypeIdentifiers
 
 // MARK: - Inspector Tabs & Tool Enums
@@ -359,7 +360,8 @@ private final class MergeProgressRelay: MergeProgressSink, @unchecked Sendable {
 // MARK: - Main ViewModel
 
 @MainActor
-final class DuckDevelopModel: ObservableObject {
+@Observable
+final class DuckDevelopModel {
     enum ScopeMode: String, CaseIterable, Identifiable {
         case waveform = "Waveform"
         case histogram = "Histogram"
@@ -367,53 +369,53 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     // Multi-Photo Filmstrip
-    @Published var filmstrip: [FilmstripItem] = []
-    @Published var currentFilmstripIndex: Int = 0
+    var filmstrip: [FilmstripItem] = []
+    var currentFilmstripIndex: Int = 0
 
     // Export Sheet State
-    @Published var showExportSheet = false
-    @Published var exportFormat: ExportFormat = .jpeg
-    @Published var exportQuality: Double = 92
-    @Published var exportSuperRes: SuperResolutionMode = .off
-    @Published var exportDeband: DebandLevel = .off
+    var showExportSheet = false
+    var exportFormat: ExportFormat = .jpeg
+    var exportQuality: Double = 92
+    var exportSuperRes: SuperResolutionMode = .off
+    var exportDeband: DebandLevel = .off
 
     // MARK: - Phase 1 Post-Stage FX (.cube LUT, JPEG/HEIF AI Denoise, Shake Reduction)
-    @Published var activeCubeLUT: ParsedCubeLUT? = nil
-    @Published var activeCubeLUTPath: String? = nil
-    @Published var cubeLUTIntensity: Float = 1.0
+    var activeCubeLUT: ParsedCubeLUT? = nil
+    var activeCubeLUTPath: String? = nil
+    var cubeLUTIntensity: Float = 1.0
 
-    @Published var jpegDenoiseEnabled: Bool = false
-    @Published var jpegDenoiseStrength: Float = 0.75
-    @Published var isRunningJPEGDenoise: Bool = false
+    var jpegDenoiseEnabled: Bool = false
+    var jpegDenoiseStrength: Float = 0.75
+    var isRunningJPEGDenoise: Bool = false
 
     // Phase 3: Depth Engine (Depth Anything V2 -> Depth Mask, Lens Blur, 3D Relight, Atmospheric Fog)
-    @Published var depthFX: DepthEffectsFX = DepthEffectsFX()
-    @Published var cachedDepthMap: DepthMapBuffer? = nil
-    @Published var isEstimatingDepth: Bool = false
-    @Published var isDepthFocusPickerActive: Bool = false
-    @Published var isDepthRangePreviewActive: Bool = false
-    @Published var depthRangePreviewImage: NSImage? = nil
-    @Published var depthRangeFarBound: Float = 0.0
-    @Published var depthRangeNearBound: Float = 0.55
-    @Published var depthRangeFeather: Float = 0.12
-    @Published var depthRangeInvert: Bool = false
+    var depthFX: DepthEffectsFX = DepthEffectsFX()
+    var cachedDepthMap: DepthMapBuffer? = nil
+    var isEstimatingDepth: Bool = false
+    var isDepthFocusPickerActive: Bool = false
+    var isDepthRangePreviewActive: Bool = false
+    var depthRangePreviewImage: NSImage? = nil
+    var depthRangeFarBound: Float = 0.0
+    var depthRangeNearBound: Float = 0.55
+    var depthRangeFeather: Float = 0.12
+    var depthRangeInvert: Bool = false
     private var cachedDepthEffectsCG: CGImage? = nil
     private var depthEffectsTask: Task<Void, Never>? = nil
     private var cachedMaskSpaceDepthMap: DepthMapBuffer? = nil
 
     // Phase 4: Guided Perspective (#8), Skin Retouch (#9), Licenses
-    @Published var isGuidedPerspectiveActive: Bool = false
-    @Published var perspectiveGuides: [PerspectiveGuideLine] = []
+    var isGuidedPerspectiveActive: Bool = false
+    var perspectiveGuides: [PerspectiveGuideLine] = []
 
-    @Published var isSkinRetouchActive: Bool = false
-    @Published var showSkinRetouchMask: Bool = false
-    @Published var isComparingSkinRetouch: Bool = false
-    @Published var skinBrushRadius: Float = 0.04
-    @Published var skinStrength: Float = 0.65
-    @Published var skinTexturePreserve: Float = 0.50
-    @Published var skinRetouchStrokes: [SkinRetouchStrokeFX] = []
+    var isSkinRetouchActive: Bool = false
+    var showSkinRetouchMask: Bool = false
+    var isComparingSkinRetouch: Bool = false
+    var skinBrushRadius: Float = 0.04
+    var skinStrength: Float = 0.65
+    var skinTexturePreserve: Float = 0.50
+    var skinRetouchStrokes: [SkinRetouchStrokeFX] = []
 
-    @Published var showLicensesSheet: Bool = false
+    var showLicensesSheet: Bool = false
     private var cachedRetouchFXCG: CGImage? = nil
     private var retouchFXTask: Task<Void, Never>? = nil
 
@@ -887,7 +889,7 @@ final class DuckDevelopModel: ObservableObject {
     func scheduleJPEGDenoiseRender(debounceMs: UInt64 = 0, recordHistoryOnComplete: Bool = false) {
         let isRAW = (pairedSource?.active == .raw && pairedSource?.rawURL != nil)
         guard !isRAW, jpegDenoiseEnabled, AIModelManager.shared.isInstalled(.jpegDenoise) else { return }
-        guard let base = baseRenderedCG ?? previewImage?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        guard let base = baseRenderedCG ?? currentPreviewNSImage()?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
         fxTask?.cancel()
         if debounceMs == 0 {
             isRunningJPEGDenoise = true
@@ -1109,12 +1111,12 @@ final class DuckDevelopModel: ObservableObject {
         previewImage = NSImage(cgImage: current, size: NSSize(width: current.width, height: current.height))
         previewBuffer = nil
     }
-    @Published var repairMode: RepairMode = .aiRemove
-    @Published var repairBrushRadius: CGFloat = 0.012
-    @Published var repairBrushErase: Bool = false
-    @Published var repairFeather: CGFloat = 0.45
-    @Published var repairOpacity: CGFloat = 1.0
-    @Published var repairStrokes: [RepairStroke] = []
+    var repairMode: RepairMode = .aiRemove
+    var repairBrushRadius: CGFloat = 0.012
+    var repairBrushErase: Bool = false
+    var repairFeather: CGFloat = 0.45
+    var repairOpacity: CGFloat = 1.0
+    var repairStrokes: [RepairStroke] = []
     struct AppliedRepairOp: Sendable {
         let mode: RepairMode
         let strokes: [RepairStroke]
@@ -1124,9 +1126,9 @@ final class DuckDevelopModel: ObservableObject {
         let cloneSource: CGPoint?
     }
 
-    @Published var cloneSourcePoint: CGPoint? = nil
-    @Published var isApplyingRepair = false
-    @Published var canUndoRepair = false
+    var cloneSourcePoint: CGPoint? = nil
+    var isApplyingRepair = false
+    var canUndoRepair = false
     private var repairUndoStack: [NSImage] = []
     private var appliedRepairOps: [AppliedRepairOp] = []
     private var repairRedoOps: [AppliedRepairOp] = []
@@ -1152,7 +1154,7 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     func applyRepairStroke() {
-        guard let img = previewImage,
+        guard let img = currentPreviewNSImage(),
               let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil),
               let expectedKey = currentKey,
               hasRepairStrokes else { return }
@@ -1244,38 +1246,61 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     // Mask overlay & brush state
-    @Published var showMaskOverlay = true {
+    var showMaskOverlay = true {
         didSet { refreshMaskOverlayIfNeeded() }
     }
-    @Published var maskOverlayStyle: MaskOverlayStyle = .ruby {
+    var maskOverlayStyle: MaskOverlayStyle = .ruby {
         didSet { refreshMaskOverlayIfNeeded() }
     }
-    @Published var maskOverlayImage: NSImage?
-    @Published var isEditingMaskSlider = false {
+    var maskOverlayImage: NSImage?
+    var isEditingMaskSlider = false {
         didSet { refreshMaskOverlayIfNeeded() }
     }
-    @Published var isSpacePanning = false
-    @Published var selectedMaskComponentIndex: UInt32?
-    @Published var maskBrushRadius: Float = 0.05
-    @Published var maskBrushFeather: Float = 0.5
-    @Published var maskBrushFlow: Float = 1.0
-    @Published var maskBrushDensity: Float = 1.0
-    @Published var maskBrushAutoMask = false
-    @Published var maskBrushErase = false
+    var isSpacePanning = false
+    var selectedMaskComponentIndex: UInt32?
+    var maskBrushRadius: Float = 0.05
+    var maskBrushFeather: Float = 0.5
+    var maskBrushFlow: Float = 1.0
+    var maskBrushDensity: Float = 1.0
+    var maskBrushAutoMask = false
+    var maskBrushErase = false
 
     // Photo & Render State
-    @Published var pairedSource: PairedPhotoSource?
-    @Published var photoInfo: PhotoInfo?
-    @Published var previewImage: NSImage?
-    @Published var previewBuffer: PreviewPixelBuffer?
-    @Published var regionImage: NSImage?
-    @Published var regionBuffer: PreviewPixelBuffer?
-    @Published var regionRectNormalized: CGRect?
-    @Published var scopeData: ScopeData?
-    @Published var renderMs: Double = 0
-    @Published var isLoading = false
-    @Published var isExporting = false
-    @Published var statusBanner: String? {
+    var pairedSource: PairedPhotoSource?
+    var photoInfo: PhotoInfo?
+    var previewImage: NSImage?
+    var previewBuffer: PreviewPixelBuffer?
+
+    /// Display size of the active preview frame (prefers Metal `previewBuffer` with zero NSImage allocation).
+    var activePreviewSize: CGSize? {
+        if let buf = previewBuffer, buf.width > 0, buf.height > 0 {
+            return CGSize(width: buf.width, height: buf.height)
+        }
+        if let img = previewImage, img.size.width > 0, img.size.height > 0 {
+            return img.size
+        }
+        return nil
+    }
+
+    /// Returns `previewImage` if already built, or lazily wraps the latest RGBA frame into an `NSImage` on demand.
+    func currentPreviewNSImage() -> NSImage? {
+        if let img = previewImage { return img }
+        guard let rgba = latestFrameRGBA, latestFrameWidth > 0, latestFrameHeight > 0 else { return nil }
+        guard let cg = OnnxImageHelpers.makeCGImage(
+            rgba: rgba,
+            width: Int(latestFrameWidth),
+            height: Int(latestFrameHeight)
+        ) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: Int(latestFrameWidth), height: Int(latestFrameHeight)))
+    }
+    var regionImage: NSImage?
+    var regionBuffer: PreviewPixelBuffer?
+    var regionRectNormalized: CGRect?
+    var scopeData: ScopeData?
+    var renderMs: Double = 0
+    var isLoading = false
+    var isExporting = false
+    var statusBanner: String? {
         didSet {
             bannerDismissTask?.cancel()
             guard statusBanner != nil else { return }
@@ -1289,40 +1314,40 @@ final class DuckDevelopModel: ObservableObject {
     private var bannerDismissTask: Task<Void, Never>?
 
     // Inspector & Navigation
-    @Published var activeTab: DevelopInspectorTab = .edits {
+    var activeTab: DevelopInspectorTab = .edits {
         didSet { refreshMaskOverlayIfNeeded() }
     }
-    @Published var previousTab: DevelopInspectorTab = .edits
-    @Published var draftCrop: (l: Float, t: Float, r: Float, b: Float)?
+    var previousTab: DevelopInspectorTab = .edits
+    var draftCrop: (l: Float, t: Float, r: Float, b: Float)?
     private var preCropSnapshot: (l: Float, t: Float, r: Float, b: Float)?
-    @Published var showInspector = true
-    @Published var showScopeHUD = true
-    @Published var isAutoToneApplied = false
+    var showInspector = true
+    var showScopeHUD = true
+    var isAutoToneApplied = false
     private var autoToneAppliedKeys: Set<String> = []
     private var preAutoToneValues: [String: Float] = [:]
 
     private var currentAutoToneKey: String? {
         pairedSource?.recipeSidecarURL?.path ?? pairedSource?.activeURL?.path
     }
-    @Published var zoomScale: CGFloat = 1.0
-    @Published var panOffset: CGSize = .zero
+    var zoomScale: CGFloat = 1.0
+    var panOffset: CGSize = .zero
 
     // Flags & Stars
-    @Published var rating: Int = 0
-    @Published var flag: PhotoFlag = .none
+    var rating: Int = 0
+    var flag: PhotoFlag = .none
 
     // Core Controls, Curve, Presets, Profiles
-    @Published var controls: [String: Control] = [:]
-    @Published var curveState: Curve?
-    @Published var history: History?
-    @Published var presets: [PresetInfo] = []
-    @Published var profiles: [ProfileInfo] = []
-    @Published var activeProfile: String?
-    @Published var isHDR = false
-    @Published var isAIDenoise = false
+    var controls: [String: Control] = [:]
+    var curveState: Curve?
+    var history: History?
+    var presets: [PresetInfo] = []
+    var profiles: [ProfileInfo] = []
+    var activeProfile: String?
+    var isHDR = false
+    var isAIDenoise = false
 
     // Extended Develop State (Crop, HSL, Grading, Lens, Retouch, Red-Eye, Masks)
-    @Published var extended: ExtendedState? {
+    var extended: ExtendedState? {
         didSet {
             maskOverlayRevision &+= 1
             refreshMaskOverlayIfNeeded()
@@ -1330,10 +1355,10 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     // Tool-specific UI state
-    @Published var isWBEyedropperActive = false
-    @Published var isMixerTATActive = false
-    @Published var isCurveTATActive = false
-    @Published var curveHoverLuma: Float? = nil
+    var isWBEyedropperActive = false
+    var isMixerTATActive = false
+    var isCurveTATActive = false
+    var curveHoverLuma: Float? = nil
 
     // MARK: - Phase 2 Smart Masking State
     struct MaskComponentKey: Hashable {
@@ -1341,34 +1366,87 @@ final class DuckDevelopModel: ObservableObject {
         let compIndex: UInt32
     }
 
-    @Published var isObjectSelectActive = false
-    @Published var isEncodingSAM = false
-    @Published var samPromptPoints: [SamPromptPoint] = []
-    @Published var samPreviewMask: MaskBuffer? = nil
-    @Published var samPreviewImage: NSImage? = nil
-    @Published var editingSamTarget: MaskComponentKey? = nil
-    @Published var samAddToMaskIndex: UInt32? = nil
-    @Published var samAddOp: String = "Add"
-    @Published var samPointsByComponent: [MaskComponentKey: [SamPromptPoint]] = [:]
-    @Published var portraitPartsByComponent: [MaskComponentKey: PortraitPartSelection] = [:]
-    @Published var refineParamsByComponent: [MaskComponentKey: (expand: Float, feather: Float, guided: Bool)] = [:]
+    var isObjectSelectActive = false
+    var isEncodingSAM = false
+    var samPromptPoints: [SamPromptPoint] = []
+    var samPreviewMask: MaskBuffer? = nil
+    var samPreviewImage: NSImage? = nil
+    var editingSamTarget: MaskComponentKey? = nil
+    var samAddToMaskIndex: UInt32? = nil
+    var samAddOp: String = "Add"
+    var samPointsByComponent: [MaskComponentKey: [SamPromptPoint]] = [:]
+    var portraitPartsByComponent: [MaskComponentKey: PortraitPartSelection] = [:]
+    var refineParamsByComponent: [MaskComponentKey: (expand: Float, feather: Float, guided: Bool)] = [:]
     private var baseBitmapByComponent: [MaskComponentKey: MaskBuffer] = [:]
-    @Published var maskRefineExpandPx: Float = 0
-    @Published var maskRefineFeatherPx: Float = 0
-    @Published var maskRefineGuided: Bool = true
-    @Published var isRefiningMask = false
+    var maskRefineExpandPx: Float = 0
+    var maskRefineFeatherPx: Float = 0
+    var maskRefineGuided: Bool = true
+    var isRefiningMask = false
+    private var usingCoreAISAM2 = false
+    private var objectSelectTask: Task<Void, Never>?
+
+    var aiMaskProgress: Double? = nil
+    var aiMaskProgressLabel: String = ""
+    /// Cached 4096px RAW proxy CGImage for the current photo + history step so consecutive
+    /// Subject / Background / Object mask actions skip re-rendering the RAW proxy (~0 ms).
+    private var cachedMaskProxy: (key: UInt64, historyIndex: Int, image: CGImage)?
+
+    private func renderOrReuseMaskProxyCG(editor: Editor, key: UInt64) async throws -> CGImage {
+        let histIdx = currentHistoryIndex
+        if let hit = cachedMaskProxy, hit.key == key, hit.historyIndex == histIdx {
+            return hit.image
+        }
+        let frame = try await Task.detached(priority: .userInitiated) {
+            try editor.renderMaskSourceFrame(key: key)
+        }.value
+        guard let cg = OnnxImageHelpers.makeCGImage(
+            rgba: frame.rgba,
+            width: Int(frame.width),
+            height: Int(frame.height)
+        ) else {
+            throw SubjectMattingError.invalidImage
+        }
+        cachedMaskProxy = (key: key, historyIndex: histIdx, image: cg)
+        return cg
+    }
+
+    private func setAIMaskProgress(_ value: Double?, label: String = "") {
+        aiMaskProgress = value
+        aiMaskProgressLabel = label
+        if !label.isEmpty {
+            statusBanner = label
+        }
+    }
+
+    private static func estimatedProgress(for status: String) -> Double {
+        let s = status.lowercased()
+        if s.contains("optimizing") { return 0.25 }
+        if s.contains("loading") { return 0.22 }
+        if s.contains("encoding") { return 0.65 }
+        if s.contains("pass 1/2") { return 0.36 }
+        if s.contains("pass 2/2") { return 0.68 }
+        if s.contains("core ai 1024") || s.contains("apple vision") { return 0.45 }
+        if s.contains("snapping object") { return 0.28 }
+        if s.contains("refining object") { return 0.62 }
+        if s.contains("snapping hair") { return 0.86 }
+        return 0.50
+    }
 
     func beginObjectSelectMask(
         editing target: MaskComponentKey? = nil,
         addToMask: UInt32? = nil,
         op: String = "Add"
     ) {
-        guard let editor, let key = currentKey,
-              let encURL = AIModelPack.samEncoder.onnxModelURL,
-              AIModelPack.samDecoder.onnxModelURL != nil else {
-            statusBanner = "Download SAM Encoder & Decoder first to use Click-to-Select Object."
+        guard let editor, let key = currentKey else { return }
+        let useCoreAISAM2 = HairMattingModelAsset.sam2CoreAI.isInstalled
+        let encURL = AIModelPack.samEncoder.onnxModelURL
+        let hasONNXSam = encURL != nil && AIModelPack.samDecoder.onnxModelURL != nil
+        guard useCoreAISAM2 || hasONNXSam else {
+            statusBanner = "Download Click-to-Select Object (SAM 2.1) in AI Models to select objects."
             return
         }
+        objectSelectTask?.cancel()
+        usingCoreAISAM2 = useCoreAISAM2
         isWBEyedropperActive = false
         isPointColorPickerActive = false
         isColorRangePickerActive = false
@@ -1382,35 +1460,64 @@ final class DuckDevelopModel: ObservableObject {
         samPreviewMask = nil
         samPreviewImage = nil
         isEncodingSAM = true
-        statusBanner = target != nil
-            ? "Loading photo to edit Object mask points…"
-            : "Encoding photo for Click-to-Select Object…"
+        setAIMaskProgress(
+            0.12,
+            label: target != nil
+                ? "Loading photo to edit Object mask…"
+                : (useCoreAISAM2 ? "Preparing photo for SAM 2.1 GPU…" : "Encoding photo for Object select…")
+        )
 
         let existingPoints = samPromptPoints
-        Task.detached(priority: .userInitiated) {
+        objectSelectTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
-                let frame = try editor.renderMaskSourceFrame(key: key)
-                try samEncodeImage(
-                    encoderPath: encURL.path,
-                    rgba: frame.rgba,
-                    width: frame.width,
-                    height: frame.height
-                )
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.isEncodingSAM = false
-                    self.statusBanner = "Click object (+), ⌥-click exclude (−), click a pin to remove it"
-                    if !existingPoints.isEmpty {
-                        self.rerunSamPrediction()
+                if useCoreAISAM2 {
+                    self.setAIMaskProgress(0.25, label: "Preparing GPU tensor…")
+                    let proxyCG = try await self.renderOrReuseMaskProxyCG(editor: editor, key: key)
+                    try Task.checkCancellation()
+                    guard self.currentKey == key, self.isObjectSelectActive else { return }
+                    try await SubjectMattingManager.shared.encodeObjectSelect(image: proxyCG) { [weak self] status in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.currentKey == key, self.isObjectSelectActive else { return }
+                            self.setAIMaskProgress(Self.estimatedProgress(for: status), label: status)
+                        }
                     }
+                } else if let encURL {
+                    let frame = try await Task.detached(priority: .userInitiated) {
+                        try editor.renderMaskSourceFrame(key: key)
+                    }.value
+                    try Task.checkCancellation()
+                    guard self.currentKey == key, self.isObjectSelectActive else { return }
+                    self.setAIMaskProgress(0.50, label: "Encoding photo (SAM ONNX)…")
+                    try await Task.detached(priority: .userInitiated) {
+                        try samEncodeImage(
+                            encoderPath: encURL.path,
+                            rgba: frame.rgba,
+                            width: frame.width,
+                            height: frame.height
+                        )
+                    }.value
                 }
+
+                try Task.checkCancellation()
+                guard self.currentKey == key, self.isObjectSelectActive else { return }
+                self.isEncodingSAM = false
+                self.setAIMaskProgress(nil)
+                self.statusBanner = useCoreAISAM2
+                    ? "SAM 2.1 ready — Click object (+), ⌥-click exclude (−), click a pin to remove"
+                    : "Click object (+), ⌥-click exclude (−), click a pin to remove it"
+                if !existingPoints.isEmpty {
+                    self.rerunSamPrediction()
+                }
+            } catch is CancellationError {
+                return
             } catch {
-                await MainActor.run { [weak self] in
-                    self?.isEncodingSAM = false
-                    self?.isObjectSelectActive = false
-                    self?.editingSamTarget = nil
-                    self?.statusBanner = "SAM encode failed: \(Self.friendlyMessage(error))"
-                }
+                guard self.currentKey == key else { return }
+                self.isEncodingSAM = false
+                self.isObjectSelectActive = false
+                self.editingSamTarget = nil
+                self.setAIMaskProgress(nil)
+                self.statusBanner = "Object encode failed: \(Self.friendlyMessage(error))"
             }
         }
     }
@@ -1442,48 +1549,69 @@ final class DuckDevelopModel: ObservableObject {
 
     private func rerunSamPrediction() {
         guard isObjectSelectActive, !isEncodingSAM, !samPromptPoints.isEmpty,
-              let editor, let key = currentKey,
-              let decURL = AIModelPack.samDecoder.onnxModelURL else { return }
+              let editor, let key = currentKey else { return }
+        let useCoreAI = usingCoreAISAM2
+        let decURL = AIModelPack.samDecoder.onnxModelURL
+        guard useCoreAI || decURL != nil else { return }
         let pts = samPromptPoints
         let guided = maskRefineGuided
 
-        Task.detached(priority: .userInitiated) {
+        objectSelectTask?.cancel()
+        objectSelectTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
-                let mask = try samPredictMask(
-                    decoderPath: decURL.path,
-                    points: pts,
-                    guidedRefine: guided
-                )
-                let preview: NSImage?
-                if let warped = try? editor.warpMaskPreview(
-                    key: key,
-                    width: mask.width,
-                    height: mask.height,
-                    coverage: mask.coverage,
-                    maxEdge: 640
-                ) {
-                    preview = Self.makeRubyMaskOverlay(
-                        coverage: warped.alpha,
-                        width: Int(warped.width),
-                        height: Int(warped.height)
+                let mask: MaskBuffer
+                if useCoreAI {
+                    let tuplePts = pts.map { (x: $0.x, y: $0.y, positive: $0.positive) }
+                    let res = try await SubjectMattingManager.shared.predictObjectSelect(
+                        points: tuplePts,
+                        previewMaxEdge: 1024,
+                        guidedRefine: false
                     )
+                    mask = MaskBuffer(width: UInt32(res.width), height: UInt32(res.height), coverage: res.coverage)
+                } else if let decURL {
+                    mask = try await Task.detached(priority: .userInitiated) {
+                        try samPredictMask(
+                            decoderPath: decURL.path,
+                            points: pts,
+                            guidedRefine: guided
+                        )
+                    }.value
                 } else {
-                    preview = Self.makeRubyMaskOverlay(
+                    return
+                }
+                try Task.checkCancellation()
+
+                let preview: NSImage? = await Task.detached(priority: .userInitiated) {
+                    if let warped = try? editor.warpMaskPreview(
+                        key: key,
+                        width: mask.width,
+                        height: mask.height,
                         coverage: mask.coverage,
-                        width: Int(mask.width),
-                        height: Int(mask.height)
-                    )
-                }
-                await MainActor.run { [weak self] in
-                    guard let self, self.currentKey == key, self.isObjectSelectActive else { return }
-                    self.samPreviewMask = mask
-                    self.samPreviewImage = preview
-                }
+                        maxEdge: 1280
+                    ) {
+                        return Self.makeRubyMaskOverlay(
+                            coverage: warped.alpha,
+                            width: Int(warped.width),
+                            height: Int(warped.height)
+                        )
+                    } else {
+                        return Self.makeRubyMaskOverlay(
+                            coverage: mask.coverage,
+                            width: Int(mask.width),
+                            height: Int(mask.height)
+                        )
+                    }
+                }.value
+                try Task.checkCancellation()
+                guard self.currentKey == key, self.isObjectSelectActive else { return }
+                self.samPreviewMask = mask
+                self.samPreviewImage = preview
+            } catch is CancellationError {
+                return
             } catch {
-                await MainActor.run { [weak self] in
-                    guard let self, self.currentKey == key else { return }
-                    self.statusBanner = "SAM predict failed: \(Self.friendlyMessage(error))"
-                }
+                guard self.currentKey == key else { return }
+                self.statusBanner = "Object predict failed: \(Self.friendlyMessage(error))"
             }
         }
     }
@@ -1497,81 +1625,243 @@ final class DuckDevelopModel: ObservableObject {
         let target = editingSamTarget
         let addMaskIdx = samAddToMaskIndex
         let addOp = samAddOp
+        let useCoreAI = usingCoreAISAM2
+        let preference = subjectMattingTier
+
+        objectSelectTask?.cancel()
         isObjectSelectActive = false
+        usingCoreAISAM2 = false
         editingSamTarget = nil
         samAddToMaskIndex = nil
         samAddOp = "Add"
         samPromptPoints = []
         samPreviewMask = nil
         samPreviewImage = nil
-        do {
-            let ext: ExtendedState
-            let compKey: MaskComponentKey
-            if let target {
-                ext = try editor.replaceBitmapMaskComponent(
-                    key: key,
-                    maskIndex: target.maskIndex,
-                    compIndex: target.compIndex,
-                    name: nil,
-                    width: mask.width,
-                    height: mask.height,
-                    coverage: mask.coverage
-                )
-                compKey = target
-                selectedMaskIndex = target.maskIndex
-                selectedMaskComponentIndex = target.compIndex
-            } else {
-                ext = try editor.addCustomBitmapMask(
-                    key: key,
-                    name: "Object",
-                    maskIndex: addMaskIdx,
-                    op: addOp,
-                    width: mask.width,
-                    height: mask.height,
-                    coverage: mask.coverage
-                )
-                let mIdx = addMaskIdx ?? (ext.masks.last?.index ?? 0)
-                let cIdx = ext.masks.first(where: { $0.index == mIdx })?.components.last?.index ?? 0
-                compKey = MaskComponentKey(maskIndex: mIdx, compIndex: cIdx)
-                selectedMaskIndex = mIdx
-                selectedMaskComponentIndex = cIdx
+
+        if useCoreAI {
+            isGeneratingAIMask = true
+            setAIMaskProgress(0.15, label: "Snapping object edges at full resolution…")
+        }
+
+        objectSelectTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isGeneratingAIMask = false
+                self.setAIMaskProgress(nil)
+                if useCoreAI {
+                    SubjectMattingManager.shared.clearObjectSelectCache()
+                }
             }
-            samPointsByComponent[compKey] = savedPoints
-            baseBitmapByComponent[compKey] = mask
-            refineParamsByComponent[compKey] = (expand: 0, feather: 0, guided: true)
-            syncRefineSlidersForSelection()
-            extended = ext
-            cachedMaskOverlay = nil
-            maskOverlayImage = nil
-            showMaskOverlay = true
-            refreshMaskOverlayIfNeeded()
-            refreshHistoryAndState(label: target != nil ? "Updated Object Mask (SAM)" : "Object Mask (SAM)")
-            statusBanner = target != nil ? "Object mask updated" : "Object mask created"
-        } catch {
-            statusBanner = "Failed to save object mask: \(Self.friendlyMessage(error))"
+            do {
+                let finalMask: MaskBuffer
+                if useCoreAI {
+                    let tuplePts = savedPoints.map { (x: $0.x, y: $0.y, positive: $0.positive) }
+                    let fullRes = try await SubjectMattingManager.shared.buildFullResAndRefineObjectMask(
+                        points: tuplePts,
+                        guidedRefine: self.maskRefineGuided,
+                        preference: preference
+                    ) { [weak self] status in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.currentKey == key else { return }
+                            self.setAIMaskProgress(Self.estimatedProgress(for: status), label: status)
+                        }
+                    }
+                    finalMask = MaskBuffer(
+                        width: UInt32(fullRes.width),
+                        height: UInt32(fullRes.height),
+                        coverage: fullRes.coverage
+                    )
+                } else {
+                    finalMask = mask
+                }
+
+                guard self.currentKey == key else { return }
+                self.setAIMaskProgress(0.92, label: "Applying Object mask…")
+                let ext: ExtendedState = try await Task.detached(priority: .userInitiated) {
+                    if let target {
+                        return try editor.replaceBitmapMaskComponent(
+                            key: key,
+                            maskIndex: target.maskIndex,
+                            compIndex: target.compIndex,
+                            name: nil,
+                            width: finalMask.width,
+                            height: finalMask.height,
+                            coverage: finalMask.coverage
+                        )
+                    } else {
+                        return try editor.addCustomBitmapMask(
+                            key: key,
+                            name: "Object",
+                            maskIndex: addMaskIdx,
+                            op: addOp,
+                            width: finalMask.width,
+                            height: finalMask.height,
+                            coverage: finalMask.coverage
+                        )
+                    }
+                }.value
+
+                guard self.currentKey == key else { return }
+                let compKey: MaskComponentKey
+                if let target {
+                    compKey = target
+                    self.selectedMaskIndex = target.maskIndex
+                    self.selectedMaskComponentIndex = target.compIndex
+                } else {
+                    let mIdx = addMaskIdx ?? (ext.masks.last?.index ?? 0)
+                    let cIdx = ext.masks.first(where: { $0.index == mIdx })?.components.last?.index ?? 0
+                    compKey = MaskComponentKey(maskIndex: mIdx, compIndex: cIdx)
+                    self.selectedMaskIndex = mIdx
+                    self.selectedMaskComponentIndex = cIdx
+                }
+                self.samPointsByComponent[compKey] = savedPoints
+                self.baseBitmapByComponent[compKey] = finalMask
+                self.refineParamsByComponent[compKey] = (expand: 0, feather: 0, guided: true)
+                self.syncRefineSlidersForSelection()
+                self.extended = ext
+                self.cachedMaskOverlay = nil
+                self.maskOverlayImage = nil
+                self.showMaskOverlay = true
+                self.refreshMaskOverlayIfNeeded()
+                let labelSuffix = useCoreAI ? "SAM 2.1" : "SAM"
+                self.refreshHistoryAndState(
+                    label: target != nil ? "Updated Object Mask (\(labelSuffix))" : "Object Mask (\(labelSuffix))"
+                )
+                self.statusBanner = target != nil
+                    ? "Object mask updated (\(labelSuffix))"
+                    : "Object mask created (\(labelSuffix))"
+            } catch {
+                guard self.currentKey == key else { return }
+                self.statusBanner = "Failed to save object mask: \(Self.friendlyMessage(error))"
+            }
         }
     }
 
     func cancelObjectSelectMask() {
+        objectSelectTask?.cancel()
+        objectSelectTask = nil
         isObjectSelectActive = false
         isEncodingSAM = false
+        usingCoreAISAM2 = false
         editingSamTarget = nil
         samAddToMaskIndex = nil
         samAddOp = "Add"
         samPromptPoints = []
         samPreviewMask = nil
         samPreviewImage = nil
+        setAIMaskProgress(nil)
+        SubjectMattingManager.shared.clearObjectSelectCache()
     }
 
-    /// Unified Subject / Background creator: automatically uses BiRefNet Lite (higher precision)
-    /// when installed, or falls back to RAWmakase's built-in Subject model.
+    var subjectMattingTier: SubjectMattingTierPreference = {
+        if let raw = UserDefaults.standard.string(forKey: "DuckDevelop.subjectMattingTier"),
+           let pref = SubjectMattingTierPreference(rawValue: raw) {
+            return pref
+        }
+        return .auto
+    }() {
+        didSet {
+            UserDefaults.standard.set(subjectMattingTier.rawValue, forKey: "DuckDevelop.subjectMattingTier")
+        }
+    }
+    var subjectMattingFallbackNotice: String? = nil
+    private var subjectMattingTask: Task<Void, Never>?
+
+    /// Unified Subject / Background creator: routes through the macOS 27 Hair-Preserving
+    /// Subject Matting stack (Pro 2048² MLX, Standard 1024² Core AI, Lightweight Classic ONNX,
+    /// or Built-In Instant Apple Vision) based on Settings + Mac hardware memory profile.
     func requestBestSubjectMask(invert: Bool, addToMask: UInt32? = nil, op: String = "Add") {
-        if AIModelManager.shared.isInstalled(.birefnetSubject) {
+        let resolved = SubjectMattingManager.shared.resolveTier(for: subjectMattingTier)
+        if resolved.tier == .lightweightClassicONNX {
             createBiRefNetMask(invert: invert, addToMask: addToMask, op: op)
-        } else if let addToMask {
-            addAIMaskComponent(maskIndex: addToMask, op: op, kind: invert ? "background" : "subject")
         } else {
-            requestAIMask(kind: invert ? "background" : "subject")
+            createNativeHairSubjectMask(invert: invert, addToMask: addToMask, op: op)
+        }
+    }
+
+    func createNativeHairSubjectMask(invert: Bool, addToMask: UInt32? = nil, op: String = "Add") {
+        guard let editor, let key = currentKey else { return }
+        subjectMattingTask?.cancel()
+        isGeneratingAIMask = true
+        subjectMattingFallbackNotice = nil
+        let preference = subjectMattingTier
+        let label = invert ? "Background (Hair)" : "Subject (Hair)"
+        setAIMaskProgress(0.08, label: "Rendering RAW proxy for \(label)…")
+
+        subjectMattingTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.setAIMaskProgress(nil)
+            }
+            do {
+                let proxyCG = try await self.renderOrReuseMaskProxyCG(editor: editor, key: key)
+                try Task.checkCancellation()
+                guard self.currentKey == key else { return }
+
+                self.setAIMaskProgress(0.18, label: "Starting AI Hair Matting…")
+
+                let matte = try await SubjectMattingManager.shared.generateSubjectMatte(
+                    from: proxyCG,
+                    preference: preference
+                ) { [weak self] status in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.currentKey == key else { return }
+                        self.setAIMaskProgress(Self.estimatedProgress(for: status), label: status)
+                    }
+                }
+                try Task.checkCancellation()
+                guard self.currentKey == key else { return }
+
+                self.setAIMaskProgress(0.94, label: "Applying \(label) mask…")
+
+                var coverage = matte.alpha
+                if invert {
+                    coverage = Data(coverage.map { 255 &- $0 })
+                }
+                let maskW = UInt32(matte.width)
+                let maskH = UInt32(matte.height)
+                let ext = try await Task.detached(priority: .userInitiated) {
+                    try editor.addCustomBitmapMask(
+                        key: key,
+                        name: label,
+                        maskIndex: addToMask,
+                        op: op,
+                        width: maskW,
+                        height: maskH,
+                        coverage: coverage
+                    )
+                }.value
+                try Task.checkCancellation()
+                guard self.currentKey == key else { return }
+
+                self.isGeneratingAIMask = false
+                self.extended = ext
+                let mIdx = addToMask ?? (ext.masks.last?.index ?? 0)
+                let cIdx = ext.masks.first(where: { $0.index == mIdx })?.components.last?.index ?? 0
+                let ck = MaskComponentKey(maskIndex: mIdx, compIndex: cIdx)
+                self.baseBitmapByComponent[ck] = MaskBuffer(width: maskW, height: maskH, coverage: coverage)
+                self.refineParamsByComponent[ck] = (expand: 0, feather: 0, guided: false)
+                self.selectedMaskIndex = mIdx
+                self.selectedMaskComponentIndex = cIdx
+                self.syncRefineSlidersForSelection()
+                self.showMaskOverlay = true
+                self.subjectMattingFallbackNotice = matte.fallbackNotice
+                self.refreshHistoryAndState(label: addToMask != nil ? "\(op) \(label)" : label)
+                if let fallback = matte.fallbackNotice {
+                    self.statusBanner = fallback
+                } else {
+                    self.statusBanner = "\(label) created (\(matte.tierUsed.displayLabel))"
+                }
+            } catch is CancellationError {
+                if self.currentKey == key {
+                    self.isGeneratingAIMask = false
+                }
+            } catch {
+                if self.currentKey == key {
+                    self.isGeneratingAIMask = false
+                    self.statusBanner = "Subject mask failed: \(Self.friendlyMessage(error))"
+                }
+            }
         }
     }
 
@@ -1814,14 +2104,30 @@ final class DuckDevelopModel: ObservableObject {
             rgba.withUnsafeMutableBytes { dstBuf in
                 let src = srcBuf.bindMemory(to: UInt8.self)
                 let dst = dstBuf.bindMemory(to: UInt8.self)
-                for i in 0..<(width * height) {
-                    let a = (Int(src[i]) * 145) / 255
-                    let o = i * 4
-                    // Premultiplied RGBA for CoreGraphics
-                    dst[o] = UInt8((235 * a) / 255)
-                    dst[o + 1] = UInt8((38 * a) / 255)
-                    dst[o + 2] = UInt8((48 * a) / 255)
-                    dst[o + 3] = UInt8(a)
+                // Vibrant Photomator-style Ruby Red: rgb(255, 28, 28) at 72% peak alpha (184/255)
+                // with a subtle gamma lift so fine wispy hair strands read clearly.
+                var alphaLUT = [Int](repeating: 0, count: 256)
+                for v in 1...255 {
+                    let lifted = pow(Double(v) / 255.0, 0.85)
+                    alphaLUT[v] = min(255, max(1, Int((lifted * 184.0).rounded())))
+                }
+                guard let sPtr = src.baseAddress, let dPtr = dst.baseAddress else { return }
+                alphaLUT.withUnsafeBufferPointer { lutBuf in
+                    guard let lut = lutBuf.baseAddress else { return }
+                    DispatchQueue.concurrentPerform(iterations: height) { y in
+                        let row = y * width
+                        for x in 0..<width {
+                            let i = row + x
+                            let rawA = Int(sPtr[i])
+                            guard rawA > 0 else { continue }
+                            let a = lut[rawA]
+                            let o = i * 4
+                            dPtr[o] = UInt8(a)
+                            dPtr[o + 1] = UInt8((28 * a) / 255)
+                            dPtr[o + 2] = UInt8((28 * a) / 255)
+                            dPtr[o + 3] = UInt8(a)
+                        }
+                    }
                 }
             }
         }
@@ -1835,37 +2141,37 @@ final class DuckDevelopModel: ObservableObject {
               ) else { return nil }
         return NSImage(cgImage: cg, size: NSSize(width: width, height: height))
     }
-    @Published var mixerTATComponent: UInt8 = 0 // 0=Hue, 1=Sat, 2=Lum
-    @Published var isPointColorPickerActive = false
-    @Published var isColorRangePickerActive = false
+    var mixerTATComponent: UInt8 = 0 // 0=Hue, 1=Sat, 2=Lum
+    var isPointColorPickerActive = false
+    var isColorRangePickerActive = false
     var colorRangePendingMaskIndex: UInt32 = 0
     var colorRangePendingOp: String = "Add"
-    @Published var beforeAfterMode: BeforeAfterMode = .off
-    @Published var beforeImage: NSImage?
-    @Published var beforeAfterSplit: CGFloat = 0.5
-    @Published var customBeforeRecipeJSON: String?
-    @Published var showMergeSheet = false
-    @Published var showExtensionsSheet = false
-    @Published var mergeMode: Int = 0
-    @Published var isMerging = false
-    @Published var mergeStageText: String = ""
-    @Published var mergeProgress: Double = 0
-    @Published var detectedLensName: String = ""
-    @Published var disabledPanels: Set<String> = []
+    var beforeAfterMode: BeforeAfterMode = .off
+    var beforeImage: NSImage?
+    var beforeAfterSplit: CGFloat = 0.5
+    var customBeforeRecipeJSON: String?
+    var showMergeSheet = false
+    var showExtensionsSheet = false
+    var mergeMode: Int = 0
+    var isMerging = false
+    var mergeStageText: String = ""
+    var mergeProgress: Double = 0
+    var detectedLensName: String = ""
+    var disabledPanels: Set<String> = []
     private var panelControlSnapshots: [String: [String: Float]] = [:]
     private var panelExtSnapshots: [String: ExtendedState] = [:]
-    @Published var cropAspectRatio: CropAspectRatio = .original
-    @Published var cropOverlay: CropOverlayType = .ruleOfThirds
-    @Published var spotModeIsClone = false
-    @Published var spotRadius: Float = 0.022
-    @Published var spotFeather: Float = 0.5
-    @Published var spotOpacity: Float = 1.0
-    @Published var selectedSpotIndex: UInt32?
-    @Published var redEyeIsPet = false
-    @Published var redEyePupilSize: Float = 0.5
-    @Published var redEyeDarken: Float = 0.5
-    @Published var selectedRedEyeIndex: UInt32?
-    @Published var selectedMaskIndex: UInt32? {
+    var cropAspectRatio: CropAspectRatio = .original
+    var cropOverlay: CropOverlayType = .ruleOfThirds
+    var spotModeIsClone = false
+    var spotRadius: Float = 0.022
+    var spotFeather: Float = 0.5
+    var spotOpacity: Float = 1.0
+    var selectedSpotIndex: UInt32?
+    var redEyeIsPet = false
+    var redEyePupilSize: Float = 0.5
+    var redEyeDarken: Float = 0.5
+    var selectedRedEyeIndex: UInt32?
+    var selectedMaskIndex: UInt32? {
         didSet {
             if selectedMaskIndex != oldValue {
                 maskOverlayImage = nil
@@ -1875,11 +2181,11 @@ final class DuckDevelopModel: ObservableObject {
     }
 
     // Per-Model AI Downloads & Mask Generation
-    @Published var modelPacks: [ModelPackStatus] = []
-    @Published var pendingModelDownloadPrompt: String? // "subject" | "sky" | "denoise"
-    @Published var isGeneratingAIMask = false
-    @Published var historyEntries: [HistoryEntry] = []
-    @Published var currentHistoryIndex: Int = 0
+    var modelPacks: [ModelPackStatus] = []
+    var pendingModelDownloadPrompt: String? // "subject" | "sky" | "denoise"
+    var isGeneratingAIMask = false
+    var historyEntries: [HistoryEntry] = []
+    var currentHistoryIndex: Int = 0
 
     private var maskOverlayRevision: UInt64 = 0
     private var cachedMaskOverlay: (key: UInt64, maskIndex: UInt32, rev: UInt64, overlay: MaskOverlay)?
@@ -2021,17 +2327,35 @@ final class DuckDevelopModel: ObservableObject {
         try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
 
+        // Thread-safe throttle for ScopeData (histogram/waveform) so rapid 60fps slider drags
+        // compute scopes at ~15fps instead of burning CPU on every intermediate frame.
+        final class ScopeThrottle: @unchecked Sendable {
+            private let lock = NSLock()
+            private var lastTimestamp: CFAbsoluteTime = 0
+            func shouldCompute(interval: CFAbsoluteTime = 0.065) -> Bool {
+                let now = CFAbsoluteTimeGetCurrent()
+                lock.lock()
+                defer { lock.unlock() }
+                if now - lastTimestamp >= interval {
+                    lastTimestamp = now
+                    return true
+                }
+                return false
+            }
+        }
+        let scopeThrottle = ScopeThrottle()
+
         relay.onFrame = { [weak self] frame in
-            let image = Self.makeNSImage(from: frame)
             let rev = frame.revision
             let ms = frame.renderMs
             let region = frame.region
-            let scope = (region == nil)
-                ? ScopeData.compute(rgba: frame.rgba, width: Int(frame.width), height: Int(frame.height))
-                : nil
             let rgba = frame.rgba
             let w = frame.width
             let h = frame.height
+            let shouldComputeScope = (region == nil) && scopeThrottle.shouldCompute()
+            let scope = shouldComputeScope
+                ? ScopeData.compute(rgba: rgba, width: Int(w), height: Int(h))
+                : nil
             Task { @MainActor [weak self] in
                 guard let self, rev >= self.shownRevision else { return }
                 self.shownRevision = rev
@@ -2053,7 +2377,7 @@ final class DuckDevelopModel: ObservableObject {
                     }
                     let fw = CGFloat(info.width)
                     let fh = CGFloat(info.height)
-                    self.regionImage = image
+                    self.regionImage = nil
                     self.regionBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: self.allocateTextureRevision())
                     self.regionRectNormalized = CGRect(
                         x: CGFloat(reg[0]) / fw,
@@ -2071,20 +2395,26 @@ final class DuckDevelopModel: ObservableObject {
                         self.regionBuffer = nil
                         self.regionRectNormalized = nil
                     }
-                    self.baseRenderedCG = image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
                     self.cachedJPEGDenoisedCG = nil
                     self.cachedDepthEffectsCG = nil
                     self.cachedRetouchFXCG = nil
                     let hasLiveLUT = self.activeCubeLUT != nil && self.cubeLUTIntensity > 0.001
                     let hasDepthFX = self.depthFX.isActive && AIModelPack.depthAnythingV2.onnxModelURL != nil
                     let hasRetouchFX = !self.skinRetouchStrokes.isEmpty
+                    let isRAWFrame = (self.pairedSource?.active == .raw && self.pairedSource?.rawURL != nil)
+                    let needsJPEGDenoise = !isRAWFrame && self.jpegDenoiseEnabled && AIModelManager.shared.isInstalled(.jpegDenoise)
+                    let needsCPUImage = !self.appliedRepairOps.isEmpty || hasLiveLUT || hasDepthFX || hasRetouchFX || needsJPEGDenoise
+                    let baseCG: CGImage? = needsCPUImage
+                        ? OnnxImageHelpers.makeCGImage(rgba: rgba, width: Int(w), height: Int(h))
+                        : nil
+                    self.baseRenderedCG = baseCG
                     if !self.appliedRepairOps.isEmpty,
-                       let baseCG = self.baseRenderedCG {
+                       let baseCG {
                         let ops = self.appliedRepairOps
                         let hasAI = ops.contains { $0.mode == .aiRemove }
                         // Show the updated edit frame immediately when LaMa is in the stack so dragging sliders stays 60fps!
                         if hasAI {
-                            self.previewImage = image
+                            self.previewImage = nil
                             self.previewBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: self.allocateTextureRevision())
                         }
                         self.repairReplayTask?.cancel()
@@ -2125,21 +2455,21 @@ final class DuckDevelopModel: ObservableObject {
                                 self.previewBuffer = nil
                             }
                         }
-                    } else if hasLiveLUT, let baseCG = self.baseRenderedCG, let lut = self.activeCubeLUT {
+                    } else if hasLiveLUT, let baseCG, let lut = self.activeCubeLUT {
                         self.repairReplayTask?.cancel()
                         let graded = CubeLUTFilter.apply(to: baseCG, lut: lut, intensity: self.cubeLUTIntensity)
                         self.previewImage = NSImage(cgImage: graded, size: NSSize(width: graded.width, height: graded.height))
                         self.previewBuffer = nil
                     } else {
+                        // Fast Metal zero-NSImage path: upload raw RGBA directly to GPU without allocating a CGImage/NSImage!
                         self.repairReplayTask?.cancel()
-                        self.previewImage = image
+                        self.previewImage = nil
                         self.previewBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: self.allocateTextureRevision())
                     }
                     if hasRetouchFX {
                         self.scheduleRetouchFXRender()
                     }
-                    let isRAWFrame = (self.pairedSource?.active == .raw && self.pairedSource?.rawURL != nil)
-                    if !isRAWFrame && self.jpegDenoiseEnabled && AIModelManager.shared.isInstalled(.jpegDenoise) {
+                    if needsJPEGDenoise {
                         self.scheduleJPEGDenoiseRender(debounceMs: 250, recordHistoryOnComplete: false)
                     }
                     if hasDepthFX {
@@ -2538,7 +2868,14 @@ final class DuckDevelopModel: ObservableObject {
         isSpacePanning = false
         cachedMaskOverlay = nil
         maskOverlayImage = nil
+        cachedMaskProxy = nil
         maskOverlayTask?.cancel()
+        subjectMattingTask?.cancel()
+        objectSelectTask?.cancel()
+        neighborPreloadTask?.cancel()
+        isInteractiveDraftActive = false
+        subjectMattingFallbackNotice = nil
+        SubjectMattingManager.shared.unloadAllModelsNow()
         draftCrop = nil
         preCropSnapshot = nil
         zoomScale = 1.0
@@ -2585,6 +2922,7 @@ final class DuckDevelopModel: ObservableObject {
         isSpacePanning = false
         cachedMaskOverlay = nil
         maskOverlayImage = nil
+        cachedMaskProxy = nil
         maskOverlayTask?.cancel()
         repairStrokes.removeAll()
         repairUndoStack.removeAll()
@@ -2600,17 +2938,31 @@ final class DuckDevelopModel: ObservableObject {
         historyEntries = [HistoryEntry(title: "Opened \(source.baseName)", timestamp: Date(), fxSnapshot: currentFXSidecar, domain: .metadata)]
         currentHistoryIndex = 0
         loadActiveSource()
+        preloadFilmstripNeighbors(around: idx)
     }
 
     private func loadFilmstripThumbnails() {
         let items = filmstrip
-        for (idx, item) in items.enumerated() {
-            guard let url = item.source.jpegURL ?? item.source.rawURL else { continue }
-            Task.detached(priority: .utility) {
-                let thumb = Self.makeFastThumbnail(url: url, maxPixel: 140)
-                await MainActor.run { [weak self] in
-                    guard let self, idx < self.filmstrip.count, self.filmstrip[idx].id == item.id else { return }
-                    self.filmstrip[idx].thumbnail = thumb
+        // Bounded concurrency (4 workers) so opening a large folder never starves the active RAW decode!
+        Task.detached(priority: .utility) {
+            await withTaskGroup(of: Void.self) { group in
+                let maxConcurrent = 4
+                var nextIdx = 0
+                while nextIdx < items.count {
+                    if nextIdx >= maxConcurrent {
+                        await group.next()
+                    }
+                    let idx = nextIdx
+                    let item = items[idx]
+                    nextIdx += 1
+                    guard let url = item.source.jpegURL ?? item.source.rawURL else { continue }
+                    group.addTask {
+                        let thumb = Self.makeFastThumbnail(url: url, maxPixel: 140)
+                        await MainActor.run { [weak self] in
+                            guard let self, idx < self.filmstrip.count, self.filmstrip[idx].id == item.id else { return }
+                            self.filmstrip[idx].thumbnail = thumb
+                        }
+                    }
                 }
             }
         }
@@ -2650,6 +3002,7 @@ final class DuckDevelopModel: ObservableObject {
         isSpacePanning = false
         cachedMaskOverlay = nil
         maskOverlayImage = nil
+        cachedMaskProxy = nil
         maskOverlayTask?.cancel()
         isLoading = true
         statusBanner = nil
@@ -2926,11 +3279,60 @@ final class DuckDevelopModel: ObservableObject {
 
     // MARK: - Core Sliders, WB, Presets, Profiles, Curve
 
+    private var isInteractiveDraftActive = false
+    private var neighborPreloadTask: Task<Void, Never>?
+
+    /// Switches Rust preview rendering to a fast 1280px interactive draft while dragging sliders
+    /// (2.6× fewer pixels -> silky 60fps response), and snaps back to crisp 2048px immediately on release.
+    private func updateInteractiveRenderQuality(held: Bool) {
+        guard let editor, !isInRegionView else { return }
+        if held {
+            if !isInteractiveDraftActive {
+                isInteractiveDraftActive = true
+                editor.setView(maxEdge: 1280)
+            }
+        } else if isInteractiveDraftActive {
+            isInteractiveDraftActive = false
+            editor.setView(maxEdge: 2048)
+        }
+    }
+
+    /// Quietly warms the OS file buffer cache for the previous & next photos in the filmstrip
+    /// so arrow-key culling (← / →) reads RAW files from RAM instead of hitting disk.
+    private func preloadFilmstripNeighbors(around idx: Int) {
+        neighborPreloadTask?.cancel()
+        var urls: [URL] = []
+        for offset in [1, -1, 2] {
+            let n = idx + offset
+            guard n >= 0, n < filmstrip.count else { continue }
+            if let u = filmstrip[n].source.activeURL {
+                urls.append(u)
+            }
+            if let sidecar = filmstrip[n].source.recipeSidecarURL {
+                urls.append(sidecar)
+            }
+        }
+        guard !urls.isEmpty else { return }
+        neighborPreloadTask = Task.detached(priority: .utility) {
+            // Brief 150ms head start so the active photo's RAW decode gets full I/O priority first
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            for url in urls {
+                guard !Task.isCancelled else { return }
+                if let fd = try? FileHandle(forReadingFrom: url) {
+                    var rad = radvisory(ra_offset: 0, ra_count: 64 * 1024 * 1024)
+                    _ = fcntl(fd.fileDescriptor, F_RDADVISE, &rad)
+                    try? fd.close()
+                }
+            }
+        }
+    }
+
     func setControl(id: String, value: Float, held: Bool) {
         guard let editor, let key = currentKey else { return }
         if isAutoToneApplied {
             clearAutoToneBadge()
         }
+        updateInteractiveRenderQuality(held: held)
         if let updated = try? editor.setParameter(key: key, name: id, value: value, held: held) {
             controls[updated.id] = updated
             if !held {
@@ -3683,7 +4085,7 @@ final class DuckDevelopModel: ObservableObject {
 
         maskOverlayTask?.cancel()
         maskOverlayTask = Task.detached(priority: .userInitiated) { [weak self] in
-            guard let overlay = try? editor.maskOverlayWeights(key: key, maskIndex: maskIdx, maxEdge: 640) else {
+            guard let overlay = try? editor.maskOverlayWeights(key: key, maskIndex: maskIdx, maxEdge: 3072) else {
                 await MainActor.run { [weak self] in
                     guard let self, self.currentKey == key, self.selectedMaskIndex == maskIdx, self.maskOverlayRevision == rev else { return }
                     self.maskOverlayImage = nil
@@ -3726,15 +4128,31 @@ final class DuckDevelopModel: ObservableObject {
             guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
             switch style {
             case .ruby:
-                for i in 0..<(width * height) {
-                    let rawA = Int(ptr[i])
-                    guard rawA > 0 else { continue }
-                    // Ruby Red: rgb(235, 38, 48) at 55% peak alpha (140/255)
-                    let a = (rawA * 140) / 255
-                    rgba[i * 4] = UInt8((a * 235) / 255)
-                    rgba[i * 4 + 1] = UInt8((a * 38) / 255)
-                    rgba[i * 4 + 2] = UInt8((a * 48) / 255)
-                    rgba[i * 4 + 3] = UInt8(a)
+                // Vibrant Photomator-style Ruby Red: rgb(255, 28, 28) at 72% peak alpha (184/255)
+                // with a subtle gamma lift so fine translucent hair strands glow clearly.
+                var alphaLUT = [Int](repeating: 0, count: 256)
+                for v in 1...255 {
+                    let lifted = pow(Double(v) / 255.0, 0.85)
+                    alphaLUT[v] = min(255, max(1, Int((lifted * 184.0).rounded())))
+                }
+                rgba.withUnsafeMutableBufferPointer { dstBuf in
+                    alphaLUT.withUnsafeBufferPointer { lutBuf in
+                        guard let dPtr = dstBuf.baseAddress, let lut = lutBuf.baseAddress else { return }
+                        DispatchQueue.concurrentPerform(iterations: height) { y in
+                            let row = y * width
+                            for x in 0..<width {
+                                let i = row + x
+                                let rawA = Int(ptr[i])
+                                guard rawA > 0 else { continue }
+                                let a = lut[rawA]
+                                let o = i * 4
+                                dPtr[o] = UInt8(a)
+                                dPtr[o + 1] = UInt8((a * 28) / 255)
+                                dPtr[o + 2] = UInt8((a * 28) / 255)
+                                dPtr[o + 3] = UInt8(a)
+                            }
+                        }
+                    }
                 }
             case .green:
                 for i in 0..<(width * height) {
@@ -3948,6 +4366,7 @@ final class DuckDevelopModel: ObservableObject {
 
     func setCurveSaturation(_ value: Float, held: Bool) {
         guard let editor, let key = currentKey else { return }
+        updateInteractiveRenderQuality(held: held)
         if let ext = try? editor.setCurveSaturation(key: key, value: value, held: held) {
             extended = ext
             if !held { refreshHistoryAndState(label: "Refine Saturation") }
@@ -3956,6 +4375,7 @@ final class DuckDevelopModel: ObservableObject {
 
     func setHSL(channel: UInt8, component: UInt8, value: Float, held: Bool) {
         guard let editor, let key = currentKey else { return }
+        updateInteractiveRenderQuality(held: held)
         if let ext = try? editor.setHsl(key: key, channel: channel, component: component, value: value, held: held) {
             extended = ext
             if !held { refreshHistoryAndState(label: "Color Mixer") }
@@ -3964,6 +4384,7 @@ final class DuckDevelopModel: ObservableObject {
 
     func setGradingWheel(region: UInt8, hue: Float, saturation: Float, luminance: Float, held: Bool) {
         guard let editor, let key = currentKey else { return }
+        updateInteractiveRenderQuality(held: held)
         if let ext = try? editor.setGradingWheel(key: key, region: region, hue: hue, saturation: saturation, luminance: luminance, held: held) {
             extended = ext
             if !held { refreshHistoryAndState(label: "Color Grading") }
@@ -3972,6 +4393,7 @@ final class DuckDevelopModel: ObservableObject {
 
     func setGradingBlendBalance(blending: Float, balance: Float, held: Bool) {
         guard let editor, let key = currentKey else { return }
+        updateInteractiveRenderQuality(held: held)
         if let ext = try? editor.setGradingBlendBalance(key: key, blending: blending, balance: balance, held: held) {
             extended = ext
             if !held { refreshHistoryAndState(label: "Color Grading Balance") }
@@ -3988,6 +4410,7 @@ final class DuckDevelopModel: ObservableObject {
 
     func setLensSlider(_ name: String, value: Float, held: Bool) {
         guard let editor, let key = currentKey else { return }
+        updateInteractiveRenderQuality(held: held)
         if let ext = try? editor.setLensSlider(key: key, name: name, value: value, held: held) {
             extended = ext
             if !held { refreshHistoryAndState(label: "Lens: \(name)") }
@@ -4276,6 +4699,7 @@ final class DuckDevelopModel: ObservableObject {
         baseBitmapByComponent.removeAll()
         cachedMaskOverlay = nil
         maskOverlayImage = nil
+        cachedMaskProxy = nil
         maskOverlayTask?.cancel()
         if let ext = try? editor.clearMasks(key: key) {
             extended = ext

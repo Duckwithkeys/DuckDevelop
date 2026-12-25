@@ -9,7 +9,7 @@
 import SwiftUI
 
 struct MergeSheetView: View {
-    @ObservedObject var model: DuckDevelopModel
+    var model: DuckDevelopModel
     @Environment(\.dismiss) private var dismiss
 
     @State private var align = true

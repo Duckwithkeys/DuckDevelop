@@ -587,7 +587,7 @@ impl Editor {
             let edge = if max_edge == 0 {
                 0
             } else {
-                max_edge.clamp(64, 2048)
+                max_edge.clamp(64, 4096)
             };
             match c
                 .image()
@@ -2184,7 +2184,7 @@ impl Editor {
         let sel_recipe = extended::encode_full(&sel_full)?;
         let frame = self
             .ctx
-            .render(&image, &sel_recipe, View::Fit(1024), Cancel::NEVER)?;
+            .render(&image, &sel_recipe, View::Fit(4096), Cancel::NEVER)?;
         let (w, h) = (frame.width(), frame.height());
         let rgba = frame.into_rgba8();
         Ok((rgba, w, h))

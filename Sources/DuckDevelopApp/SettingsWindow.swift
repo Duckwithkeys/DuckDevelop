@@ -7,6 +7,7 @@
 //
 
 import AppKit
+import DuckDevelopCore
 import SwiftUI
 
 // MARK: - Tab Enum
@@ -154,7 +155,7 @@ final class DuckDevelopSettingsWindowController: NSObject, NSToolbarDelegate, NS
 // MARK: - Root Settings View
 
 private struct DuckDevelopSettingsRootView: View {
-    @ObservedObject var model: DuckDevelopModel
+    @Bindable var model: DuckDevelopModel
     @ObservedObject var navigationModel: DuckDevelopSettingsNavigationModel
 
     var body: some View {
@@ -165,7 +166,7 @@ private struct DuckDevelopSettingsRootView: View {
             case .export:
                 SettingsExportPane(model: model)
             case .aiModels:
-                SettingsAIModelsPane()
+                SettingsAIModelsPane(model: model)
             case .shortcuts:
                 SettingsShortcutsPane()
             case .plugins:
@@ -183,7 +184,7 @@ private struct DuckDevelopSettingsRootView: View {
 // MARK: - General Pane
 
 private struct SettingsGeneralPane: View {
-    @ObservedObject var model: DuckDevelopModel
+    @Bindable var model: DuckDevelopModel
     @AppStorage("duckdevelop.defaultShowScopeHUD") private var defaultShowScopeHUD = false
 
     var body: some View {
@@ -227,7 +228,7 @@ private struct SettingsGeneralPane: View {
 // MARK: - Export Pane
 
 private struct SettingsExportPane: View {
-    @ObservedObject var model: DuckDevelopModel
+    @Bindable var model: DuckDevelopModel
 
     var body: some View {
         Form {
@@ -275,10 +276,99 @@ private struct SettingsExportPane: View {
 // MARK: - AI Models Pane
 
 private struct SettingsAIModelsPane: View {
+    @Bindable var model: DuckDevelopModel
     @ObservedObject private var manager = AIModelManager.shared
+    @ObservedObject private var hairMatting = SubjectMattingManager.shared
 
     var body: some View {
+        let hw = SubjectMattingManager.currentHardwareProfile()
         Form {
+            Section {
+                LabeledContent("This Mac") {
+                    Text("\(hw.physicalMemoryGB) GB Unified Memory • Recommended: \(hw.recommendedTier.displayLabel)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Picker("Preferred Subject & Hair Model", selection: $model.subjectMattingTier) {
+                    ForEach(SubjectMattingTierPreference.allCases) { tier in
+                        Text(tier.displayName).tag(tier)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                Text(model.subjectMattingTier.shortDescription)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                ForEach(HairMattingModelAsset.allCases) { asset in
+                    let installed = hairMatting.isInstalled(asset)
+                    let downloading = hairMatting.isDownloading(asset)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        LabeledContent {
+                            HStack(spacing: 8) {
+                                if downloading {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else if installed {
+                                    Label("Installed", systemImage: "checkmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.green)
+                                    Button("Remove", role: .destructive) {
+                                        hairMatting.remove(asset)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                } else {
+                                    Button("Download") {
+                                        hairMatting.download(asset)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(asset.displayName)
+                                    Text(asset.badgeText)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(Color.accentColor.opacity(0.16), in: Capsule())
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                                Text(asset.subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        if downloading, let progress = hairMatting.downloadProgress[asset] {
+                            ProgressView(value: progress)
+                        }
+                        if let status = hairMatting.downloadStatus[asset] {
+                            Text(status)
+                                .font(.caption)
+                                .foregroundStyle(status.hasPrefix("Failed") ? .red : .secondary)
+                        }
+                    }
+                }
+
+                LabeledContent("Memory Cache") {
+                    Button("Unload Models Now") {
+                        hairMatting.unloadAllModelsNow()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            } header: {
+                Text("Subject & Hair Matting (macOS 27 Native)")
+            } footer: {
+                Text("Pro 2048² (MLX) delivers the finest hair strands on 32 GB+ Macs and automatically steps down to Standard 1024² (Core AI) when memory is tight. Models unload automatically after 45 seconds idle.")
+            }
+
             Section {
                 ForEach(AIModelPack.allCases) { pack in
                     let installed = manager.isInstalled(pack)
@@ -354,9 +444,10 @@ private struct SettingsAIModelsPane: View {
             }
         }
         .formStyle(.grouped)
-        .onAppear {
-            manager.refreshInstalled()
-        }
+            .onAppear {
+                manager.refreshInstalled()
+                hairMatting.refreshInstalled()
+            }
     }
 }
 
@@ -419,7 +510,7 @@ private struct SettingsPluginsPane: View {
 
 private struct SettingsAboutPane: View {
     private var versionString: String {
-        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.3"
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.5"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
         return "v\(short) (Build \(build))"
     }

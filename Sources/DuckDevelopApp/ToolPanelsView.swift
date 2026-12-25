@@ -17,7 +17,7 @@ import SwiftUI
 // MARK: - Crop Tab
 
 struct CropPanelView: View {
-    @ObservedObject var model: DuckDevelopModel
+    @Bindable var model: DuckDevelopModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -241,8 +241,9 @@ struct StraightenRulerView: View {
 // MARK: - Masking Tab (Lightroom / Photomator-Style Progressive Layer Masking)
 
 struct MaskingPanelView: View {
-    @ObservedObject var model: DuckDevelopModel
+    @Bindable var model: DuckDevelopModel
     @ObservedObject private var aiModels = AIModelManager.shared
+    @ObservedObject private var hairMatting = SubjectMattingManager.shared
     @State private var showPortraitPartsPopover = false
     @State private var showDepthRangePopover = false
     @State private var depthAddToMaskIndex: UInt32? = nil
@@ -304,12 +305,25 @@ struct MaskingPanelView: View {
             }
 
             if model.isGeneratingAIMask {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text("Generating AI mask…")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    Spacer()
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(model.aiMaskProgressLabel.isEmpty ? "Generating AI mask…" : model.aiMaskProgressLabel)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer()
+                        if let pct = model.aiMaskProgress {
+                            Text("\(Int((pct * 100).rounded()))%")
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    if let pct = model.aiMaskProgress {
+                        ProgressView(value: pct)
+                            .progressViewStyle(.linear)
+                            .controlSize(.small)
+                    }
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
@@ -328,13 +342,50 @@ struct MaskingPanelView: View {
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(Color.accentColor)
                     }
+                    HairMattingDownloadRow(asset: .pro2048MLX)
+                    HairMattingDownloadRow(asset: .standard1024CoreAI)
+                    HairMattingDownloadRow(asset: .sam2CoreAI)
+                    AIModelDownloadRow(pack: .birefnetSubject)
                     AIModelDownloadRow(pack: .samEncoder)
                     AIModelDownloadRow(pack: .samDecoder)
-                    AIModelDownloadRow(pack: .birefnetSubject)
                     AIModelDownloadRow(pack: .mediapipePortrait)
                 }
                 .padding(8)
                 .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            // Subject & Hair Matting Tier Selector + Fallback Indicator
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text("Subject Model")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("Subject Model", selection: $model.subjectMattingTier) {
+                        ForEach(SubjectMattingTierPreference.allCases) { tier in
+                            Text(tier.displayName).tag(tier)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.mini)
+                }
+                let resolved = hairMatting.resolveTier(for: model.subjectMattingTier)
+                Text("Active: \(resolved.tier.displayLabel)")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+                if let notice = model.subjectMattingFallbackNotice ?? resolved.fallbackNotice {
+                    Text(notice)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
+            .onAppear {
+                hairMatting.prewarmIfAppropriate(preference: model.subjectMattingTier)
             }
 
             if let pending = model.pendingModelDownloadPrompt,
@@ -355,19 +406,20 @@ struct MaskingPanelView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.secondary)
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                        smartAIButton("Subject", icon: "person.fill", installed: aiModels.isInstalled(.birefnetSubject) || (model.modelPack(id: "subject")?.installed ?? false)) {
+                        smartAIButton("Subject", icon: "person.fill", installed: true) {
                             model.requestBestSubjectMask(invert: false)
                         }
                         smartAIButton("Sky", icon: "cloud.sun.fill", installed: model.modelPack(id: "sky")?.installed ?? false) {
                             model.requestAIMask(kind: "sky")
                         }
-                        smartAIButton("Background", icon: "person.crop.rectangle", installed: aiModels.isInstalled(.birefnetSubject) || (model.modelPack(id: "subject")?.installed ?? false)) {
+                        smartAIButton("Background", icon: "person.crop.rectangle", installed: true) {
                             model.requestBestSubjectMask(invert: true)
                         }
                         smartAIButton(
                             "Object",
                             icon: "cursorarrow.click.2",
-                            installed: aiModels.isInstalled(.samEncoder) && aiModels.isInstalled(.samDecoder),
+                            installed: hairMatting.isInstalled(.sam2CoreAI)
+                                || (aiModels.isInstalled(.samEncoder) && aiModels.isInstalled(.samDecoder)),
                             active: model.isObjectSelectActive
                         ) {
                             triggerObjectSelect(addToMask: nil, op: "Add")
@@ -886,7 +938,9 @@ struct MaskingPanelView: View {
     }
 
     private func triggerObjectSelect(addToMask: UInt32?, op: String) {
-        if aiModels.isInstalled(.samEncoder) && aiModels.isInstalled(.samDecoder) {
+        let hasObjectModel = hairMatting.isInstalled(.sam2CoreAI)
+            || (aiModels.isInstalled(.samEncoder) && aiModels.isInstalled(.samDecoder))
+        if hasObjectModel {
             if model.isObjectSelectActive && addToMask == nil {
                 model.cancelObjectSelectMask()
             } else {
@@ -1221,8 +1275,9 @@ struct MaskingPanelView: View {
 // MARK: - Depth Studio Tab (Clean, Simplified 3D Depth Effects)
 
 struct DepthPanelView: View {
-    @ObservedObject var model: DuckDevelopModel
+    @Bindable var model: DuckDevelopModel
     @ObservedObject private var aiModels = AIModelManager.shared
+    @ObservedObject private var hairMatting = SubjectMattingManager.shared
     @State private var showBlurFineTune = false
     @State private var showRelightFineTune = false
     @State private var showFogFineTune = false
@@ -1571,8 +1626,9 @@ struct DepthPanelView: View {
 // MARK: - AI Repair, Deblur & Export Quality Tab (Clean Card UI)
 
 struct RepairPanelView: View {
-    @ObservedObject var model: DuckDevelopModel
+    @Bindable var model: DuckDevelopModel
     @ObservedObject private var aiModels = AIModelManager.shared
+    @ObservedObject private var hairMatting = SubjectMattingManager.shared
     @State private var showCloneFineTune = false
 
     var body: some View {
@@ -1606,8 +1662,8 @@ struct RepairPanelView: View {
                 .labelsHidden()
 
                 if model.repairMode == .aiRemove {
-                    if !aiModels.isInstalled(.lamaRepair) {
-                        AIModelDownloadRow(pack: .lamaRepair)
+                    if !hairMatting.isInstalled(.bigLamaCoreAI) {
+                        HairMattingDownloadRow(asset: .bigLamaCoreAI)
                     }
                     HStack(spacing: 6) {
                         Button {
@@ -1730,7 +1786,7 @@ struct RepairPanelView: View {
                     .disabled(
                         !model.hasRepairStrokes
                         || model.isApplyingRepair
-                        || (model.repairMode == .aiRemove && !aiModels.isInstalled(.lamaRepair))
+                        || (model.repairMode == .aiRemove && !hairMatting.isInstalled(.bigLamaCoreAI) && !aiModels.isInstalled(.lamaRepair))
                         || (model.repairMode == .clone && model.cloneSourcePoint == nil)
                     )
                 }
@@ -1921,7 +1977,7 @@ struct RepairPanelView: View {
 // MARK: - Interactive Time-Travel History Tab
 
 struct HistoryPanelView: View {
-    @ObservedObject var model: DuckDevelopModel
+    @Bindable var model: DuckDevelopModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {

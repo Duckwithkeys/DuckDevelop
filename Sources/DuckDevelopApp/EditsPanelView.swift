@@ -15,7 +15,7 @@ import DuckDevelopCore
 import SwiftUI
 
 struct EditsPanelView: View {
-    @ObservedObject var model: DuckDevelopModel
+    var model: DuckDevelopModel
     @ObservedObject private var aiModels = AIModelManager.shared
 
     @State private var expanded: Set<String> = [

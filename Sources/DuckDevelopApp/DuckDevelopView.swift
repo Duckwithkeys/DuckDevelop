@@ -15,7 +15,7 @@ import DuckDevelopCore
 import SwiftUI
 
 struct DuckDevelopView: View {
-    @ObservedObject var model: DuckDevelopModel
+    @Bindable var model: DuckDevelopModel
 
     @State private var panStartOffset: CGSize?
     @State private var scrollMonitor: Any?
@@ -703,8 +703,8 @@ struct DuckDevelopView: View {
             let _ = { canvasSizeBox.size = geo.size }()
 
             ZStack(alignment: .topLeading) {
-                if let img = model.previewImage {
-                    let imgRect = fittedRect(for: img.size, inside: availRect, zoom: model.zoomScale, pan: model.panOffset)
+                if let previewSize = model.activePreviewSize {
+                    let imgRect = fittedRect(for: previewSize, inside: availRect, zoom: model.zoomScale, pan: model.panOffset)
                     let canPan = model.zoomScale > 1.01
                         && !model.isWBEyedropperActive
                         && !model.isPointColorPickerActive
@@ -729,7 +729,7 @@ struct DuckDevelopView: View {
                         )
                         .frame(width: geo.size.width, height: geo.size.height)
                         .allowsHitTesting(false)
-                    } else {
+                    } else if let img = model.previewImage {
                         Image(nsImage: img)
                             .resizable()
                             .interpolation(model.zoomScale >= 6 ? .none : .high)
@@ -957,15 +957,15 @@ struct DuckDevelopView: View {
     }
 
     private func clampedPanOffset(_ pan: CGSize, zoom: CGFloat, availRect: CGRect) -> CGSize {
-        guard zoom > 1.0, let img = model.previewImage, img.size.width > 0, img.size.height > 0 else {
+        guard zoom > 1.0, let imgSize = model.activePreviewSize, imgSize.width > 0, imgSize.height > 0 else {
             return .zero
         }
         let pad: CGFloat = 16
         let maxW = max(1, availRect.width - pad * 2)
         let maxH = max(1, availRect.height - pad * 2)
-        let baseScale = min(maxW / img.size.width, maxH / img.size.height)
-        let scaledW = img.size.width * baseScale * zoom
-        let scaledH = img.size.height * baseScale * zoom
+        let baseScale = min(maxW / imgSize.width, maxH / imgSize.height)
+        let scaledW = imgSize.width * baseScale * zoom
+        let scaledH = imgSize.height * baseScale * zoom
         // Continuously shrinks to 0 as zoom -> 1.0, so zooming back out glides smoothly to center with zero snap!
         let maxPanX = max(0, (scaledW - maxW) / 2)
         let maxPanY = max(0, (scaledH - maxH) / 2)
@@ -1226,7 +1226,7 @@ struct DuckDevelopView: View {
 // MARK: - Multi-Format Export Sheet
 
 struct ExportOptionsSheet: View {
-    @ObservedObject var model: DuckDevelopModel
+    @Bindable var model: DuckDevelopModel
     @ObservedObject private var aiModels = AIModelManager.shared
     @Environment(\.dismiss) private var dismiss
 
@@ -1561,7 +1561,7 @@ struct ControlSliderRow: View {
 // MARK: - Interactive Repair / Clone Painting Overlay
 
 private struct RepairPaintingOverlay: View {
-    @ObservedObject var model: DuckDevelopModel
+    @Bindable var model: DuckDevelopModel
     let viewportSize: CGSize
     let imageRect: CGRect
     @State private var hoverPoint: CGPoint? = nil
@@ -1626,7 +1626,7 @@ private struct RepairPaintingOverlay: View {
                 ZStack {
                     if model.repairMode == .clone,
                        let src = model.cloneSourcePoint,
-                       let img = model.previewImage {
+                       let img = model.currentPreviewNSImage() {
                         let sampleNorm: CGPoint = {
                             if isDraggingStroke,
                                let first = model.repairStrokes.first(where: { !$0.erase && !$0.points.isEmpty })?.points.first {
@@ -1912,7 +1912,7 @@ private struct MenuAnchorRepresentable: NSViewRepresentable {
 }
 
 struct ToolbarMoreActionsButton: View {
-    @ObservedObject var model: DuckDevelopModel
+    @Bindable var model: DuckDevelopModel
     @State private var isOpen = false
     @State private var anchorView: NSView?
 

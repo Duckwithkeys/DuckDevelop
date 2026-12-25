@@ -71,13 +71,25 @@ struct MetalPreviewView: NSViewRepresentable {
 
     func updateNSView(_ nsView: MTKView, context: Context) {
         let coord = context.coordinator
-        coord.nearestNeighbor = nearestNeighbor
-        coord.viewportSize = viewportSize
-        coord.imageRect = imageRect
+        var needsDraw = false
+
+        if coord.nearestNeighbor != nearestNeighbor {
+            coord.nearestNeighbor = nearestNeighbor
+            needsDraw = true
+        }
+        if coord.viewportSize != viewportSize {
+            coord.viewportSize = viewportSize
+            needsDraw = true
+        }
+        if coord.imageRect != imageRect {
+            coord.imageRect = imageRect
+            needsDraw = true
+        }
 
         if coord.lastBaseRevision != buffer.revision {
             coord.uploadBase(buffer: buffer)
             coord.lastBaseRevision = buffer.revision
+            needsDraw = true
         }
 
         if let regBuf = regionBuffer, let regRect = regionNormRect,
@@ -85,11 +97,16 @@ struct MetalPreviewView: NSViewRepresentable {
             if coord.lastRegionRevision != regBuf.revision {
                 coord.uploadRegion(buffer: regBuf)
                 coord.lastRegionRevision = regBuf.revision
+                needsDraw = true
             }
-            coord.regionNormRect = regRect
-            coord.hasRegion = true
-        } else {
+            if coord.regionNormRect != regRect || !coord.hasRegion {
+                coord.regionNormRect = regRect
+                coord.hasRegion = true
+                needsDraw = true
+            }
+        } else if coord.hasRegion {
             coord.clearRegion()
+            needsDraw = true
         }
 
         // Ensure drawableSize matches viewportSize before drawing so the very first frame
@@ -100,11 +117,11 @@ struct MetalPreviewView: NSViewRepresentable {
         if viewportSize.width > 0 && viewportSize.height > 0 &&
             (abs(nsView.drawableSize.width - targetW) > 0.5 || abs(nsView.drawableSize.height - targetH) > 0.5) {
             nsView.drawableSize = CGSize(width: targetW, height: targetH)
+            needsDraw = true
         }
 
-        // Draw synchronously inside SwiftUI's Core Animation transaction so
-        // the Metal photo and SwiftUI overlays (Repair, Masks, Crop) move in exact lockstep.
-        if viewportSize.width > 0 && viewportSize.height > 0 {
+        // Only draw synchronously when frame, region, zoom/pan rect, or viewport actually changed.
+        if needsDraw && viewportSize.width > 0 && viewportSize.height > 0 {
             nsView.draw()
         }
     }
