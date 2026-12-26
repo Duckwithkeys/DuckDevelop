@@ -27,7 +27,7 @@ struct ScopeHUDView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             // Explicit Shadows & Highlights clipping reveal header (Histogram only — Waveform removed)
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 clippingRevealButton(
                     title: "Shadows",
                     symbol: "circle.lefthalf.filled.righthalf.striped.horizontal.inverse",
@@ -38,13 +38,6 @@ struct ScopeHUDView: View {
                 ) {
                     showShadowClipping.toggle()
                 }
-
-                Spacer(minLength: 4)
-
-                Text("Histogram")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
 
                 Spacer(minLength: 4)
 
@@ -107,18 +100,15 @@ struct ScopeHUDView: View {
                 Text(title)
                     .font(.system(size: 10.5, weight: isActive ? .semibold : .medium))
                     .foregroundStyle(isActive ? .white : .primary.opacity(0.86))
-                if isClipping && !isActive {
-                    Circle()
-                        .fill(activeColor)
-                        .frame(width: 5, height: 5)
-                }
+                    .lineLimit(1)
                 if !iconLeading {
                     Image(systemName: symbol)
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(isActive ? .white : (isClipping ? activeColor : .secondary))
                 }
             }
-            .padding(.horizontal, 8)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 9)
             .padding(.vertical, 4)
             .background(
                 isActive ? activeColor : Color.white.opacity(0.07),
