@@ -10,8 +10,8 @@ use rawmakase_model::model::point_color::{MAX_SWATCHES, PointColor};
 use rawmakase_model::color::hsv::rgb_to_hsv;
 use rawmakase_model::color::srgb_decode;
 use rawmakase_model::model::masks::{
-    BITMAP_SAMPLING, BitmapMask, BrushStroke, ColorSample, LocalAdjust, MAX_POINTS, MAX_STROKES,
-    MaskComponent, MaskGroup, MaskShape,
+    BITMAP_SAMPLING, BitmapMask, BrushStroke, ColorSample, LocalAdjust, LocalCurves, MAX_POINTS,
+    MAX_STROKES, MaskComponent, MaskGroup, MaskShape,
 };
 use rawmakase_model::model::recipe::Recipe as FullRecipe;
 use rawmakase_model::model::red_eye::{EyeKind, EyeType, RedEyeOp};
@@ -145,6 +145,10 @@ pub struct MaskItem {
     pub preview_w: u32,
     pub preview_h: u32,
     pub adjust: MaskLocalAdjust,
+    pub grading: Vec<GradingWheel>,
+    pub grading_blending: f32,
+    pub grading_balance: f32,
+    pub curve: crate::editor::Curve,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -231,7 +235,7 @@ pub fn apply_mask_local_adjust(dst: &mut LocalAdjust, a: MaskLocalAdjust) {
     dst.saturation = a.saturation.clamp(-1.0, 1.0);
     dst.sharpness = a.sharpness.clamp(-1.0, 1.0);
     dst.noise = a.noise.clamp(-1.0, 1.0);
-    // Preserve dst.color untouched.
+    // Preserve dst.color and dst.grading untouched.
 }
 
 fn clamp_pos(v: f32) -> f32 {
@@ -480,6 +484,39 @@ pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
                 preview_w: 0,
                 preview_h: 0,
                 adjust: m.adjust.into(),
+                grading: vec![
+                    GradingWheel {
+                        index: 0,
+                        name: "Shadows".into(),
+                        hue: m.adjust.grading.shadows[0],
+                        saturation: m.adjust.grading.shadows[1],
+                        luminance: m.adjust.grading.shadows[2],
+                    },
+                    GradingWheel {
+                        index: 1,
+                        name: "Midtones".into(),
+                        hue: m.adjust.grading.midtones[0],
+                        saturation: m.adjust.grading.midtones[1],
+                        luminance: m.adjust.grading.midtones[2],
+                    },
+                    GradingWheel {
+                        index: 2,
+                        name: "Highlights".into(),
+                        hue: m.adjust.grading.highlights[0],
+                        saturation: m.adjust.grading.highlights[1],
+                        luminance: m.adjust.grading.highlights[2],
+                    },
+                    GradingWheel {
+                        index: 3,
+                        name: "Global".into(),
+                        hue: m.adjust.grading.global[0],
+                        saturation: m.adjust.grading.global[1],
+                        luminance: m.adjust.grading.global[2],
+                    },
+                ],
+                grading_blending: m.adjust.grading.blending,
+                grading_balance: m.adjust.grading.balance,
+                curve: crate::editor::curve_from_tone_curve(&m.curves.master),
             }
         })
         .collect();
@@ -617,6 +654,7 @@ pub fn make_bitmap_mask_group(name: String, bitmap_id: String, width: u32, heigh
         invert: false,
         amount: 1.0,
         adjust: LocalAdjust::default(),
+        curves: LocalCurves::default(),
         hidden: false,
         filters: Vec::new(),
     }
@@ -666,6 +704,7 @@ pub fn make_shape_mask_group(
         invert: false,
         amount: 1.0,
         adjust: LocalAdjust::default(),
+        curves: LocalCurves::default(),
         hidden: false,
         filters: Vec::new(),
     })
@@ -1007,6 +1046,7 @@ mod tests {
             invert: false,
             amount: 1.0,
             adjust: LocalAdjust::default(),
+            curves: LocalCurves::default(),
             hidden: false,
             filters: Vec::new(),
         };
@@ -1137,5 +1177,39 @@ mod tests {
         assert!((dst.exposure - 1.25).abs() < 1e-6);
         assert!((dst.color[0] - 0.35).abs() < 1e-6);
         assert!((dst.color[1] - 0.65).abs() < 1e-6);
+    }
+
+    #[test]
+    fn apply_mask_local_adjust_preserves_grading_and_curves_round_trip() {
+        let mut group = make_shape_mask_group("radial", "Graded".into(), 0.5, 0.5, 0.3, 0.3, 0.0, 0.5).unwrap();
+        group.adjust.grading.shadows = [0.58, 0.45, -0.15];
+        group.adjust.grading.highlights = [0.11, 0.30, 0.10];
+        group.adjust.grading.blending = 0.72;
+        group.adjust.grading.balance = -0.25;
+        group.curves.master.insert([0.5, 0.65]);
+
+        let mut mla: MaskLocalAdjust = group.adjust.clone().into();
+        mla.exposure = 0.8;
+        apply_mask_local_adjust(&mut group.adjust, mla);
+
+        assert!((group.adjust.exposure - 0.8).abs() < 1e-6);
+        assert!((group.adjust.grading.shadows[0] - 0.58).abs() < 1e-5);
+        assert!((group.adjust.grading.shadows[1] - 0.45).abs() < 1e-5);
+        assert!((group.adjust.grading.highlights[0] - 0.11).abs() < 1e-5);
+        assert!((group.adjust.grading.blending - 0.72).abs() < 1e-5);
+        assert!((group.adjust.grading.balance - (-0.25)).abs() < 1e-5);
+
+        let mut full = FullRecipe::default();
+        full.masks = vec![group];
+        let core = encode_full(&full).unwrap();
+        let ext = extract_extended(&core).unwrap();
+        assert_eq!(ext.masks.len(), 1);
+        let m = &ext.masks[0];
+        assert!((m.grading[0].hue - 0.58).abs() < 1e-4);
+        assert!((m.grading[0].saturation - 0.45).abs() < 1e-4);
+        assert!((m.grading_blending - 0.72).abs() < 1e-4);
+        assert!((m.grading_balance - (-0.25)).abs() < 1e-4);
+        assert_eq!(m.curve.points.len(), 3);
+        assert!((m.curve.points[1].y - 0.65).abs() < 1e-4);
     }
 }

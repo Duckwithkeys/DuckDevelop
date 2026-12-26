@@ -109,34 +109,8 @@ struct DuckDevelopView: View {
                             }
                         }
 
-                        // Transient Status Toast
-                        if let msg = model.statusBanner {
-                            VStack {
-                                HStack(spacing: 8) {
-                                    Text(msg)
-                                        .font(.callout.weight(.medium))
-                                        .lineLimit(2)
-                                    Button {
-                                        model.statusBanner = nil
-                                    } label: {
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 10, weight: .bold))
-                                            .foregroundStyle(.secondary)
-                                            .frame(width: 22, height: 22)
-                                            .contentShape(Circle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("Dismiss status message")
-                                }
-                                .padding(.leading, 14)
-                                .padding(.trailing, 6)
-                                .padding(.vertical, 4)
-                                .duckGlassCapsule()
-                                .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
-                                .padding(.top, 12)
-                                Spacer()
-                            }
-                        }
+                        // Transient Status Toast (isolated child view so banner updates don't re-diff canvas/inspector)
+                        StatusToastHostView(model: model)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -806,37 +780,13 @@ struct DuckDevelopView: View {
                         && !model.isDepthFocusPickerActive
                         && !(model.showInspector && (model.activeTab == .crop || model.activeTab == .masks || model.activeTab == .repair))
 
-                    // Single fixed-viewport GPU canvas: renders BOTH the base texture AND the 1:1
-                    // native-pixel zoom tile in ONE Metal pass, synchronized with Core Animation so
-                    // zoom, pan, Repair strokes, Masks, and Crop overlays never drift or jolt.
-                    if let buf = model.previewBuffer {
-                        let activeMaskOverlay: MaskOverlayBuffer? = (
-                            model.showInspector
-                            && model.activeTab == .masks
-                            && model.showMaskOverlay
-                            && !model.isEditingMaskSlider
-                            && !(model.selectedMaskIndex.flatMap { idx in model.extended?.masks.first(where: { $0.index == idx })?.hidden } ?? true)
-                        ) ? model.maskOverlayBuffer : nil
-                        MetalPreviewView(
-                            buffer: buf,
-                            viewportSize: geo.size,
-                            imageRect: imgRect,
-                            regionBuffer: model.zoomScale > 1.2 ? model.regionBuffer : nil,
-                            regionNormRect: model.zoomScale > 1.2 ? model.regionRectNormalized : nil,
-                            nearestNeighbor: model.zoomScale >= 6,
-                            maskOverlay: activeMaskOverlay,
-                            clippingMode: model.activeClippingModeCode
-                        )
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .allowsHitTesting(false)
-                    } else if let img = model.previewImage {
-                        Image(nsImage: img)
-                            .resizable()
-                            .interpolation(model.zoomScale >= 6 ? .none : .high)
-                            .frame(width: imgRect.width, height: imgRect.height)
-                            .position(x: imgRect.midX, y: imgRect.midY)
-                            .allowsHitTesting(false)
-                    }
+                    // Single fixed-viewport GPU canvas in an isolated child View struct so 60fps
+                    // `previewBuffer`, LUT, and mask overlay updates never invalidate toolbar/filmstrip/inspector.
+                    MetalCanvasLayerView(
+                        model: model,
+                        viewportSize: geo.size,
+                        imageRect: imgRect
+                    )
 
                     // Single persistent gesture layer above MTKView (never swaps on canPan, never blocks Crop/Masks!)
                     let allowCanvasGestures = !model.isWBEyedropperActive
@@ -879,36 +829,41 @@ struct DuckDevelopView: View {
                             )
                     }
 
-                    // Before / After overlay (Full Before or Split Compare divider)
+                    // Before / After overlay:
+                    // When Metal `previewBuffer` + `beforeBuffer` are active, the actual pixel split
+                    // is rendered pixel-locked inside `MetalCanvasShader.duck_fs`; SwiftUI only draws
+                    // the pill labels and draggable divider handle (falling back to Image when CPU Repair is active).
                     if model.beforeAfterMode == .before, let before = model.beforeImage {
-                        Image(nsImage: before)
-                            .resizable()
-                            .interpolation(.high)
-                            .frame(width: imgRect.width, height: imgRect.height)
-                            .position(x: imgRect.midX, y: imgRect.midY)
+                        if model.previewBuffer == nil || model.beforeBuffer == nil {
+                            Image(nsImage: before)
+                                .resizable()
+                                .interpolation(.high)
+                                .frame(width: imgRect.width, height: imgRect.height)
+                                .position(x: imgRect.midX, y: imgRect.midY)
+                                .allowsHitTesting(false)
+                        }
+                        Text("Before")
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .duckGlassCapsule()
+                            .position(x: imgRect.minX + 38, y: imgRect.minY + 22)
                             .allowsHitTesting(false)
-                            .overlay(alignment: .topLeading) {
-                                Text("Before")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .duckGlassCapsule()
-                                    .position(x: imgRect.minX + 38, y: imgRect.minY + 22)
-                                    .allowsHitTesting(false)
-                            }
                     } else if model.beforeAfterMode == .split, let before = model.beforeImage {
                         let splitX = imgRect.minX + imgRect.width * model.beforeAfterSplit
-                        Image(nsImage: before)
-                            .resizable()
-                            .interpolation(.high)
-                            .frame(width: imgRect.width, height: imgRect.height)
-                            .position(x: imgRect.midX, y: imgRect.midY)
-                            .mask(alignment: .leading) {
-                                Rectangle()
-                                    .frame(width: max(0, imgRect.width * model.beforeAfterSplit), height: imgRect.height)
-                                    .position(x: imgRect.minX + (imgRect.width * model.beforeAfterSplit) / 2, y: imgRect.midY)
-                            }
-                            .allowsHitTesting(false)
+                        if model.previewBuffer == nil || model.beforeBuffer == nil {
+                            Image(nsImage: before)
+                                .resizable()
+                                .interpolation(.high)
+                                .frame(width: imgRect.width, height: imgRect.height)
+                                .position(x: imgRect.midX, y: imgRect.midY)
+                                .mask(alignment: .leading) {
+                                    Rectangle()
+                                        .frame(width: max(0, imgRect.width * model.beforeAfterSplit), height: imgRect.height)
+                                        .position(x: imgRect.minX + (imgRect.width * model.beforeAfterSplit) / 2, y: imgRect.midY)
+                                }
+                                .allowsHitTesting(false)
+                        }
 
                         // Draggable split divider line & handle
                         ZStack {
@@ -1806,6 +1761,29 @@ struct ExportOptionsSheet: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                 }
+
+                if model.isHDR {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.06))
+                        .frame(height: 0.75)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("HDR-to-SDR Rendition")
+                                .font(.system(size: 12, weight: .semibold))
+                            Spacer()
+                            Text("Tone-mapping for SDR exports")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        Picker("HDR-to-SDR Rendition", selection: $model.sdrRenditionMode) {
+                            Text("Off").tag(0)
+                            Text("Camera Raw").tag(1)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    }
+                }
             }
             .padding(12)
             .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
@@ -1869,7 +1847,13 @@ struct PrecisionSliderTrack: View {
     @State private var isHovered = false
 
     var body: some View {
-        let shown = activePos ?? position
+        let shown = activePos.map {
+            PrecisionSliderMath.applyMagneticDetent(
+                position: $0,
+                defaultPosition: defaultPosition,
+                bypass: isFineMode
+            )
+        } ?? position
         let isInteracting = isHovered || activePos != nil
         GeometryReader { geo in
             let w = max(1, geo.size.width)
@@ -1955,10 +1939,20 @@ struct PrecisionSliderTrack: View {
                         }
                         lastDragX = val.location.x
                         activePos = nextPos
-                        onDrag(nextPos, true)
+                        let snapped = PrecisionSliderMath.applyMagneticDetent(
+                            position: nextPos,
+                            defaultPosition: defaultPosition,
+                            bypass: fine
+                        )
+                        onDrag(snapped, true)
                     }
                     .onEnded { _ in
-                        let finalPos = activePos ?? position
+                        let rawFinal = activePos ?? position
+                        let finalPos = PrecisionSliderMath.applyMagneticDetent(
+                            position: rawFinal,
+                            defaultPosition: defaultPosition,
+                            bypass: isFineMode
+                        )
                         activePos = nil
                         lastDragX = nil
                         isFineMode = false
@@ -2414,4 +2408,91 @@ private struct LiquidGlassSegmentedTabs: NSViewRepresentable {
 
 private final class CanvasSizeBox {
     var size: CGSize = .zero
+}
+
+/// Isolated `@Observable` boundary for the GPU Metal canvas so 60fps preview frames,
+/// 3D LUT uniform ticks, and mask overlays never trigger SwiftUI diffs on the toolbar,
+/// filmstrip, or inspector sidebar.
+private struct MetalCanvasLayerView: View {
+    var model: DuckDevelopModel
+    let viewportSize: CGSize
+    let imageRect: CGRect
+
+    var body: some View {
+        if let buf = model.previewBuffer {
+            let activeMaskOverlay: MaskOverlayBuffer? = (
+                model.showInspector
+                && model.activeTab == .masks
+                && model.showMaskOverlay
+                && !model.isEditingMaskSlider
+                && !(model.selectedMaskIndex.flatMap { idx in model.extended?.masks.first(where: { $0.index == idx })?.hidden } ?? true)
+            ) ? model.maskOverlayBuffer : nil
+            let gpuBeforeSplit: Float? = {
+                guard model.beforeBuffer != nil else { return nil }
+                switch model.beforeAfterMode {
+                case .off: return nil
+                case .before: return 1.01
+                case .split: return Float(model.beforeAfterSplit)
+                }
+            }()
+            MetalPreviewView(
+                buffer: buf,
+                viewportSize: viewportSize,
+                imageRect: imageRect,
+                regionBuffer: model.zoomScale > 1.2 ? model.regionBuffer : nil,
+                regionNormRect: model.zoomScale > 1.2 ? model.regionRectNormalized : nil,
+                nearestNeighbor: model.zoomScale >= 6,
+                maskOverlay: activeMaskOverlay,
+                clippingMode: model.activeClippingModeCode,
+                lutConfig: model.activeMetalLUTConfig,
+                beforeBuffer: model.beforeBuffer,
+                beforeSplit: gpuBeforeSplit
+            )
+            .frame(width: viewportSize.width, height: viewportSize.height)
+            .allowsHitTesting(false)
+        } else if let img = model.previewImage {
+            Image(nsImage: img)
+                .resizable()
+                .interpolation(model.zoomScale >= 6 ? .none : .high)
+                .frame(width: imageRect.width, height: imageRect.height)
+                .position(x: imageRect.midX, y: imageRect.midY)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+/// Isolated `@Observable` boundary for transient status banners so status updates
+/// don't invalidate the photo canvas or inspector.
+private struct StatusToastHostView: View {
+    var model: DuckDevelopModel
+
+    var body: some View {
+        if let msg = model.statusBanner {
+            VStack {
+                HStack(spacing: 8) {
+                    Text(msg)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(2)
+                    Button {
+                        model.statusBanner = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss status message")
+                }
+                .padding(.leading, 14)
+                .padding(.trailing, 6)
+                .padding(.vertical, 4)
+                .duckGlassCapsule()
+                .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+                .padding(.top, 12)
+                Spacer()
+            }
+        }
+    }
 }

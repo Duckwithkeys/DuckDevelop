@@ -256,6 +256,9 @@ struct MaskingPanelView: View {
     @State private var expandLight = true
     @State private var expandColor = false
     @State private var expandDetail = false
+    @State private var expandMaskCurve = false
+    @State private var expandMaskGrading = false
+    @State private var maskGradingWheel: Int = 1 // 0=Shad, 1=Mid, 2=High, 3=Global
     @State private var portraitHair = true
     @State private var portraitFaceSkin = true
     @State private var portraitBodySkin = false
@@ -742,6 +745,79 @@ struct MaskingPanelView: View {
                         }
                         maskSlider("Noise", value: mask.adjust.noise, range: -1...1) { v, held in
                             var a = mask.adjust; a.noise = v; model.updateMaskAdjust(index: mask.index, adjust: a, held: held)
+                        }
+                    }
+
+                    collapsibleMaskSection("Tone Curve", isExpanded: $expandMaskCurve) {
+                        InteractiveToneCurveView(
+                            curve: mask.curve,
+                            onInsert: { x, y in model.insertMaskCurvePoint(maskIndex: mask.index, x: x, y: y) },
+                            onMove: { idx, x, y, held in model.moveMaskCurvePoint(maskIndex: mask.index, index: idx, x: x, y: y, held: held) },
+                            onRemove: { idx in model.removeMaskCurvePoint(maskIndex: mask.index, index: idx) },
+                            onReset: { model.resetMaskCurve(maskIndex: mask.index) }
+                        )
+                    }
+
+                    collapsibleMaskSection("Color Grading", isExpanded: $expandMaskGrading) {
+                        if model.isHDR {
+                            Text("Per-mask Color Grading is SDR-only while HDR editing is active.")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        } else if mask.grading.count >= 4 {
+                            Picker("Wheel", selection: $maskGradingWheel) {
+                                Text("Shad").tag(0)
+                                Text("Mid").tag(1)
+                                Text("High").tag(2)
+                                Text("Global").tag(3)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .controlSize(.small)
+
+                            let w = mask.grading[min(max(0, maskGradingWheel), 3)]
+                            ColorWheelView(
+                                hue: w.hue,
+                                saturation: w.saturation,
+                                onChange: { h, s, held in
+                                    model.setMaskGradingWheel(maskIndex: mask.index, region: w.index, hue: h, saturation: s, luminance: w.luminance, held: held)
+                                },
+                                onReset: {
+                                    model.setMaskGradingWheel(maskIndex: mask.index, region: w.index, hue: 0, saturation: 0, luminance: 0, held: false)
+                                }
+                            )
+                            .frame(width: 112, height: 112)
+                            .frame(maxWidth: .infinity)
+
+                            FloatSliderRow(
+                                label: "Luminance",
+                                value: w.luminance,
+                                range: -1...1,
+                                defaultValue: 0,
+                                format: { "\(Int(($0 * 100).rounded()))" },
+                                onChange: { v, held in
+                                    model.setMaskGradingWheel(maskIndex: mask.index, region: w.index, hue: w.hue, saturation: w.saturation, luminance: v, held: held)
+                                }
+                            )
+                            FloatSliderRow(
+                                label: "Blending",
+                                value: mask.gradingBlending,
+                                range: 0...1,
+                                defaultValue: 0.5,
+                                format: { "\(Int(($0 * 100).rounded()))%" },
+                                onChange: { v, held in
+                                    model.setMaskGradingBlendBalance(maskIndex: mask.index, blending: v, balance: mask.gradingBalance, held: held)
+                                }
+                            )
+                            FloatSliderRow(
+                                label: "Balance",
+                                value: mask.gradingBalance,
+                                range: -1...1,
+                                defaultValue: 0,
+                                format: { "\(Int(($0 * 100).rounded()))" },
+                                onChange: { v, held in
+                                    model.setMaskGradingBlendBalance(maskIndex: mask.index, blending: mask.gradingBlending, balance: v, held: held)
+                                }
+                            )
                         }
                     }
                 }

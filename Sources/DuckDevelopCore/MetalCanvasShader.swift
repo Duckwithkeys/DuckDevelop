@@ -16,11 +16,15 @@ public enum MetalCanvasShader {
     struct CanvasUniforms {
         float4 imageRect;
         float4 regionRect;
+        float4 lutDomainMin;      // xyz = domainMin, w = lutIntensity (>0.001 enables 3D LUT)
+        float4 lutDomainInvRange; // xyz = 1 / (domainMax - domainMin), w = lutDimension
         float2 viewportSize;
         float  hasRegion;
         float  maskStyle;
         float  clippingMode;
+        float  beforeSplit;       // < 0.0 = off, [0.0..1.0] = split X in photoUV
         float  _pad0;
+        float  _pad1;
     };
 
     struct VSOut {
@@ -52,6 +56,8 @@ public enum MetalCanvasShader {
                             texture2d<float> baseTex [[texture(0)]],
                             texture2d<float> regionTex [[texture(1)]],
                             texture2d<float> maskTex [[texture(2)]],
+                            texture2d<float> beforeTex [[texture(3)]],
+                            texture3d<float> lutTex [[texture(4)]],
                             sampler samp [[sampler(0)]],
                             sampler linearSamp [[sampler(1)]]) {
         float2 pt = in.uv * u.viewportSize;
@@ -59,6 +65,12 @@ public enum MetalCanvasShader {
         if (photoUV.x < 0.0 || photoUV.x > 1.0 || photoUV.y < 0.0 || photoUV.y > 1.0) {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
+
+        // Pixel-locked GPU Before/After split
+        if (u.beforeSplit >= 0.0 && photoUV.x < u.beforeSplit) {
+            return beforeTex.sample(samp, photoUV);
+        }
+
         float4 baseColor;
         if (u.hasRegion > 0.5) {
             float2 rMin = u.regionRect.xy;
@@ -73,6 +85,15 @@ public enum MetalCanvasShader {
             }
         } else {
             baseColor = baseTex.sample(samp, photoUV);
+        }
+
+        // Hardware trilinear .cube 3D LUT evaluation (zero CPU readback)
+        if (u.lutDomainMin.w > 0.001) {
+            float3 lutNorm = clamp((baseColor.rgb - u.lutDomainMin.xyz) * u.lutDomainInvRange.xyz, 0.0, 1.0);
+            float dim = max(u.lutDomainInvRange.w, 2.0);
+            float3 lutUV = (lutNorm * (dim - 1.0) + 0.5) / dim;
+            float3 lutRGB = lutTex.sample(linearSamp, lutUV).rgb;
+            baseColor.rgb = mix(baseColor.rgb, lutRGB, clamp(u.lutDomainMin.w, 0.0, 1.0));
         }
 
         if (u.clippingMode > 0.5 && u.maskStyle < 0.5) {

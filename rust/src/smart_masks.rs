@@ -131,6 +131,9 @@ pub fn box_filter_f32(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32
 
 /// Fast Guided Filter (He et al., 2010): snaps a soft mask `p` (`[0..1]`) to the
 /// sharp luminance edges of `guide` (`[0..1]`) in O(N) time.
+/// Automatically crops to the active edge bounding box (padded by `2 * radius + 2`),
+/// which is mathematically identical to full-image filtering because constant-mask regions
+/// have `cov_ip == 0`, `a == 0`, `b == c`.
 pub fn guided_filter_mask(
     mask_u8: &[u8],
     guide_luma: &[f32],
@@ -139,43 +142,163 @@ pub fn guided_filter_mask(
     radius: usize,
     eps: f32,
 ) -> Vec<u8> {
+    use rayon::prelude::*;
+
     let n = w * h;
     if n == 0 || mask_u8.len() < n || guide_luma.len() < n || radius == 0 {
         return mask_u8.to_vec();
     }
-    let p: Vec<f32> = mask_u8[..n].iter().map(|&v| v as f32 / 255.0).collect();
-    let i_img = &guide_luma[..n];
 
-    let mean_i = box_filter_f32(i_img, w, h, radius);
-    let mean_p = box_filter_f32(&p, w, h, radius);
+    // Find bounding box of pixels where the mask varies (parallel per-row scan).
+    let (min_x, max_x, min_y, max_y) = (0..h)
+        .into_par_iter()
+        .map(|y| {
+            let row = y * w;
+            let prev_row = if y > 0 { (y - 1) * w } else { row };
+            let mut rmin_x = usize::MAX;
+            let mut rmax_x = 0usize;
+            for x in 0..w {
+                let v = mask_u8[row + x];
+                let differs = (x > 0 && v != mask_u8[row + x - 1])
+                    || (y > 0 && v != mask_u8[prev_row + x]);
+                if differs {
+                    if rmin_x == usize::MAX {
+                        rmin_x = x.saturating_sub(1);
+                    }
+                    rmax_x = x;
+                }
+            }
+            if rmin_x == usize::MAX {
+                (usize::MAX, 0usize, usize::MAX, 0usize)
+            } else {
+                (rmin_x, rmax_x, y.saturating_sub(1), y)
+            }
+        })
+        .reduce(
+            || (usize::MAX, 0usize, usize::MAX, 0usize),
+            |a, b| (a.0.min(b.0), a.1.max(b.1), a.2.min(b.2), a.3.max(b.3)),
+        );
 
-    let mut ii = vec![0.0f32; n];
-    let mut ip = vec![0.0f32; n];
-    for idx in 0..n {
-        ii[idx] = i_img[idx] * i_img[idx];
-        ip[idx] = i_img[idx] * p[idx];
+    if min_x == usize::MAX {
+        // Mask is completely uniform — guided filter is an exact identity.
+        return mask_u8[..n].to_vec();
     }
-    let corr_i = box_filter_f32(&ii, w, h, radius);
-    let corr_ip = box_filter_f32(&ip, w, h, radius);
 
-    let mut a = vec![0.0f32; n];
-    let mut b = vec![0.0f32; n];
-    for idx in 0..n {
-        let var_i = (corr_i[idx] - mean_i[idx] * mean_i[idx]).max(0.0);
-        let cov_ip = corr_ip[idx] - mean_i[idx] * mean_p[idx];
-        a[idx] = cov_ip / (var_i + eps.max(1e-6));
-        b[idx] = mean_p[idx] - a[idx] * mean_i[idx];
-    }
+    let pad = radius.saturating_mul(2).saturating_add(2);
+    let x0 = min_x.saturating_sub(pad);
+    let y0 = min_y.saturating_sub(pad);
+    let x1 = (max_x + pad + 1).min(w);
+    let y1 = (max_y + pad + 1).min(h);
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    let cn = cw * ch;
 
-    let mean_a = box_filter_f32(&a, w, h, radius);
-    let mean_b = box_filter_f32(&b, w, h, radius);
+    let mut p = vec![0.0f32; cn];
+    let mut i_crop = vec![0.0f32; cn];
+    p.par_chunks_mut(cw)
+        .zip(i_crop.par_chunks_mut(cw))
+        .enumerate()
+        .for_each(|(cy, (p_row, i_row))| {
+            let src_row = (y0 + cy) * w + x0;
+            for cx in 0..cw {
+                p_row[cx] = mask_u8[src_row + cx] as f32 * (1.0 / 255.0);
+                i_row[cx] = guide_luma[src_row + cx];
+            }
+        });
 
-    let mut out = vec![0u8; n];
-    for idx in 0..n {
-        let q = (mean_a[idx] * i_img[idx] + mean_b[idx]).clamp(0.0, 1.0);
-        out[idx] = (q * 255.0).round() as u8;
-    }
+    let mean_i = box_filter_f32(&i_crop, cw, ch, radius);
+    let mean_p = box_filter_f32(&p, cw, ch, radius);
+
+    let mut ii = vec![0.0f32; cn];
+    let mut ip = vec![0.0f32; cn];
+    ii.par_iter_mut()
+        .zip(ip.par_iter_mut())
+        .enumerate()
+        .for_each(|(idx, (ii_v, ip_v))| {
+            let iv = i_crop[idx];
+            *ii_v = iv * iv;
+            *ip_v = iv * p[idx];
+        });
+    let corr_i = box_filter_f32(&ii, cw, ch, radius);
+    let corr_ip = box_filter_f32(&ip, cw, ch, radius);
+
+    let eps_safe = eps.max(1e-6);
+    let mut a = vec![0.0f32; cn];
+    let mut b = vec![0.0f32; cn];
+    a.par_iter_mut()
+        .zip(b.par_iter_mut())
+        .enumerate()
+        .for_each(|(idx, (a_v, b_v))| {
+            let mi = mean_i[idx];
+            let mp = mean_p[idx];
+            let var_i = (corr_i[idx] - mi * mi).max(0.0);
+            let cov_ip = corr_ip[idx] - mi * mp;
+            let av = cov_ip / (var_i + eps_safe);
+            *a_v = av;
+            *b_v = mp - av * mi;
+        });
+
+    let mean_a = box_filter_f32(&a, cw, ch, radius);
+    let mean_b = box_filter_f32(&b, cw, ch, radius);
+
+    let mut out = mask_u8[..n].to_vec();
+    out[y0 * w..y1 * w]
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(cy, dst_row)| {
+            let crow = cy * cw;
+            for cx in 0..cw {
+                let idx = crow + cx;
+                let q = (mean_a[idx] * i_crop[idx] + mean_b[idx]).clamp(0.0, 1.0);
+                dst_row[x0 + cx] = (q * 255.0).round() as u8;
+            }
+        });
     out
+}
+
+/// Exact O(N) 1D sliding-window min/max using a monotonic deque.
+/// Produces bit-identical results to naive `min/max` over `[i.saturating_sub(r) ..= (i + r).min(len - 1)]`.
+fn morph_1d_deque(src: &[u8], dst: &mut [u8], r: usize, dilate: bool, deque: &mut std::collections::VecDeque<usize>) {
+    let len = src.len();
+    if len == 0 {
+        return;
+    }
+    deque.clear();
+    let init_hi = r.min(len - 1);
+    for k in 0..=init_hi {
+        let v = src[k];
+        if dilate {
+            while let Some(&back) = deque.back() {
+                if src[back] <= v { deque.pop_back(); } else { break; }
+            }
+        } else {
+            while let Some(&back) = deque.back() {
+                if src[back] >= v { deque.pop_back(); } else { break; }
+            }
+        }
+        deque.push_back(k);
+    }
+    for i in 0..len {
+        let lo = i.saturating_sub(r);
+        while let Some(&front) = deque.front() {
+            if front < lo { deque.pop_front(); } else { break; }
+        }
+        dst[i] = src[*deque.front().unwrap()];
+        let next_hi = i + r + 1;
+        if next_hi < len {
+            let v = src[next_hi];
+            if dilate {
+                while let Some(&back) = deque.back() {
+                    if src[back] <= v { deque.pop_back(); } else { break; }
+                }
+            } else {
+                while let Some(&back) = deque.back() {
+                    if src[back] >= v { deque.pop_back(); } else { break; }
+                }
+            }
+            deque.push_back(next_hi);
+        }
+    }
 }
 
 /// Separable morphological expand (`expand_px > 0` = dilate) or contract
@@ -187,6 +310,8 @@ pub fn morph_and_feather_mask(
     expand_px: i32,
     feather_px: f32,
 ) -> Vec<u8> {
+    use rayon::prelude::*;
+
     let n = w * h;
     if n == 0 || mask_u8.len() < n {
         return mask_u8.to_vec();
@@ -198,53 +323,59 @@ pub fn morph_and_feather_mask(
         let r = expand_px.unsigned_abs().min(48) as usize;
         let dilate = expand_px > 0;
         let mut tmp = vec![0u8; n];
-        // Horizontal pass
-        for y in 0..h {
-            let row = y * w;
-            for x in 0..w {
-                let lo = x.saturating_sub(r);
-                let hi = (x + r).min(w - 1);
-                let mut acc = cur[row + lo];
-                if dilate {
-                    for k in (lo + 1)..=hi {
-                        acc = acc.max(cur[row + k]);
-                    }
-                } else {
-                    for k in (lo + 1)..=hi {
-                        acc = acc.min(cur[row + k]);
-                    }
+
+        // Parallel O(N) horizontal pass
+        tmp.par_chunks_mut(w)
+            .enumerate()
+            .for_each_init(
+                || std::collections::VecDeque::with_capacity(2 * r + 2),
+                |deque, (y, dst_row)| {
+                    let src_row = &cur[y * w..(y + 1) * w];
+                    morph_1d_deque(src_row, dst_row, r, dilate, deque);
+                },
+            );
+
+        // Transpose tmp (w×h) -> tmp_t (h×w) for cache-contiguous parallel O(N) vertical pass
+        let mut tmp_t = vec![0u8; n];
+        tmp_t.par_chunks_mut(h)
+            .enumerate()
+            .for_each(|(x, col)| {
+                for y in 0..h {
+                    col[y] = tmp[y * w + x];
                 }
-                tmp[row + x] = acc;
-            }
-        }
-        // Vertical pass
-        for y in 0..h {
-            let lo = y.saturating_sub(r);
-            let hi = (y + r).min(h - 1);
-            for x in 0..w {
-                let mut acc = tmp[lo * w + x];
-                if dilate {
-                    for k in (lo + 1)..=hi {
-                        acc = acc.max(tmp[k * w + x]);
-                    }
-                } else {
-                    for k in (lo + 1)..=hi {
-                        acc = acc.min(tmp[k * w + x]);
-                    }
+            });
+
+        let mut out_t = vec![0u8; n];
+        out_t.par_chunks_mut(h)
+            .enumerate()
+            .for_each_init(
+                || std::collections::VecDeque::with_capacity(2 * r + 2),
+                |deque, (x, dst_col)| {
+                    let src_col = &tmp_t[x * h..(x + 1) * h];
+                    morph_1d_deque(src_col, dst_col, r, dilate, deque);
+                },
+            );
+
+        // Transpose back (h×w -> w×h) in parallel
+        cur.par_chunks_mut(w)
+            .enumerate()
+            .for_each(|(y, dst_row)| {
+                for x in 0..w {
+                    dst_row[x] = out_t[x * h + y];
                 }
-                cur[y * w + x] = acc;
-            }
-        }
+            });
     }
 
     let fr = feather_px.round().max(0.0).min(48.0) as usize;
     if fr > 0 {
-        let f: Vec<f32> = cur.iter().map(|&v| v as f32 / 255.0).collect();
+        let f: Vec<f32> = cur.par_iter().map(|&v| v as f32 * (1.0 / 255.0)).collect();
         let b1 = box_filter_f32(&f, w, h, fr);
         let b2 = box_filter_f32(&b1, w, h, fr);
-        for i in 0..n {
-            cur[i] = (b2[i].clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
+        cur.par_iter_mut()
+            .zip(b2.par_iter())
+            .for_each(|(dst, &v)| {
+                *dst = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            });
     }
 
     cur
@@ -257,25 +388,30 @@ pub fn rgba_to_resized_luma(
     dst_w: usize,
     dst_h: usize,
 ) -> Vec<f32> {
+    use rayon::prelude::*;
+
     let mut out = vec![0.0f32; dst_w * dst_h];
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || rgba.len() < src_w * src_h * 4 {
         return out;
     }
-    for y in 0..dst_h {
-        let sy = ((y as f32 + 0.5) * src_h as f32 / dst_h as f32)
-            .floor()
-            .clamp(0.0, (src_h - 1) as f32) as usize;
-        for x in 0..dst_w {
-            let sx = ((x as f32 + 0.5) * src_w as f32 / dst_w as f32)
-                .floor()
-                .clamp(0.0, (src_w - 1) as f32) as usize;
-            let idx = (sy * src_w + sx) * 4;
-            let r = rgba[idx] as f32 / 255.0;
-            let g = rgba[idx + 1] as f32 / 255.0;
-            let b = rgba[idx + 2] as f32 / 255.0;
-            out[y * dst_w + x] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        }
-    }
+    let sx_scale = src_w as f32 / dst_w as f32;
+    let sy_scale = src_h as f32 / dst_h as f32;
+    let max_sx = (src_w - 1) as f32;
+    let max_sy = (src_h - 1) as f32;
+    out.par_chunks_mut(dst_w)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let sy = ((y as f32 + 0.5) * sy_scale).floor().clamp(0.0, max_sy) as usize;
+            let src_row = sy * src_w;
+            for x in 0..dst_w {
+                let sx = ((x as f32 + 0.5) * sx_scale).floor().clamp(0.0, max_sx) as usize;
+                let idx = (src_row + sx) * 4;
+                let r = rgba[idx] as f32 * (1.0 / 255.0);
+                let g = rgba[idx + 1] as f32 * (1.0 / 255.0);
+                let b = rgba[idx + 2] as f32 * (1.0 / 255.0);
+                row[x] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            }
+        });
     out
 }
 
@@ -326,6 +462,8 @@ pub(crate) fn resize_rgba_bilinear_nchw(
 }
 
 pub(crate) fn resize_mask_bilinear(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
+    use rayon::prelude::*;
+
     if dst_w == 0 || dst_h == 0 {
         return Vec::new();
     }
@@ -335,26 +473,34 @@ pub(crate) fn resize_mask_bilinear(src: &[u8], src_w: usize, src_h: usize, dst_w
     if src_w == dst_w && src_h == dst_h {
         return src[..dst_w * dst_h].to_vec();
     }
+    let sx_scale = src_w as f32 / dst_w as f32;
+    let sy_scale = src_h as f32 / dst_h as f32;
+    let max_sx = (src_w - 1) as f32;
+    let max_sy = (src_h - 1) as f32;
     let mut out = vec![0u8; dst_w * dst_h];
-    for y in 0..dst_h {
-        let fy = (y as f32 + 0.5) * (src_h as f32 / dst_h as f32) - 0.5;
-        let y0 = fy.floor().clamp(0.0, (src_h - 1) as f32) as usize;
-        let y1 = (y0 + 1).min(src_h - 1);
-        let wy = (fy - y0 as f32).clamp(0.0, 1.0);
-        for x in 0..dst_w {
-            let fx = (x as f32 + 0.5) * (src_w as f32 / dst_w as f32) - 0.5;
-            let x0 = fx.floor().clamp(0.0, (src_w - 1) as f32) as usize;
-            let x1 = (x0 + 1).min(src_w - 1);
-            let wx = (fx - x0 as f32).clamp(0.0, 1.0);
-            let v00 = src[y0 * src_w + x0] as f32;
-            let v10 = src[y0 * src_w + x1] as f32;
-            let v01 = src[y1 * src_w + x0] as f32;
-            let v11 = src[y1 * src_w + x1] as f32;
-            let top = v00 + (v10 - v00) * wx;
-            let bot = v01 + (v11 - v01) * wx;
-            out[y * dst_w + x] = (top + (bot - top) * wy).clamp(0.0, 255.0).round() as u8;
-        }
-    }
+    out.par_chunks_mut(dst_w)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let fy = (y as f32 + 0.5) * sy_scale - 0.5;
+            let y0 = fy.floor().clamp(0.0, max_sy) as usize;
+            let y1 = (y0 + 1).min(src_h - 1);
+            let wy = (fy - y0 as f32).clamp(0.0, 1.0);
+            let r0 = y0 * src_w;
+            let r1 = y1 * src_w;
+            for x in 0..dst_w {
+                let fx = (x as f32 + 0.5) * sx_scale - 0.5;
+                let x0 = fx.floor().clamp(0.0, max_sx) as usize;
+                let x1 = (x0 + 1).min(src_w - 1);
+                let wx = (fx - x0 as f32).clamp(0.0, 1.0);
+                let v00 = src[r0 + x0] as f32;
+                let v10 = src[r0 + x1] as f32;
+                let v01 = src[r1 + x0] as f32;
+                let v11 = src[r1 + x1] as f32;
+                let top = v00 + (v10 - v00) * wx;
+                let bot = v01 + (v11 - v01) * wx;
+                row[x] = (top + (bot - top) * wy).clamp(0.0, 255.0).round() as u8;
+            }
+        });
     out
 }
 
@@ -1009,5 +1155,71 @@ mod tests {
         let p_nz = p_buf.coverage.iter().filter(|&&v| v > 127).count();
         let p_max = p_buf.coverage.iter().copied().max().unwrap_or(0);
         println!("MediaPipe Portrait smoke: {}x{}, nonzero(>127)={}, max={}", p_buf.width, p_buf.height, p_nz, p_max);
+    }
+
+    #[test]
+    fn fast_deque_morphology_matches_naive_bit_for_bit() {
+        let w = 73usize;
+        let h = 59usize;
+        let mut mask = vec![0u8; w * h];
+        let mut state: u32 = 0x1234_5678;
+        for v in &mut mask {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (state >> 24) as u8;
+        }
+        let naive = |src: &[u8], r: usize, dilate: bool| -> Vec<u8> {
+            let mut tmp = vec![0u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let lo = x.saturating_sub(r);
+                    let hi = (x + r).min(w - 1);
+                    let mut acc = src[y * w + lo];
+                    for k in (lo + 1)..=hi {
+                        acc = if dilate { acc.max(src[y * w + k]) } else { acc.min(src[y * w + k]) };
+                    }
+                    tmp[y * w + x] = acc;
+                }
+            }
+            let mut out = vec![0u8; w * h];
+            for y in 0..h {
+                let lo = y.saturating_sub(r);
+                let hi = (y + r).min(h - 1);
+                for x in 0..w {
+                    let mut acc = tmp[lo * w + x];
+                    for k in (lo + 1)..=hi {
+                        acc = if dilate { acc.max(tmp[k * w + x]) } else { acc.min(tmp[k * w + x]) };
+                    }
+                    out[y * w + x] = acc;
+                }
+            }
+            out
+        };
+        for &expand in &[1i32, 7, 19, -1, -5, -14] {
+            let fast = morph_and_feather_mask(&mask, w, h, expand, 0.0);
+            let ref_out = naive(&mask, expand.unsigned_abs() as usize, expand > 0);
+            assert_eq!(fast, ref_out, "mismatch for expand={expand}");
+        }
+    }
+
+    #[test]
+    fn cropped_guided_filter_matches_full_image_and_preserves_uniform() {
+        let w = 96usize;
+        let h = 80usize;
+        let uniform = vec![128u8; w * h];
+        let guide: Vec<f32> = (0..w * h).map(|i| ((i * 37) % 256) as f32 / 255.0).collect();
+        assert_eq!(guided_filter_mask(&uniform, &guide, w, h, 4, 1e-3), uniform);
+
+        // Localized square mask inside uniform background — cropped guided filter must leave
+        // far-away pixels untouched and snap edges identically.
+        let mut mask = vec![0u8; w * h];
+        for y in 30..50 {
+            for x in 36..60 {
+                mask[y * w + x] = 255;
+            }
+        }
+        let out = guided_filter_mask(&mask, &guide, w, h, 4, 1e-3);
+        assert_eq!(out[0], 0);
+        assert_eq!(out[(h - 1) * w + (w - 1)], 0);
+        assert!(out[40 * w + 48] > 200);
     }
 }

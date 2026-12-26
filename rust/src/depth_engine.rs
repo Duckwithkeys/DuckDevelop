@@ -183,20 +183,24 @@ pub fn build_depth_range_mask(
     let f = feather.clamp(0.005, 0.5);
 
     let mut coverage = vec![0u8; w * h];
-    for i in 0..n {
-        let d = depth[i] as f32 / 255.0;
-        let alpha = if d >= lo && d <= hi {
-            1.0
-        } else if d < lo {
-            let t = ((d - (lo - f)) / f).clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        } else {
-            let t = (((hi + f) - d) / f).clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        };
-        let out = if invert { 1.0 - alpha } else { alpha };
-        coverage[i] = (out.clamp(0.0, 1.0) * 255.0).round() as u8;
-    }
+    use rayon::prelude::*;
+    coverage[..n]
+        .par_iter_mut()
+        .zip(depth[..n].par_iter())
+        .for_each(|(dst, &raw)| {
+            let d = raw as f32 * (1.0 / 255.0);
+            let alpha = if d >= lo && d <= hi {
+                1.0
+            } else if d < lo {
+                let t = ((d - (lo - f)) / f).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            } else {
+                let t = (((hi + f) - d) / f).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let out = if invert { 1.0 - alpha } else { alpha };
+            *dst = (out.clamp(0.0, 1.0) * 255.0).round() as u8;
+        });
 
     MaskBuffer {
         width,

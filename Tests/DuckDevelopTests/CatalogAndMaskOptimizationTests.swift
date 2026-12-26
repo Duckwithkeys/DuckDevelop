@@ -724,7 +724,7 @@ struct CatalogAndMaskOptimizationTests {
         #expect(rightLuma > leftLuma + 50, "Masked right half (+1.5 EV) must be much brighter than unmasked left half (left=\(leftLuma), right=\(rightLuma))")
 
         let directJpg = dir.appendingPathComponent("direct_out.jpg")
-        _ = try editor.exportPhotoDirect(path: srcURL.path, recipePath: recipeURL.path, targetPath: directJpg.path, quality: 92)
+        _ = try editor.exportPhotoDirect(path: srcURL.path, recipePath: recipeURL.path, targetPath: directJpg.path, quality: 92, sdrRenditionMode: 0)
         #expect(fm.fileExists(atPath: directJpg.path))
     }
 }

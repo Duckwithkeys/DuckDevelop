@@ -452,6 +452,19 @@ final class DuckDevelopModel {
     // MARK: - Phase 1 Post-Stage FX (.cube LUT, JPEG/HEIF AI Denoise, Shake Reduction)
     var activeCubeLUT: ParsedCubeLUT? = nil
     var activeCubeLUTPath: String? = nil
+
+    var activeMetalLUTConfig: MetalCubeLUTConfig? {
+        guard let lut = activeCubeLUT, cubeLUTIntensity > 0.001 else { return nil }
+        let id = "\(activeCubeLUTPath ?? lut.title)#\(lut.dimension)"
+        return MetalCubeLUTConfig(
+            id: id,
+            dimension: lut.dimension,
+            domainMin: SIMD3<Float>(lut.domainMin.0, lut.domainMin.1, lut.domainMin.2),
+            domainMax: SIMD3<Float>(lut.domainMax.0, lut.domainMax.1, lut.domainMax.2),
+            rgbaData: lut.rgbaData,
+            intensity: cubeLUTIntensity
+        )
+    }
     var cubeLUTIntensity: Float = 1.0
 
     var jpegDenoiseEnabled: Bool = false
@@ -473,6 +486,7 @@ final class DuckDevelopModel {
     private var cachedDepthEffectsRGBA: (rgba: Data, width: Int, height: Int)? = nil
     private var depthEffectsTask: Task<Void, Never>? = nil
     private var cachedMaskSpaceDepthMap: DepthMapBuffer? = nil
+    private var cachedPreviewDepthMap: (sourceW: UInt32, sourceH: UInt32, sourceKey: UInt64, map: DepthMapBuffer)? = nil
 
     // Phase 4: Guided Perspective (#8), Skin Retouch (#9), Licenses
     var isGuidedPerspectiveActive: Bool = false
@@ -562,6 +576,7 @@ final class DuckDevelopModel {
         cachedJPEGDenoisedRGBA = nil
         cachedDepthMap = nil
         cachedMaskSpaceDepthMap = nil
+        cachedPreviewDepthMap = nil
         cachedDepthEffectsCG = nil
         cachedDepthEffectsRGBA = nil
         cachedRetouchFXCG = nil
@@ -814,11 +829,49 @@ final class DuckDevelopModel {
         let feather = depthRangeFeather
         let invert = depthRangeInvert
 
+        // Downsample 2048px depth map once to <=640px for instant interactive slider drags
+        // (full-res `cachedMaskSpaceDepthMap` is still used when committing the final mask).
+        let previewDepth: DepthMapBuffer
+        if let cached = cachedPreviewDepthMap,
+           cached.sourceKey == key,
+           cached.sourceW == depthMap.width,
+           cached.sourceH == depthMap.height {
+            previewDepth = cached.map
+        } else {
+            let maxDim = max(depthMap.width, depthMap.height)
+            if maxDim > 640 {
+                let scale = 640.0 / Double(maxDim)
+                let pw = max(1, Int((Double(depthMap.width) * scale).rounded()))
+                let ph = max(1, Int((Double(depthMap.height) * scale).rounded()))
+                let sw = Int(depthMap.width)
+                let sh = Int(depthMap.height)
+                var small = [UInt8](repeating: 0, count: pw * ph)
+                depthMap.depth.withUnsafeBytes { raw in
+                    guard let src = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                    for y in 0..<ph {
+                        let sy = min(sh - 1, (y * sh) / ph)
+                        let sRow = sy * sw
+                        let dRow = y * pw
+                        for x in 0..<pw {
+                            let sx = min(sw - 1, (x * sw) / pw)
+                            small[dRow + x] = src[sRow + sx]
+                        }
+                    }
+                }
+                let down = DepthMapBuffer(width: UInt32(pw), height: UInt32(ph), depth: Data(small))
+                cachedPreviewDepthMap = (depthMap.width, depthMap.height, key, down)
+                previewDepth = down
+            } else {
+                cachedPreviewDepthMap = (depthMap.width, depthMap.height, key, depthMap)
+                previewDepth = depthMap
+            }
+        }
+
         depthRangePreviewTask = Task.detached(priority: .userInitiated) { [weak self] in
             let mask = buildDepthRangeMask(
-                depth: depthMap.depth,
-                width: depthMap.width,
-                height: depthMap.height,
+                depth: previewDepth.depth,
+                width: previewDepth.width,
+                height: previewDepth.height,
                 farBound: farBound,
                 nearBound: nearBound,
                 feather: feather,
@@ -1213,12 +1266,14 @@ final class DuckDevelopModel {
         let hasLUT = activeCubeLUT != nil && cubeLUTIntensity > 0.001
 
         // Fast Metal RGBA path (99.9% of edits — zero CGImage/NSImage allocations, stays on MTKView!)
+        // Note: `.cube` 3D LUT is evaluated directly on the GPU in `MetalCanvasShader.duck_fs`
+        // with zero main-thread CIContext readback.
         if appliedRepairOps.isEmpty,
            let baseRGBA = latestFrameRGBA,
            latestFrameWidth > 0, latestFrameHeight > 0 {
             let w = Int(latestFrameWidth)
             let h = Int(latestFrameHeight)
-            guard hasDenoise || hasRetouch || hasDepth || hasLUT else {
+            guard hasDenoise || hasRetouch || hasDepth else {
                 previewImage = nil
                 previewBuffer = PreviewPixelBuffer(
                     width: w,
@@ -1244,15 +1299,6 @@ final class DuckDevelopModel {
             }
             if hasDepth, let dep = cachedDepthEffectsRGBA, dep.width == w, dep.height == h {
                 currentRGBA = dep.rgba
-            }
-            if let lut = activeCubeLUT, cubeLUTIntensity > 0.001 {
-                currentRGBA = CubeLUTFilter.applyToRGBA(
-                    rgba: currentRGBA,
-                    width: w,
-                    height: h,
-                    lut: lut,
-                    intensity: cubeLUTIntensity
-                )
             }
             previewImage = nil
             previewBuffer = PreviewPixelBuffer(
@@ -1594,6 +1640,12 @@ final class DuckDevelopModel {
     var activeProfile: String?
     var isHDR = false
     var isAIDenoise = false
+    var isAIUpscale = false
+    var sdrRenditionMode: Int = UserDefaults.standard.integer(forKey: "duckdevelop.sdrRenditionMode") {
+        didSet {
+            UserDefaults.standard.set(sdrRenditionMode, forKey: "duckdevelop.sdrRenditionMode")
+        }
+    }
 
     // Extended Develop State (Crop, HSL, Grading, Lens, Retouch, Red-Eye, Masks)
     var extended: ExtendedState? {
@@ -1812,9 +1864,10 @@ final class DuckDevelopModel {
                 let mask: MaskBuffer
                 if useCoreAI {
                     let tuplePts = pts.map { (x: $0.x, y: $0.y, positive: $0.positive) }
+                    // Warp SAM's native 256×256 mask directly in Rust without redundant 256→1024→1280 resampling.
                     let res = try await SubjectMattingManager.shared.predictObjectSelect(
                         points: tuplePts,
-                        previewMaxEdge: 1024,
+                        previewMaxEdge: 256,
                         guidedRefine: false
                     )
                     mask = MaskBuffer(width: UInt32(res.width), height: UInt32(res.height), coverage: res.coverage)
@@ -2400,6 +2453,8 @@ final class DuckDevelopModel {
     var colorRangePendingOp: String = "Add"
     var beforeAfterMode: BeforeAfterMode = .off
     var beforeImage: NSImage?
+    var beforeBuffer: PreviewPixelBuffer?
+    private var shownScopeRevision: UInt64 = 0
     var beforeAfterSplit: CGFloat = 0.5
     var customBeforeRecipeJSON: String?
     var showMergeSheet = false
@@ -2419,6 +2474,7 @@ final class DuckDevelopModel {
         var lutIntensity: Float? = nil
         var isHDR: Bool? = nil
         var isAIDenoise: Bool? = nil
+        var isAIUpscale: Bool? = nil
         var jpegDenoiseEnabled: Bool? = nil
         var jpegDenoiseStrength: Float? = nil
     }
@@ -2580,6 +2636,7 @@ final class DuckDevelopModel {
         guard !filmstrip.isEmpty else { return }
         if history?.unsaved == true { saveRecipe() }
         let items = filmstrip.map { $0.source }
+        let sdrMode = UInt8(clamping: sdrRenditionMode)
         isExporting = true
         statusBanner = "Exporting \(items.count) photos for DuckSort..."
         let onProgress: @Sendable (Int, Int) -> Void = { [weak self] done, total in
@@ -2593,6 +2650,7 @@ final class DuckDevelopModel {
                 outDir: outDir,
                 format: format,
                 quality: quality,
+                sdrRenditionMode: sdrMode,
                 onProgress: onProgress
             )
             await MainActor.run {
@@ -2639,6 +2697,7 @@ final class DuckDevelopModel {
 
         let scopeThrottle = ScopeThrottleBox(visible: showScopeHUD)
         self.scopeThrottleBox = scopeThrottle
+        let scopeQueue = DispatchQueue(label: "com.duckdevelop.scope", qos: .utility)
 
         relay.onFrame = { [weak self] frame in
             let rev = frame.revision
@@ -2647,10 +2706,21 @@ final class DuckDevelopModel {
             let rgba = frame.rgba
             let w = frame.width
             let h = frame.height
-            let shouldComputeScope = (region == nil) && scopeThrottle.shouldCompute()
-            let scope = shouldComputeScope
-                ? ScopeData.compute(rgba: rgba, width: Int(w), height: Int(h))
-                : nil
+            // Compute histogram asynchronously off the Rust render thread so the next
+            // queued slider render starts immediately without waiting on CPU scope stats.
+            // Always allow final non-draft frames through so settled histograms never go stale.
+            let isSettledFrame = !frame.draft
+            if region == nil && (isSettledFrame || scopeThrottle.shouldCompute()) {
+                if isSettledFrame { _ = scopeThrottle.shouldCompute() }
+                scopeQueue.async { [weak self] in
+                    let computed = ScopeData.compute(rgba: rgba, width: Int(w), height: Int(h))
+                    Task { @MainActor [weak self] in
+                        guard let self, rev >= self.shownScopeRevision else { return }
+                        self.shownScopeRevision = rev
+                        self.scopeData = computed
+                    }
+                }
+            }
             Task { @MainActor [weak self] in
                 guard let self, rev >= self.shownRevision else { return }
                 self.shownRevision = rev
@@ -2681,7 +2751,6 @@ final class DuckDevelopModel {
                         height: CGFloat(reg[3]) / fh
                     )
                 } else {
-                    if let scope { self.scopeData = scope }
                     self.latestFrameRGBA = rgba
                     self.latestFrameWidth = w
                     self.latestFrameHeight = h
@@ -2696,7 +2765,6 @@ final class DuckDevelopModel {
                     self.cachedDepthEffectsRGBA = nil
                     self.cachedRetouchFXCG = nil
                     self.cachedRetouchFXRGBA = nil
-                    let hasLiveLUT = self.activeCubeLUT != nil && self.cubeLUTIntensity > 0.001
                     let hasDepthFX = self.depthFX.isActive && AIModelPack.depthAnythingV2.onnxModelURL != nil
                     let hasRetouchFX = !self.skinRetouchStrokes.isEmpty
                     let isRAWFrame = (self.pairedSource?.active == .raw && self.pairedSource?.rawURL != nil)
@@ -2753,24 +2821,9 @@ final class DuckDevelopModel {
                                 self.previewBuffer = nil
                             }
                         }
-                    } else if hasLiveLUT, let lut = self.activeCubeLUT {
-                        self.repairReplayTask?.cancel()
-                        let gradedRGBA = CubeLUTFilter.applyToRGBA(
-                            rgba: rgba,
-                            width: Int(w),
-                            height: Int(h),
-                            lut: lut,
-                            intensity: self.cubeLUTIntensity
-                        )
-                        self.previewImage = nil
-                        self.previewBuffer = PreviewPixelBuffer(
-                            width: Int(w),
-                            height: Int(h),
-                            rgba: gradedRGBA,
-                            revision: self.allocateTextureRevision()
-                        )
                     } else {
-                        // Fast Metal zero-NSImage path: upload raw RGBA directly to GPU without allocating a CGImage/NSImage!
+                        // Fast Metal zero-NSImage path: upload raw RGBA directly to GPU!
+                        // Active `.cube` 3D LUTs are sampled directly in `MetalCanvasShader.duck_fs`.
                         self.repairReplayTask?.cancel()
                         self.previewImage = nil
                         self.previewBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: self.allocateTextureRevision())
@@ -2893,7 +2946,7 @@ final class DuckDevelopModel {
                 abs($0.saturation) > 1e-3 || abs($0.luminance) > 1e-3
             }
         case "detail":
-            return (controls["sharpening_amount"]?.value ?? 0) > 1e-3
+            return isAIUpscale || (controls["sharpening_amount"]?.value ?? 0) > 1e-3
         case "noise":
             return (controls["luminance_noise"]?.value ?? 0) > 1e-3
                 || (controls["color_noise"]?.value ?? 0) > 1e-3
@@ -2966,6 +3019,8 @@ final class DuckDevelopModel {
                 bypass.isAIDenoise = isAIDenoise
                 bypass.jpegDenoiseEnabled = jpegDenoiseEnabled
                 bypass.jpegDenoiseStrength = jpegDenoiseStrength
+            case "detail":
+                bypass.isAIUpscale = isAIUpscale
             default:
                 break
             }
@@ -3036,6 +3091,10 @@ final class DuckDevelopModel {
             }
             if let wasJpeg = snap.jpegDenoiseEnabled, wasJpeg != jpegDenoiseEnabled {
                 toggleJPEGDenoise(wasJpeg)
+            }
+        case "detail":
+            if let wasUpscale = snap.isAIUpscale, wasUpscale != isAIUpscale {
+                setAIUpscale(wasUpscale)
             }
         default:
             break
@@ -3123,6 +3182,10 @@ final class DuckDevelopModel {
             setAIDenoise(false)
             if jpegDenoiseEnabled {
                 toggleJPEGDenoise(false)
+            }
+        case "detail":
+            if isAIUpscale {
+                setAIUpscale(false)
             }
         case "lens":
             _ = try? editor.setLensFlag(key: key, flag: "builtin", on: false)
@@ -3417,6 +3480,8 @@ final class DuckDevelopModel {
     func closeAllPhotos() {
         beforeAfterMode = .off
         beforeImage = nil
+        beforeBuffer = nil
+        shownScopeRevision = 0
         customBeforeRecipeJSON = nil
         autoSaveTask?.cancel()
         if currentKey != nil, pairedSource != nil, ((history?.unsaved == true && !isCurrentPhotoResetToClean) || pendingResetSidecarDeletion) {
@@ -3911,23 +3976,40 @@ final class DuckDevelopModel {
         }
         guard !jobs.isEmpty else { return }
 
-        // Bounded concurrency (4 workers) ordered outward from `centerIndex` so visible cells
-        // populate immediately without starving the active RAW decode!
+        // Bounded concurrency (4 workers) ordered outward from `centerIndex`, committing
+        // in batches of up to 10 items so opening large shoots triggers ~10x fewer SwiftUI diffs.
         thumbnailLoadTask = Task.detached(priority: .utility) { [weak self] in
             await withTaskGroup(of: (Int, UUID, String, CGImage)?.self) { group in
                 let maxConcurrent = 4
                 var inFlight = 0
+                var pendingBatch: [(Int, UUID, String, CGImage)] = []
+                pendingBatch.reserveCapacity(10)
+
+                func flushBatch() async {
+                    guard !pendingBatch.isEmpty else { return }
+                    let batch = pendingBatch
+                    pendingBatch.removeAll(keepingCapacity: true)
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        for (idx, id, path, cg) in batch {
+                            let thumb = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                            let approxBytes = max(1, cg.width * cg.height * 4)
+                            Self.thumbnailCache.setObject(thumb, forKey: path as NSString, cost: approxBytes)
+                            if idx < self.filmstrip.count, self.filmstrip[idx].id == id {
+                                self.filmstrip[idx].thumbnail = thumb
+                            }
+                        }
+                    }
+                }
 
                 func consumeNext() async {
                     guard let res = await group.next() else { return }
                     inFlight -= 1
-                    guard let (idx, id, path, cg) = res else { return }
-                    await MainActor.run { [weak self] in
-                        let thumb = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-                        let approxBytes = max(1, cg.width * cg.height * 4)
-                        Self.thumbnailCache.setObject(thumb, forKey: path as NSString, cost: approxBytes)
-                        guard let self, idx < self.filmstrip.count, self.filmstrip[idx].id == id else { return }
-                        self.filmstrip[idx].thumbnail = thumb
+                    if let item = res {
+                        pendingBatch.append(item)
+                        if pendingBatch.count >= 10 {
+                            await flushBatch()
+                        }
                     }
                 }
 
@@ -3948,18 +4030,29 @@ final class DuckDevelopModel {
                 while inFlight > 0 {
                     await consumeNext()
                 }
+                await flushBatch()
             }
         }
     }
 
     private nonisolated static func makeFastThumbnailCG(url: URL, maxPixel: Int) -> CGImage? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        let opts: [CFString: Any] = [
+        // Prefer embedded JPEG preview inside RAW files (~1–3 ms vs ~250 ms full CPU RAW demosaic),
+        // falling back to full decode only when no embedded thumbnail exists.
+        let fastOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+        ]
+        if let fast = CGImageSourceCreateThumbnailAtIndex(src, 0, fastOpts as CFDictionary) {
+            return fast
+        }
+        let fallbackOpts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixel,
             kCGImageSourceCreateThumbnailWithTransform: true,
         ]
-        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, fallbackOpts as CFDictionary)
     }
 
     func switchSourceKind(_ kind: PairedPhotoSource.ActiveKind) {
@@ -3975,6 +4068,9 @@ final class DuckDevelopModel {
     private func loadActiveSource() {
         guard let editor, let activeURL = pairedSource?.activeURL else { return }
         beforeImage = nil
+        beforeBuffer = nil
+        shownScopeRevision = 0
+        cachedPreviewDepthMap = nil
         customBeforeRecipeJSON = nil
         cropAspectRatio = .original
         draftCrop = nil
@@ -4529,6 +4625,9 @@ final class DuckDevelopModel {
 
     func setHDR(_ on: Bool) {
         guard let editor, let key = currentKey else { return }
+        if on && isAIUpscale {
+            statusBanner = "Turned off AI Upscale (not available in HDR mode)"
+        }
         if let st = try? editor.setHdr(key: key, enabled: on) {
             apply(state: st)
             recordHistory(on ? "HDR On" : "HDR Off")
@@ -4537,9 +4636,93 @@ final class DuckDevelopModel {
 
     func setAIDenoise(_ on: Bool) {
         guard let editor, let key = currentKey else { return }
+        if on && isAIUpscale {
+            statusBanner = "Turned off AI Upscale (mutually exclusive with AI Denoise)"
+        }
         if let st = try? editor.setAiDenoise(key: key, enabled: on) {
             apply(state: st)
             recordHistory(on ? "AI Denoise On" : "AI Denoise Off")
+        }
+    }
+
+    func setAIUpscale(_ on: Bool) {
+        guard let editor, let key = currentKey else { return }
+        if on && isAIDenoise {
+            statusBanner = "Turned off AI Denoise (mutually exclusive with AI Upscale)"
+        }
+        if let st = try? editor.setAiUpscale(key: key, enabled: on) {
+            apply(state: st)
+            recordHistory(on ? "AI Upscale 2× On" : "AI Upscale 2× Off")
+        }
+    }
+
+    func exportCubeLUTPanel(gridSize: UInt32 = 33) {
+        guard let editor, let key = currentKey else { return }
+        let panel = NSSavePanel()
+        panel.title = "Export 3D LUT (.cube)"
+        panel.nameFieldStringValue = "\(pairedSource?.baseName ?? "DuckDevelop-Grade").cube"
+        panel.allowedContentTypes = [UTType(filenameExtension: "cube") ?? .data]
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        let title = dest.deletingPathExtension().lastPathComponent
+        do {
+            try editor.exportCubeLut(key: key, path: dest.path, size: gridSize, title: title)
+            statusBanner = "Exported \(dest.lastPathComponent) (\(gridSize)³)"
+        } catch {
+            statusBanner = "LUT export failed: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Per-Mask Color Grading & Point Tone Curve
+
+    func setMaskGradingWheel(maskIndex: UInt32, region: UInt8, hue: Float, saturation: Float, luminance: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        updateInteractiveRenderQuality(held: held)
+        if let ext = try? editor.setMaskGradingWheel(key: key, maskIndex: maskIndex, region: region, hue: hue, saturation: saturation, luminance: luminance, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Mask Color Grading") }
+        }
+    }
+
+    func setMaskGradingBlendBalance(maskIndex: UInt32, blending: Float, balance: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        updateInteractiveRenderQuality(held: held)
+        if let ext = try? editor.setMaskGradingBlendBalance(key: key, maskIndex: maskIndex, blending: blending, balance: balance, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Mask Grading Blend") }
+        }
+    }
+
+    func insertMaskCurvePoint(maskIndex: UInt32, x: Float, y: Float) -> UInt32? {
+        guard let editor, let key = currentKey else { return nil }
+        if let res = try? editor.maskCurveInsert(key: key, maskIndex: maskIndex, x: x, y: y) {
+            extended = res.state
+            return res.index
+        }
+        return nil
+    }
+
+    func moveMaskCurvePoint(maskIndex: UInt32, index: UInt32, x: Float, y: Float, held: Bool) {
+        guard let editor, let key = currentKey else { return }
+        updateInteractiveRenderQuality(held: held)
+        if let ext = try? editor.maskCurveMove(key: key, maskIndex: maskIndex, index: index, x: x, y: y, held: held) {
+            extended = ext
+            if !held { refreshHistoryAndState(label: "Mask Tone Curve") }
+        }
+    }
+
+    func removeMaskCurvePoint(maskIndex: UInt32, index: UInt32) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.maskCurveRemove(key: key, maskIndex: maskIndex, index: index) {
+            extended = ext
+            refreshHistoryAndState(label: "Remove Mask Curve Point")
+        }
+    }
+
+    func resetMaskCurve(maskIndex: UInt32) {
+        guard let editor, let key = currentKey else { return }
+        if let ext = try? editor.maskCurveReset(key: key, maskIndex: maskIndex) {
+            extended = ext
+            refreshHistoryAndState(label: "Reset Mask Tone Curve")
         }
     }
 
@@ -4994,9 +5177,10 @@ final class DuckDevelopModel {
         beforeAfterMode = next
         if next == .off {
             beforeImage = nil
+            beforeBuffer = nil
             return
         }
-        if beforeImage == nil {
+        if beforeBuffer == nil && beforeImage == nil {
             refreshBeforeImage()
         }
     }
@@ -5010,6 +5194,12 @@ final class DuckDevelopModel {
             await MainActor.run {
                 guard let self, self.currentKey == key else { return }
                 self.beforeImage = img
+                self.beforeBuffer = PreviewPixelBuffer(
+                    width: Int(frame.width),
+                    height: Int(frame.height),
+                    rgba: frame.rgba,
+                    revision: self.allocateTextureRevision()
+                )
             }
         }
     }
@@ -5783,17 +5973,8 @@ final class DuckDevelopModel {
 
     func resetMaskAdjust(index: UInt32) {
         guard let editor, let key = currentKey else { return }
-        let zero = MaskLocalAdjust(
-            temperature: 0, tint: 0, exposure: 0, contrast: 0,
-            highlights: 0, shadows: 0, whites: 0, blacks: 0,
-            texture: 0, clarity: 0, dehaze: 0, hue: 0,
-            saturation: 0, sharpness: 0, noise: 0
-        )
         isEditingMaskSlider = false
-        if let mask = extended?.masks.first(where: { $0.index == index }) {
-            _ = try? editor.updateMaskMeta(key: key, index: index, hidden: mask.hidden, invert: mask.invert, amount: 1.0, held: true)
-        }
-        if let ext = try? editor.updateMaskAdjust(key: key, index: index, adjust: zero, held: false) {
+        if let ext = try? editor.resetMaskAdjustments(key: key, index: index) {
             extended = ext
             refreshHistoryAndState(label: "Reset Mask Adjustments")
         }
@@ -6043,6 +6224,9 @@ final class DuckDevelopModel {
         if !isVal(recipe["white_point"], 1.0) { return false }
         if !isVal(recipe["midtone"], 1.0) { return false }
         if (recipe["flip_x"] as? Bool) == true || (recipe["flip_y"] as? Bool) == true { return false }
+        if (recipe["ai_upscale"] as? [String: Any])?["enabled"] as? Bool == true { return false }
+        if (recipe["ai_denoise"] as? [String: Any])?["enabled"] as? Bool == true { return false }
+        if ((recipe["hdr"] as? [String: Any])?["enabled"] as? Bool == true) || (recipe["hdr"] as? Bool) == true { return false }
         if let preset = recipe["preset_name"] as? String, !preset.isEmpty { return false }
         if let masks = recipe["masks"] as? [Any], !masks.isEmpty { return false }
         if let spots = recipe["spots"] as? [Any], !spots.isEmpty { return false }
@@ -6136,6 +6320,7 @@ final class DuckDevelopModel {
         }
         let lut = activeCubeLUT
         let lutStr = cubeLUTIntensity
+        let sdrMode = UInt8(clamping: sdrRenditionMode)
         isExporting = true
         statusBanner = "Exporting \(dest.lastPathComponent)..."
         Task.detached(priority: .userInitiated) {
@@ -6156,7 +6341,7 @@ final class DuckDevelopModel {
 
                 if !needsPostPass {
                     // Direct 100% native RAWmakase export reusing `snap.image()` in RAM (zero second RAW demosaic!)
-                    let notice = try snap.exportWithQuality(path: dest.path, quality: quality)
+                    let notice = try snap.exportWithOptions(path: dest.path, quality: quality, sdrRenditionMode: sdrMode)
                     guard FileManager.default.fileExists(atPath: dest.path) else {
                         throw NSError(domain: "DuckDevelopExport", code: -4, userInfo: [
                             NSLocalizedDescriptionKey: "Export finished but output file was not found at \(dest.lastPathComponent)."
@@ -6165,31 +6350,42 @@ final class DuckDevelopModel {
                     await MainActor.run { [weak self] in
                         self?.isExporting = false
                         let folder = dest.deletingLastPathComponent().lastPathComponent
-                        self?.statusBanner = "Exported \(dest.lastPathComponent) → \(folder)"
-                        _ = notice
+                        if let notice, !notice.isEmpty {
+                            self?.statusBanner = "Exported \(dest.lastPathComponent) — \(notice)"
+                        } else {
+                            self?.statusBanner = "Exported \(dest.lastPathComponent) → \(folder)"
+                        }
                     }
                     return
                 }
 
                 // Post-pass FX / HEIF pipeline:
                 // Render Pass 1 directly in memory (`snap.renderFullRgba8()`) to skip the 150-360 MB
-                // disk TIFF write + read! Only use a lossless temp TIFF if full-sensor RAW AI Denoise
-                // is ALSO active alongside post-stage FX (so RAW AI Denoise runs through ExportRequest).
+                // disk TIFF write + read! Use a lossless temp TIFF when AI Denoise, AI Upscale (2×),
+                // or Camera Raw HDR-to-SDR Rendition needs native ExportRequest processing.
                 var workRGBA: Data
                 var workW: Int
                 var workH: Int
                 var baseMetadata: [CFString: Any]? = nil
+                var exportNotice: String? = nil
 
-                if snap.usesAiDenoise() {
+                let needsExportRequest = snap.usesAiDenoise()
+                    || snap.usesAiUpscale()
+                    || (snap.usesHdr() && sdrMode == 1)
+                if needsExportRequest {
                     let intermediateURL = FileManager.default.temporaryDirectory
                         .appendingPathComponent("dd-export-\(UUID().uuidString).tif")
                     defer { try? FileManager.default.removeItem(at: intermediateURL) }
-                    _ = try snap.exportWithQuality(path: intermediateURL.path, quality: quality)
+                    exportNotice = try snap.exportWithOptions(
+                        path: intermediateURL.path,
+                        quality: quality,
+                        sdrRenditionMode: sdrMode
+                    )
                     guard let srcImg = CGImageSourceCreateWithURL(intermediateURL as CFURL, nil),
                           let decoded = CGImageSourceCreateImageAtIndex(srcImg, 0, nil),
                           let extracted = OnnxImageHelpers.extractRGBA(from: decoded) else {
                         throw NSError(domain: "DuckDevelopExport", code: -1, userInfo: [
-                            NSLocalizedDescriptionKey: "Could not read intermediate AI Denoise image for post-processing."
+                            NSLocalizedDescriptionKey: "Could not read intermediate TIFF image for post-processing."
                         ])
                     }
                     var props = CGImageSourceCopyPropertiesAtIndex(srcImg, 0, nil) as? [CFString: Any]
@@ -6210,32 +6406,31 @@ final class DuckDevelopModel {
                     await MainActor.run { [weak self] in
                         self?.statusBanner = "Applying \(repairOps.count) repair(s) at full resolution..."
                     }
-                    if var cg = OnnxImageHelpers.makeCGImage(rgba: workRGBA, width: workW, height: workH) {
-                        for op in repairOps {
-                            switch op.mode {
-                            case .aiRemove:
-                                cg = try await RepairService.applyLaMa(
+                    for op in repairOps {
+                        switch op.mode {
+                        case .aiRemove:
+                            try await RepairService.applyLaMaInPlace(
+                                rgba: &workRGBA,
+                                width: workW,
+                                height: workH,
+                                strokes: op.strokes,
+                                radiusFraction: op.radiusFraction
+                            )
+                        case .clone:
+                            if let src = op.cloneSource,
+                               let cg = OnnxImageHelpers.makeCGImage(rgba: workRGBA, width: workW, height: workH) {
+                                let cloned = RepairService.applyCloneStamp(
                                     to: cg,
+                                    sourceNormalized: src,
                                     strokes: op.strokes,
-                                    radiusFraction: op.radiusFraction
+                                    radiusFraction: op.radiusFraction,
+                                    feather: op.feather,
+                                    opacity: op.opacity
                                 )
-                            case .clone:
-                                if let src = op.cloneSource {
-                                    cg = RepairService.applyCloneStamp(
-                                        to: cg,
-                                        sourceNormalized: src,
-                                        strokes: op.strokes,
-                                        radiusFraction: op.radiusFraction,
-                                        feather: op.feather,
-                                        opacity: op.opacity
-                                    )
+                                if let repairedRGBA = OnnxImageHelpers.extractRGBA(from: cloned) {
+                                    workRGBA = repairedRGBA
                                 }
                             }
-                        }
-                        if let repairedRGBA = OnnxImageHelpers.extractRGBA(from: cg) {
-                            workRGBA = repairedRGBA
-                            workW = cg.width
-                            workH = cg.height
                         }
                     }
                 }
@@ -6357,6 +6552,7 @@ final class DuckDevelopModel {
 
                 let finalW = workW
                 let finalH = workH
+                let finalNotice = exportNotice
                 await MainActor.run { [weak self] in
                     self?.isExporting = false
                     var tags: [String] = []
@@ -6365,7 +6561,11 @@ final class DuckDevelopModel {
                     if superRes != .off { tags.append("SR \(superRes.rawValue)") }
                     let suffix = tags.isEmpty ? "" : " (\(tags.joined(separator: ", ")))"
                     let folder = dest.deletingLastPathComponent().lastPathComponent
-                    self?.statusBanner = "Exported \(dest.lastPathComponent) → \(folder)\(suffix)"
+                    if let finalNotice, !finalNotice.isEmpty {
+                        self?.statusBanner = "Exported \(dest.lastPathComponent)\(suffix) — \(finalNotice)"
+                    } else {
+                        self?.statusBanner = "Exported \(dest.lastPathComponent) → \(folder)\(suffix)"
+                    }
                 }
             } catch {
                 await MainActor.run { [weak self] in
@@ -6439,6 +6639,7 @@ final class DuckDevelopModel {
         guard panel.runModal() == .OK, let outDir = panel.url else { return }
 
         let items = filmstrip.map { $0.source }
+        let sdrMode = UInt8(clamping: sdrRenditionMode)
         isExporting = true
         statusBanner = "Batch exporting \(items.count) photos..."
         let onProgress: @Sendable (Int, Int) -> Void = { [weak self] done, total in
@@ -6452,6 +6653,7 @@ final class DuckDevelopModel {
                 outDir: outDir,
                 format: format,
                 quality: quality,
+                sdrRenditionMode: sdrMode,
                 onProgress: onProgress
             )
             await MainActor.run {
@@ -6518,7 +6720,8 @@ final class DuckDevelopModel {
         isRAW: Bool,
         destURL: URL,
         format: ExportFormat,
-        quality: UInt8
+        quality: UInt8,
+        sdrRenditionMode: UInt8 = UInt8(clamping: UserDefaults.standard.integer(forKey: "duckdevelop.sdrRenditionMode"))
     ) async throws {
         let fx = DevelopFXSidecar.load(for: photoURL)
         let lut: ParsedCubeLUT? = {
@@ -6550,7 +6753,8 @@ final class DuckDevelopModel {
                 path: photoURL.path,
                 recipePath: recipePath,
                 targetPath: destURL.path,
-                quality: quality
+                quality: quality,
+                sdrRenditionMode: sdrRenditionMode
             )
             return
         }
@@ -6560,14 +6764,19 @@ final class DuckDevelopModel {
         var workH: Int
         var baseMetadata: [CFString: Any]? = nil
 
-        if editor.recipeUsesAiDenoise(recipePath: recipePath) {
+        let recipeFlags = editor.recipeExportFlags(recipePath: recipePath)
+        let needsExportRequest = recipeFlags.usesAiDenoise
+            || recipeFlags.usesAiUpscale
+            || (recipeFlags.usesHdr && sdrRenditionMode == 1)
+        if needsExportRequest {
             let intermediateURL = fm.temporaryDirectory.appendingPathComponent("dd-batch-\(UUID().uuidString).tif")
             defer { try? fm.removeItem(at: intermediateURL) }
             _ = try editor.exportPhotoDirect(
                 path: photoURL.path,
                 recipePath: recipePath,
                 targetPath: intermediateURL.path,
-                quality: quality
+                quality: quality,
+                sdrRenditionMode: sdrRenditionMode
             )
             guard let srcImg = CGImageSourceCreateWithURL(intermediateURL as CFURL, nil),
                   let decoded = CGImageSourceCreateImageAtIndex(srcImg, 0, nil),
@@ -6666,6 +6875,7 @@ final class DuckDevelopModel {
         outDir: URL,
         format: ExportFormat,
         quality: UInt8,
+        sdrRenditionMode: UInt8,
         onProgress: @escaping @Sendable (Int, Int) -> Void
     ) async -> (succeeded: Int, failed: Int) {
         let fm = FileManager.default
@@ -6716,7 +6926,8 @@ final class DuckDevelopModel {
                                 isRAW: isRAW,
                                 destURL: destURL,
                                 format: format,
-                                quality: quality
+                                quality: quality,
+                                sdrRenditionMode: sdrRenditionMode
                             )
                             return true
                         } catch {
@@ -6817,6 +7028,7 @@ final class DuckDevelopModel {
         activeProfile = state.activeProfile
         isHDR = state.hdr
         isAIDenoise = state.aiDenoise
+        isAIUpscale = state.aiUpscale
     }
 
     private nonisolated static func makeNSImage(from frame: Frame) -> NSImage? {

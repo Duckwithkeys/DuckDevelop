@@ -247,6 +247,7 @@ pub struct EditorState {
     pub active_profile: Option<String>,
     pub hdr: bool,
     pub ai_denoise: bool,
+    pub ai_upscale: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -273,12 +274,21 @@ pub trait FrameSink: Send + Sync {
     fn failed(&self, revision: u64, message: String);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct RecipeExportFlags {
+    pub uses_ai_denoise: bool,
+    pub uses_ai_upscale: bool,
+    pub uses_hdr: bool,
+}
+
 #[derive(uniffi::Object)]
 pub struct Editor {
     ctx: Context,
     editor: rawmakase_core::Editor,
     defaults: Defaults,
     presets: Vec<Preset>,
+    ai_upscale: rawmakase_core::AiUpscale,
+    guide_frame_cache: std::sync::Mutex<Option<(u64, u64, Arc<Vec<u8>>, u32, u32)>>,
 }
 
 #[uniffi::export]
@@ -336,11 +346,14 @@ impl Editor {
                 message: e.to_string(),
             })?;
         let defaults = ctx.raw_defaults(&RawDefaults::default());
+        let ai_upscale = ctx.ai_upscale();
         Ok(Arc::new(Self {
             ctx,
             editor,
             defaults,
             presets,
+            ai_upscale,
+            guide_frame_cache: std::sync::Mutex::new(None),
         }))
     }
 
@@ -367,6 +380,9 @@ impl Editor {
     }
 
     pub fn open(&self, key: u64, path: String, recipe_path: Option<String>) -> Result<Opened> {
+        if let Ok(mut guard) = self.guide_frame_cache.lock() {
+            *guard = None;
+        }
         let loaded_recipe = match recipe_path {
             Some(ref p) if std::path::Path::new(p).exists() => {
                 let r = Recipe::load_from(p).map_err(|e| EditorError::Library {
@@ -478,6 +494,9 @@ impl Editor {
 
     pub fn set_hdr(&self, key: u64, enabled: bool) -> Result<EditorState> {
         self.edit(key, false, |_, recipe| {
+            if enabled && recipe.ai_upscale() {
+                recipe.set_ai_upscale(false);
+            }
             recipe.set_hdr(enabled);
             Ok(())
         })?;
@@ -486,10 +505,69 @@ impl Editor {
 
     pub fn set_ai_denoise(&self, key: u64, enabled: bool) -> Result<EditorState> {
         self.edit(key, false, |_, recipe| {
+            if enabled && recipe.ai_upscale() {
+                recipe.set_ai_upscale(false);
+            }
             recipe.set_ai_denoise(enabled);
             Ok(())
         })?;
         self.read(key, state)
+    }
+
+    pub fn set_ai_upscale(&self, key: u64, enabled: bool) -> Result<EditorState> {
+        self.edit(key, false, |_, recipe| {
+            if enabled && recipe.ai_denoise() {
+                recipe.set_ai_denoise(false);
+            }
+            recipe.set_ai_upscale(enabled);
+            Ok(())
+        })?;
+        self.read(key, state)
+    }
+
+    /// Exports the current Develop grade, profile, and look as an Adobe/DaVinci `.cube` 3D LUT.
+    pub fn export_cube_lut(&self, key: u64, path: String, size: u32, title: String) -> Result<()> {
+        let clamped_size = match size {
+            17 | 33 | 65 => size,
+            0 => rawmakase_engine::develop::DEFAULT_LUT_SIZE,
+            other => other.clamp(2, 65),
+        };
+        let (full, photo_path) = self.editor.read(PhotoKey::from_u64(key), |current| {
+            let full = extended::decode_full(current.session().recipe())
+                .map_err(|e| format!("{e:?}"))?;
+            Ok::<_, String>((full, current.photo().path().to_path_buf()))
+        })?.map_err(|message| EditorError::Library {
+            kind: Kind::Invalid,
+            message,
+        })?;
+        let opened = rawmakase_decode::photo::open_by_content(
+            &photo_path,
+            &rawmakase_decode::photo::LensProfiles::none(),
+            Cancel::NEVER,
+        )
+        .map_err(|e| EditorError::Library {
+            kind: Kind::Other,
+            message: format!("Could not read photo metadata for LUT export: {e:#}"),
+        })?;
+        let text = rawmakase_engine::develop::export_cube_lut(
+            &full,
+            opened.metadata(),
+            clamped_size,
+            &title,
+        )
+        .map_err(|e| EditorError::Library {
+            kind: Kind::Invalid,
+            message: format!("{e}"),
+        })?;
+        let dest = std::path::PathBuf::from(&path);
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&dest, text.as_bytes()).map_err(|e| EditorError::Library {
+            kind: Kind::Other,
+            message: format!("Could not write .cube LUT to {path}: {e}"),
+        })?;
+        Ok(())
     }
 
     pub fn curve_insert(&self, key: u64, x: f32, y: f32) -> Result<CurveInsert> {
@@ -555,6 +633,7 @@ impl Editor {
             active_profile: None,
             hdr: false,
             ai_denoise: false,
+            ai_upscale: false,
         })
     }
 
@@ -562,6 +641,7 @@ impl Editor {
         Ok(Arc::new(Snapshot {
             snap: self.editor.snapshot(PhotoKey::from_u64(key))?,
             ctx: self.ctx.clone(),
+            ai_upscale: self.ai_upscale.clone(),
         }))
     }
 
@@ -655,29 +735,33 @@ impl Editor {
             }
             let mapped = c.image().view_points_to_image(recipe, &points_uv);
 
-            for (idx, xy) in mapped.chunks_exact(2).enumerate() {
-                let ix = xy[0];
-                let iy = xy[1];
-                if !(0.0..=1.0).contains(&ix) || !(0.0..=1.0).contains(&iy) {
-                    continue;
-                }
-                let fx = (ix * sw_f).clamp(0.0, sw_f);
-                let fy = (iy * sh_f).clamp(0.0, sh_f);
-                let x0 = fx.floor() as usize;
-                let y0 = fy.floor() as usize;
-                let x1 = (x0 + 1).min(sw - 1);
-                let y1 = (y0 + 1).min(sh - 1);
-                let wx = fx - x0 as f32;
-                let wy = fy - y0 as f32;
+            use rayon::prelude::*;
+            alpha
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(idx, dst)| {
+                    let ix = mapped[idx * 2];
+                    let iy = mapped[idx * 2 + 1];
+                    if !(0.0..=1.0).contains(&ix) || !(0.0..=1.0).contains(&iy) {
+                        return;
+                    }
+                    let fx = (ix * sw_f).clamp(0.0, sw_f);
+                    let fy = (iy * sh_f).clamp(0.0, sh_f);
+                    let x0 = fx.floor() as usize;
+                    let y0 = fy.floor() as usize;
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let y1 = (y0 + 1).min(sh - 1);
+                    let wx = fx - x0 as f32;
+                    let wy = fy - y0 as f32;
 
-                let v00 = coverage[y0 * sw + x0] as f32;
-                let v10 = coverage[y0 * sw + x1] as f32;
-                let v01 = coverage[y1 * sw + x0] as f32;
-                let v11 = coverage[y1 * sw + x1] as f32;
-                let top = v00 * (1.0 - wx) + v10 * wx;
-                let bot = v01 * (1.0 - wx) + v11 * wx;
-                alpha[idx] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
-            }
+                    let v00 = coverage[y0 * sw + x0] as f32;
+                    let v10 = coverage[y0 * sw + x1] as f32;
+                    let v01 = coverage[y1 * sw + x0] as f32;
+                    let v11 = coverage[y1 * sw + x1] as f32;
+                    let top = v00 * (1.0 - wx) + v10 * wx;
+                    let bot = v01 * (1.0 - wx) + v11 * wx;
+                    *dst = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+                });
             MaskOverlay {
                 width: ow as u32,
                 height: oh as u32,
@@ -1358,7 +1442,7 @@ impl Editor {
     ) -> Result<ExtendedState> {
         let (src_rgba, src_w, src_h) = self
             .render_mask_input_frame(key)
-            .unwrap_or((rgba, width, height));
+            .unwrap_or_else(|_| (Arc::new(rgba), width, height));
         let (bitmap_id, bw, bh) =
             ai_models::generate_mask_bitmap(&kind, &src_rgba, src_w, src_h, [0.0, 0.0, 1.0, 1.0])
                 .map_err(|message| EditorError::Library {
@@ -1390,7 +1474,7 @@ impl Editor {
         Ok(crate::ai_onnx::ProcessedRgbaImage {
             width,
             height,
-            rgba,
+            rgba: rgba.as_ref().clone(),
         })
     }
 
@@ -1706,6 +1790,152 @@ impl Editor {
         self.extended_state(key)
     }
 
+    pub fn reset_mask_adjustments(&self, key: u64, index: u32) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m) = full.masks.get_mut(index as usize) {
+                    m.amount = 1.0;
+                    m.adjust = rawmakase_model::model::masks::LocalAdjust::default();
+                    m.curves = rawmakase_model::model::masks::LocalCurves::default();
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn set_mask_grading_wheel(
+        &self,
+        key: u64,
+        mask_index: u32,
+        region: u8,
+        hue: f32,
+        saturation: f32,
+        luminance: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                    let h = hue.rem_euclid(1.0);
+                    let s = saturation.clamp(0.0, 1.0);
+                    let l = luminance.clamp(-1.0, 1.0);
+                    match region {
+                        0 => m.adjust.grading.shadows = [h, s, l],
+                        1 => m.adjust.grading.midtones = [h, s, l],
+                        2 => m.adjust.grading.highlights = [h, s, l],
+                        3 => m.adjust.grading.global = [h, s, l],
+                        _ => {}
+                    }
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn set_mask_grading_blend_balance(
+        &self,
+        key: u64,
+        mask_index: u32,
+        blending: f32,
+        balance: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                    m.adjust.grading.blending = blending.clamp(0.0, 1.0);
+                    m.adjust.grading.balance = balance.clamp(-1.0, 1.0);
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn mask_curve_insert(
+        &self,
+        key: u64,
+        mask_index: u32,
+        x: f32,
+        y: f32,
+    ) -> Result<MaskCurveInsert> {
+        let mut inserted_idx: u32 = 0;
+        let mut was_added = false;
+        self.edit(key, true, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                    let inserted = m.curves.master.insert([x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]);
+                    inserted_idx = inserted.index() as u32;
+                    was_added = matches!(inserted, Inserted::Added(_));
+                }
+                Ok(())
+            })
+        })?;
+        let state = self.extended_state(key)?;
+        let c = state
+            .masks
+            .get(mask_index as usize)
+            .map(|m| m.curve.clone())
+            .unwrap_or_else(|| curve_from_tone_curve(&rawmakase_model::color::curve::ToneCurve::default()));
+        Ok(MaskCurveInsert {
+            index: inserted_idx,
+            added: was_added,
+            curve: c,
+            state,
+        })
+    }
+
+    pub fn mask_curve_move(
+        &self,
+        key: u64,
+        mask_index: u32,
+        index: u32,
+        x: f32,
+        y: f32,
+        held: bool,
+    ) -> Result<ExtendedState> {
+        self.edit(key, held, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                    m.curves.master.move_point(index as usize, [x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]);
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn mask_curve_remove(
+        &self,
+        key: u64,
+        mask_index: u32,
+        index: u32,
+    ) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                    m.curves.master.remove(index as usize);
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
+    pub fn mask_curve_reset(&self, key: u64, mask_index: u32) -> Result<ExtendedState> {
+        self.edit(key, false, |_photo, recipe| {
+            mutate_full(recipe, |full| {
+                if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                    m.curves.master = rawmakase_model::color::curve::ToneCurve::default();
+                }
+                Ok(())
+            })
+        })?;
+        self.extended_state(key)
+    }
+
     pub fn rename_mask(&self, key: u64, index: u32, name: String) -> Result<ExtendedState> {
         self.edit(key, false, |_photo, recipe| {
             mutate_full(recipe, |full| {
@@ -1891,7 +2121,7 @@ impl Editor {
     ) -> Result<ExtendedState> {
         let (src_rgba, src_w, src_h) = self
             .render_mask_input_frame(key)
-            .unwrap_or((rgba, width, height));
+            .unwrap_or_else(|_| (Arc::new(rgba), width, height));
         let (bitmap_id, bw, bh) =
             ai_models::generate_mask_bitmap(&kind, &src_rgba, src_w, src_h, [0.0, 0.0, 1.0, 1.0])
                 .map_err(|message| EditorError::Library {
@@ -1989,6 +2219,7 @@ impl Editor {
                         invert: false,
                         amount: 1.0,
                         adjust: rawmakase_model::model::masks::LocalAdjust::default(),
+                        curves: rawmakase_model::model::masks::LocalCurves::default(),
                         hidden: false,
                         filters: Vec::new(),
                     });
@@ -2145,11 +2376,53 @@ impl Editor {
         Ok(ai_models::all_statuses())
     }
 
+    /// Reads all export-routing flags from a sidecar `.duckdevelop` recipe in a single JSON parse.
+    pub fn recipe_export_flags(&self, recipe_path: Option<String>) -> RecipeExportFlags {
+        match recipe_path {
+            Some(ref p) if std::path::Path::new(p).exists() => Recipe::load_from(p)
+                .map(|r| RecipeExportFlags {
+                    uses_ai_denoise: r.uses_ai_denoise(),
+                    uses_ai_upscale: r.uses_ai_upscale(),
+                    uses_hdr: r.hdr(),
+                })
+                .unwrap_or(RecipeExportFlags {
+                    uses_ai_denoise: false,
+                    uses_ai_upscale: false,
+                    uses_hdr: false,
+                }),
+            _ => RecipeExportFlags {
+                uses_ai_denoise: false,
+                uses_ai_upscale: false,
+                uses_hdr: false,
+            },
+        }
+    }
+
     /// Checks whether a sidecar `.duckdevelop` recipe enables RAWmakase's full-sensor RAW AI Denoise.
     pub fn recipe_uses_ai_denoise(&self, recipe_path: Option<String>) -> bool {
         match recipe_path {
             Some(ref p) if std::path::Path::new(p).exists() => Recipe::load_from(p)
                 .map(|r| r.uses_ai_denoise())
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// Checks whether a sidecar `.duckdevelop` recipe enables RAWmakase's 2× AI Upscale.
+    pub fn recipe_uses_ai_upscale(&self, recipe_path: Option<String>) -> bool {
+        match recipe_path {
+            Some(ref p) if std::path::Path::new(p).exists() => Recipe::load_from(p)
+                .map(|r| r.uses_ai_upscale())
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// Checks whether a sidecar `.duckdevelop` recipe enables HDR mode.
+    pub fn recipe_uses_hdr(&self, recipe_path: Option<String>) -> bool {
+        match recipe_path {
+            Some(ref p) if std::path::Path::new(p).exists() => Recipe::load_from(p)
+                .map(|r| r.hdr())
                 .unwrap_or(false),
             _ => false,
         }
@@ -2164,13 +2437,22 @@ impl Editor {
         recipe_path: Option<String>,
         target_path: String,
         quality: u8,
+        sdr_rendition_mode: u8,
     ) -> Result<Option<String>> {
         let (photo, recipe) = self.load_photo_and_recipe(&path, recipe_path.as_deref())?;
         let mut request = ExportRequest::new(target_path);
         request.existing = Existing::Replace;
         request.settings.quality = quality.clamp(1, 100);
+        request.settings.sdr_rendition = if sdr_rendition_mode == 1 {
+            rawmakase_core::SdrRenditionMode::CameraRaw
+        } else {
+            rawmakase_core::SdrRenditionMode::HdrOff
+        };
         if recipe.uses_ai_denoise() {
             request.set_ai_denoise(Some(self.ctx.ai_denoise()));
+        }
+        if recipe.uses_ai_upscale() {
+            request.set_ai_upscale(Some(self.ai_upscale.clone()));
         }
         let exported = photo.export(&recipe, &request, Cancel::NEVER, |_| {})?;
         let notices: Vec<String> = exported.notices.iter().map(ToString::to_string).collect();
@@ -2203,6 +2485,7 @@ impl Editor {
 pub struct Snapshot {
     snap: rawmakase_core::Snapshot,
     ctx: Context,
+    ai_upscale: rawmakase_core::AiUpscale,
 }
 
 #[uniffi::export]
@@ -2211,16 +2494,41 @@ impl Snapshot {
         self.snap.recipe().uses_ai_denoise()
     }
 
+    pub fn uses_ai_upscale(&self) -> bool {
+        self.snap.recipe().uses_ai_upscale()
+    }
+
+    pub fn uses_hdr(&self) -> bool {
+        self.snap.recipe().hdr()
+    }
+
     pub fn export(&self, path: String) -> Result<Option<String>> {
         self.export_with_quality(path, 92)
     }
 
     pub fn export_with_quality(&self, path: String, quality: u8) -> Result<Option<String>> {
+        self.export_with_options(path, quality, 0)
+    }
+
+    pub fn export_with_options(
+        &self,
+        path: String,
+        quality: u8,
+        sdr_rendition_mode: u8,
+    ) -> Result<Option<String>> {
         let mut request = ExportRequest::new(path);
         request.existing = Existing::Replace;
         request.settings.quality = quality.clamp(1, 100);
+        request.settings.sdr_rendition = if sdr_rendition_mode == 1 {
+            rawmakase_core::SdrRenditionMode::CameraRaw
+        } else {
+            rawmakase_core::SdrRenditionMode::HdrOff
+        };
         if self.snap.recipe().uses_ai_denoise() {
             request.set_ai_denoise(Some(self.ctx.ai_denoise()));
+        }
+        if self.snap.recipe().uses_ai_upscale() {
+            request.set_ai_upscale(Some(self.ai_upscale.clone()));
         }
         // Reuse the already-decoded full-resolution `Snapshot.image()` in RAM whenever compatible,
         // avoiding a redundant second RAW demosaic while keeping 100% byte-for-byte RAWmakase parity!
@@ -2374,18 +2682,36 @@ impl Editor {
         };
         Ok((photo, recipe))
     }
-    fn render_mask_input_frame(&self, key: u64) -> Result<(Vec<u8>, u32, u32)> {
+    fn render_mask_input_frame(&self, key: u64) -> Result<(Arc<Vec<u8>>, u32, u32)> {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
         let (image, full_recipe) = self.read(key, |c| {
             let full = extended::decode_full(c.session().recipe())?;
             Ok::<_, EditorError>((c.image().clone(), full))
         })??;
         let sel_full = rawmakase_engine::develop::masks::selection_input_recipe(&full_recipe);
         let sel_recipe = extended::encode_full(&sel_full)?;
+        let mut hasher = DefaultHasher::new();
+        sel_recipe.to_json().hash(&mut hasher);
+        let recipe_hash = hasher.finish();
+
+        if let Ok(guard) = self.guide_frame_cache.lock() {
+            if let Some((cached_key, cached_hash, ref rgba, w, h)) = *guard {
+                if cached_key == key && cached_hash == recipe_hash {
+                    return Ok((Arc::clone(rgba), w, h));
+                }
+            }
+        }
+
         let frame = self
             .ctx
             .render(&image, &sel_recipe, View::Fit(4096), Cancel::NEVER)?;
         let (w, h) = (frame.width(), frame.height());
-        let rgba = frame.into_rgba8();
+        let rgba = Arc::new(frame.into_rgba8());
+        if let Ok(mut guard) = self.guide_frame_cache.lock() {
+            *guard = Some((key, recipe_hash, Arc::clone(&rgba), w, h));
+        }
         Ok((rgba, w, h))
     }
 
@@ -2478,7 +2804,20 @@ fn state(current: &Current<'_>) -> EditorState {
         active_profile: recipe.profile().map(ToOwned::to_owned),
         hdr: recipe.hdr(),
         ai_denoise: recipe.ai_denoise(),
+        ai_upscale: recipe.ai_upscale(),
     }
+}
+
+pub(crate) fn curve_from_tone_curve(tc: &rawmakase_core::ToneCurve) -> Curve {
+    curve(tc)
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MaskCurveInsert {
+    pub index: u32,
+    pub added: bool,
+    pub curve: Curve,
+    pub state: ExtendedState,
 }
 
 pub(crate) fn sample_rgb_slice(
@@ -2549,6 +2888,7 @@ mod tests {
                 invert: false,
                 amount: 1.0,
                 adjust: LocalAdjust::default(),
+                curves: rawmakase_model::model::masks::LocalCurves::default(),
                 hidden: false,
                 filters: Vec::new(),
             },
@@ -2559,6 +2899,7 @@ mod tests {
                 invert: false,
                 amount: 1.0,
                 adjust: LocalAdjust::default(),
+                curves: rawmakase_model::model::masks::LocalCurves::default(),
                 hidden: false,
                 filters: Vec::new(),
             },
@@ -2631,6 +2972,44 @@ mod tests {
             assert!((p[0] as i32 - p[1] as i32).abs() <= 2);
             assert!((p[1] as i32 - p[2] as i32).abs() <= 2);
         }
+    }
+
+    #[test]
+    fn export_cube_lut_preserves_neutral_wb_on_raw() {
+        let dng = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../vendor/rawmakase/tests/corpus/charts/synthetic-d65.dng");
+        let opened = rawmakase_decode::photo::open_by_content(
+            &dng,
+            &rawmakase_decode::photo::LensProfiles::none(),
+            Cancel::NEVER,
+        )
+        .expect("open synthetic-d65.dng metadata");
+        let meta = opened.metadata();
+        let mut recipe = rawmakase_model::model::recipe::Recipe::default();
+        recipe.reset_white_balance(meta);
+
+        let cube = rawmakase_engine::develop::export_cube_lut(&recipe, meta, 5, "Neutral Test")
+            .expect("export 5^3 cube lut");
+        assert!(cube.contains("LUT_3D_SIZE 5"));
+        assert!(cube.contains("TITLE \"Neutral Test\""));
+
+        let triples: Vec<[f32; 3]> = cube
+            .lines()
+            .filter_map(|line| {
+                let mut it = line.split_whitespace();
+                let r: f32 = it.next()?.parse().ok()?;
+                let g: f32 = it.next()?.parse().ok()?;
+                let b: f32 = it.next()?.parse().ok()?;
+                Some([r, g, b])
+            })
+            .collect();
+        assert_eq!(triples.len(), 125);
+        // Middle entry (r=2, g=2, b=2 -> index 2 + 2*5 + 2*25 = 62) must remain neutral (no WB cast)
+        let mid = triples[62];
+        assert!(
+            (mid[0] - mid[1]).abs() < 0.03 && (mid[1] - mid[2]).abs() < 0.03,
+            "expected neutral mid-gray without WB color cast, got {mid:?}"
+        );
     }
 
     #[test]

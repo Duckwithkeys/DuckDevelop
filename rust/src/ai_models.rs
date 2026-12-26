@@ -6,6 +6,7 @@
 
 use rawmakase_cancel::Cancel;
 use rawmakase_denoise::pack as denoise_pack;
+use rawmakase_upscale::pack as upscale_pack;
 use rawmakase_inference::LoadOptions;
 use rawmakase_inference::runtime::{LOCAL_RUNTIME, runtime_candidates};
 use rawmakase_install::lensfun;
@@ -48,6 +49,7 @@ fn pack_dir(id: &str) -> Option<PathBuf> {
         "subject" => Some(models_dir().join(format!("{}-v{}", SUBJECT.id, SUBJECT.version))),
         "sky" => Some(models_dir().join(format!("{}-v{}", SKY.id, SKY.version))),
         "denoise" => Some(denoise_pack::dir(&local_data_dir())),
+        "upscale" => Some(upscale_pack::dir(&local_data_dir())),
         "lensfun" => Some(lensfun_dir()),
         _ => None,
     }
@@ -58,6 +60,7 @@ fn pack_files(id: &str) -> Option<Vec<PinnedFile>> {
         "subject" => Some(subject_files()),
         "sky" => Some(sky_files()),
         "denoise" => Some(denoise_pack::files()),
+        "upscale" => Some(upscale_pack::files()),
         _ => None,
     }
 }
@@ -107,6 +110,7 @@ pub fn is_pack_installed(id: &str) -> bool {
             }
         }
         "denoise" => denoise_pack::is_installed_in(&denoise_pack::dir(&local_data_dir())),
+        "upscale" => upscale_pack::is_installed_in(&upscale_pack::dir(&local_data_dir())),
         "lensfun" => lensfun::current(&lensfun_dir()).is_some(),
         _ => false,
     }
@@ -115,7 +119,7 @@ pub fn is_pack_installed(id: &str) -> bool {
 pub fn all_statuses() -> Vec<ModelPackStatus> {
     let rt = runtime_available();
     let active = active_downloads().lock().unwrap_or_else(|e| e.into_inner());
-    let specs: [(&str, &str, &str, u64); 4] = [
+    let specs: [(&str, &str, &str, u64); 5] = [
         (
             "subject",
             "Subject & Background",
@@ -133,6 +137,12 @@ pub fn all_statuses() -> Vec<ModelPackStatus> {
             "AI Denoise",
             "RAW neural denoiser model pack.",
             denoise_pack::megabytes(),
+        ),
+        (
+            "upscale",
+            "AI Upscale (2×)",
+            "Apache-2.0 SPAN 2× non-destructive upscaler (spanx2_ch48).",
+            upscale_pack::megabytes(),
         ),
         (
             "lensfun",

@@ -312,10 +312,16 @@ private struct SettingsExportPane: View {
                     }
                 }
                 .pickerStyle(.segmented)
+
+                Picker("HDR-to-SDR Rendition", selection: $model.sdrRenditionMode) {
+                    Text("Off").tag(0)
+                    Text("Camera Raw").tag(1)
+                }
+                .pickerStyle(.segmented)
             } header: {
                 Text("Export Enhancements")
             } footer: {
-                Text("Super Resolution upscales exported photos 2× or 4× on Apple Silicon; Debanding eliminates 8-bit sky and gradient banding with zero model download.")
+                Text("Super Resolution upscales exported photos 2× or 4× on Apple Silicon; Debanding eliminates 8-bit sky and gradient banding with zero model download; Camera Raw SDR rendition tone-maps HDR edits for SDR exports.")
             }
 
             Section {

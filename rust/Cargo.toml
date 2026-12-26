@@ -20,7 +20,8 @@ required-features = ["bindgen"]
 bindgen = ["uniffi/cli"]
 
 [dependencies]
-rawmakase-core = { path = "../vendor/rawmakase/crates/rawmakase-core", features = ["gpu-metal", "ai-denoise"] }
+rawmakase-core = { path = "../vendor/rawmakase/crates/rawmakase-core", features = ["gpu-metal", "ai-denoise", "ai-upscale"] }
+rawmakase-decode = { path = "../vendor/rawmakase/crates/rawmakase-decode" }
 rawmakase-model = { path = "../vendor/rawmakase/crates/rawmakase-model" }
 rawmakase-editing = { path = "../vendor/rawmakase/crates/rawmakase-editing" }
 rawmakase-engine = { path = "../vendor/rawmakase/crates/rawmakase-engine" }
@@ -32,6 +33,7 @@ rawmakase-pack = { path = "../vendor/rawmakase/crates/rawmakase-pack" }
 rawmakase-inference = { path = "../vendor/rawmakase/crates/rawmakase-inference" }
 rawmakase-selection = { path = "../vendor/rawmakase/crates/rawmakase-selection" }
 rawmakase-denoise = { path = "../vendor/rawmakase/crates/rawmakase-denoise" }
+rawmakase-upscale = { path = "../vendor/rawmakase/crates/rawmakase-upscale" }
 rawmakase-install = { path = "../vendor/rawmakase/crates/rawmakase-install" }
 rawmakase-protocol = { path = "../vendor/rawmakase/crates/rawmakase-protocol" }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "coreml", "half"] }

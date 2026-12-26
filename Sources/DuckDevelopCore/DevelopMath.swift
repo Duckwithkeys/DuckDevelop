@@ -240,6 +240,21 @@ public enum PrecisionSliderMath {
         let next = Double(currentPosition) + (deltaX / width) * scale
         return Float(min(1.0, max(0.0, next)))
     }
+
+    /// Subtle magnetic detent at `defaultPosition` (e.g. `0.5` for signed sliders).
+    /// Bypassed completely when `bypass` (`Shift` fine mode) is active or when the
+    /// default sits at an extreme edge of the track.
+    public static func applyMagneticDetent(
+        position: Float,
+        defaultPosition: Float,
+        threshold: Float = 0.022,
+        bypass: Bool
+    ) -> Float {
+        guard !bypass, defaultPosition > 0.02 && defaultPosition < 0.98 else {
+            return position
+        }
+        return abs(position - defaultPosition) <= threshold ? defaultPosition : position
+    }
 }
 
 public enum BrushOptionMath {

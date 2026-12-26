@@ -11,6 +11,7 @@
 //  - Explicit memory unload + `MLX.Memory.clearCache()` after idle timeout or explicit release
 //
 
+import Accelerate
 import AppKit
 import BiRefNet
 import CoreGraphics
@@ -641,34 +642,41 @@ actor MLXSubjectMattingProvider: SubjectMattingProvider {
         let featherX = max(16.0, Float(cw) * 0.08)
         let featherY = max(16.0, Float(ch) * 0.08)
 
-        for cy in 0..<ch {
-            let by = y0 + cy
-            guard by >= 0, by < baseHeight else { continue }
-            let wy = min(1.0, min(Float(cy) / featherY, Float(ch - 1 - cy) / featherY))
-            let bRow = by * baseWidth
-            let cRow = cy * cw
-            for cx in 0..<cw {
-                let bx = x0 + cx
-                guard bx >= 0, bx < baseWidth else { continue }
-                let wx = min(1.0, min(Float(cx) / featherX, Float(cw - 1 - cx) / featherX))
-                let w = wx * wy
-                if w <= 0.001 { continue }
+        base.withUnsafeMutableBufferPointer { bBuf in
+            cropAlpha.withUnsafeBufferPointer { cBuf in
+                guard let bPtr = bBuf.baseAddress, let cPtr = cBuf.baseAddress else { return }
+                nonisolated(unsafe) let bSafe = bPtr
+                nonisolated(unsafe) let cSafe = cPtr
+                DispatchQueue.concurrentPerform(iterations: ch) { cy in
+                    let by = y0 + cy
+                    guard by >= 0, by < baseHeight else { return }
+                    let wy = min(1.0, min(Float(cy) / featherY, Float(ch - 1 - cy) / featherY))
+                    let bRow = by * baseWidth
+                    let cRow = cy * cw
+                    for cx in 0..<cw {
+                        let bx = x0 + cx
+                        guard bx >= 0, bx < baseWidth else { continue }
+                        let wx = min(1.0, min(Float(cx) / featherX, Float(cw - 1 - cx) / featherX))
+                        let w = wx * wy
+                        if w <= 0.001 { continue }
 
-                let bVal = base[bRow + bx]
-                let cVal = cropAlpha[cRow + cx]
-                // Rescue fine flyaway strands detected in the zoomed pass without eroding the solid core
-                let target: Float
-                if bVal > 0.95 {
-                    target = max(bVal, cVal)
-                } else if cVal > bVal {
-                    // Gently lift very faint translucent hair strands so they hold full edit weight
-                    let boosted = min(1.0, cVal * 1.15)
-                    target = max(bVal, boosted)
-                } else {
-                    // Refine noisy/haloed background edges where Pass 2 is cleaner
-                    target = bVal * 0.35 + cVal * 0.65
+                        let bVal = bSafe[bRow + bx]
+                        let cVal = cSafe[cRow + cx]
+                        // Rescue fine flyaway strands detected in the zoomed pass without eroding the solid core
+                        let target: Float
+                        if bVal > 0.95 {
+                            target = max(bVal, cVal)
+                        } else if cVal > bVal {
+                            // Gently lift very faint translucent hair strands so they hold full edit weight
+                            let boosted = min(1.0, cVal * 1.15)
+                            target = max(bVal, boosted)
+                        } else {
+                            // Refine noisy/haloed background edges where Pass 2 is cleaner
+                            target = bVal * 0.35 + cVal * 0.65
+                        }
+                        bSafe[bRow + bx] = bVal * (1.0 - w) + target * w
+                    }
                 }
-                base[bRow + bx] = bVal * (1.0 - w) + target * w
             }
         }
     }
@@ -718,11 +726,10 @@ actor VisionSubjectMattingProvider: SubjectMattingProvider {
         if (try? handler.perform([personReq])) != nil,
            let obs = personReq.results?.first {
             let pb = obs.pixelBuffer
-            let rawCI = CIImage(cvPixelBuffer: pb)
-            // Verify non-empty person detection
-            let bytes = extractGrayscaleBytes(from: rawCI, width: w, height: h)
-            let nonZero = bytes.reduce(0) { $0 + ($1 > 16 ? 1 : 0) }
-            if Double(nonZero) / Double(max(1, bytes.count)) > 0.005 {
+            // Fast non-zero check directly on the native low-res CVPixelBuffer before scaling to 4096px
+            if Self.pixelBufferHasEnoughCoverage(pb, threshold: 16, minFraction: 0.005) {
+                let rawCI = CIImage(cvPixelBuffer: pb)
+                let bytes = extractGrayscaleBytes(from: rawCI, width: w, height: h)
                 return SubjectMatteResult(
                     width: w,
                     height: h,
@@ -754,6 +761,28 @@ actor VisionSubjectMattingProvider: SubjectMattingProvider {
     }
 
     func unload() async {}
+
+    private static func pixelBufferHasEnoughCoverage(_ pb: CVPixelBuffer, threshold: UInt8, minFraction: Double) -> Bool {
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) else { return false }
+        let pw = CVPixelBufferGetWidth(pb)
+        let ph = CVPixelBufferGetHeight(pb)
+        let stride = CVPixelBufferGetBytesPerRow(pb)
+        guard pw > 0, ph > 0 else { return false }
+        let target = Int(Double(pw * ph) * minFraction)
+        var count = 0
+        for y in 0..<ph {
+            let row = y * stride
+            for x in 0..<pw {
+                if base[row + x] > threshold {
+                    count += 1
+                    if count > target { return true }
+                }
+            }
+        }
+        return false
+    }
 
     private func extractGrayscaleBytes(from ciImage: CIImage, width: Int, height: Int) -> [UInt8] {
         let sx = CGFloat(width) / max(1, ciImage.extent.width)
@@ -1117,33 +1146,54 @@ final class SubjectMattingManager: ObservableObject {
         // Build a dilated SAM support mask inside the crop so BiRefNet can recover fine
         // flyaway strands just outside SAM's coarse 256px boundary without leaking other objects.
         var samCrop = [Float](repeating: 0, count: cw * ch)
-        for cy in 0..<ch {
-            let by = y0 + cy
-            let bRow = by * width
-            let cRow = cy * cw
-            for cx in 0..<cw {
-                samCrop[cRow + cx] = Float(sam[bRow + x0 + cx]) / 255.0
+        sam.withUnsafeBufferPointer { sBuf in
+            samCrop.withUnsafeMutableBufferPointer { cBuf in
+                guard let sPtr = sBuf.baseAddress, let cPtr = cBuf.baseAddress else { return }
+                nonisolated(unsafe) let sSafe = sPtr
+                nonisolated(unsafe) let cSafe = cPtr
+                let inv255: Float = 1.0 / 255.0
+                DispatchQueue.concurrentPerform(iterations: ch) { cy in
+                    let bRow = (y0 + cy) * width + x0
+                    let cRow = cy * cw
+                    for cx in 0..<cw {
+                        cSafe[cRow + cx] = Float(sSafe[bRow + cx]) * inv255
+                    }
+                }
             }
         }
         let dilateR = max(12, min(48, min(cw, ch) / 36))
         let softSupport = HairEdgeGuidedRefiner.boxFilterPublic(samCrop, w: cw, h: ch, r: dilateR)
 
         var out = sam
-        for cy in 0..<ch {
-            let by = y0 + cy
-            let bRow = by * width
-            let cRow = cy * cw
-            for cx in 0..<cw {
-                let s = samCrop[cRow + cx]
-                let sup = min(1.0, softSupport[cRow + cx] * 2.2)
-                if sup <= 0.01 { continue }
-                let b = Float(birefnetCrop[cRow + cx]) / 255.0
-                // Deep solid interior: trust SAM so internal low-contrast holes aren't punched out
-                // Boundary halo: trust BiRefNet's hair/edge matte gated by SAM's dilated support
-                let coreWeight = min(1.0, max(0.0, (softSupport[cRow + cx] - 0.88) / 0.12))
-                let edgeRefined = b * sup
-                let finalVal = edgeRefined * (1.0 - coreWeight) + max(s, b) * coreWeight
-                out[bRow + x0 + cx] = UInt8(min(255, max(0, Int((finalVal * 255.0).rounded()))))
+        out.withUnsafeMutableBufferPointer { oBuf in
+            samCrop.withUnsafeBufferPointer { sBuf in
+                softSupport.withUnsafeBufferPointer { supBuf in
+                    birefnetCrop.withUnsafeBufferPointer { bBuf in
+                        guard let oPtr = oBuf.baseAddress, let sPtr = sBuf.baseAddress,
+                              let supPtr = supBuf.baseAddress, let bPtr = bBuf.baseAddress else { return }
+                        nonisolated(unsafe) let oSafe = oPtr
+                        nonisolated(unsafe) let sSafe = sPtr
+                        nonisolated(unsafe) let supSafe = supPtr
+                        nonisolated(unsafe) let bSafe = bPtr
+                        let inv255: Float = 1.0 / 255.0
+                        DispatchQueue.concurrentPerform(iterations: ch) { cy in
+                            let bRow = (y0 + cy) * width + x0
+                            let cRow = cy * cw
+                            for cx in 0..<cw {
+                                let ci = cRow + cx
+                                let supRaw = supSafe[ci]
+                                let sup = min(1.0, supRaw * 2.2)
+                                if sup <= 0.01 { continue }
+                                let s = sSafe[ci]
+                                let b = Float(bSafe[ci]) * inv255
+                                let coreWeight = min(1.0, max(0.0, (supRaw - 0.88) / 0.12))
+                                let edgeRefined = b * sup
+                                let finalVal = edgeRefined * (1.0 - coreWeight) + max(s, b) * coreWeight
+                                oSafe[bRow + cx] = UInt8(min(255, max(0, Int((finalVal * 255.0).rounded()))))
+                            }
+                        }
+                    }
+                }
             }
         }
         return out
@@ -1459,30 +1509,31 @@ enum HairEdgeGuidedRefiner {
         guard r > 0, w > 0, h > 0 else { return src }
         let n = w * h
         var tmp = [Float](repeating: 0, count: n)
-        var dst = [Float](repeating: 0, count: n)
 
+        // 1. Horizontal pass (multi-core across rows, f64 accumulator for zero drift)
         src.withUnsafeBufferPointer { sBuf in
             tmp.withUnsafeMutableBufferPointer { tBuf in
                 guard let s = sBuf.baseAddress, let t = tBuf.baseAddress else { return }
-                // Horizontal pass (multi-core across rows, f64 accumulator for zero drift)
+                nonisolated(unsafe) let sSafe = s
+                nonisolated(unsafe) let tSafe = t
                 DispatchQueue.concurrentPerform(iterations: h) { y in
                     let row = y * w
                     var sum = 0.0
                     var count = 0
                     let initEnd = min(r, w - 1)
                     for x in 0...initEnd {
-                        sum += Double(s[row + x])
+                        sum += Double(sSafe[row + x])
                         count += 1
                     }
                     for x in 0..<w {
-                        t[row + x] = Float(sum / Double(max(1, count)))
+                        tSafe[row + x] = Float(sum / Double(max(1, count)))
                         let nextAdd = x + r + 1
                         if nextAdd < w {
-                            sum += Double(s[row + nextAdd])
+                            sum += Double(sSafe[row + nextAdd])
                             count += 1
                         }
                         if x >= r {
-                            sum -= Double(s[row + x - r])
+                            sum -= Double(sSafe[row + x - r])
                             count -= 1
                         }
                     }
@@ -1490,33 +1541,44 @@ enum HairEdgeGuidedRefiner {
             }
         }
 
-        tmp.withUnsafeBufferPointer { tBuf in
-            dst.withUnsafeMutableBufferPointer { dBuf in
+        // 2. Vertical pass via hardware-accelerated vDSP_mtrans -> cache-contiguous horizontal scan -> vDSP_mtrans back
+        // (eliminates 16 KB column-stride L1/L2 cache thrashing while remaining bit-identical to the column pass!)
+        var tmpT = [Float](repeating: 0, count: n)
+        vDSP_mtrans(tmp, 1, &tmpT, 1, vDSP_Length(w), vDSP_Length(h))
+
+        var outT = [Float](repeating: 0, count: n)
+        tmpT.withUnsafeBufferPointer { tBuf in
+            outT.withUnsafeMutableBufferPointer { dBuf in
                 guard let t = tBuf.baseAddress, let d = dBuf.baseAddress else { return }
-                // Vertical pass (multi-core across columns)
+                nonisolated(unsafe) let tSafe = t
+                nonisolated(unsafe) let dSafe = d
                 DispatchQueue.concurrentPerform(iterations: w) { x in
+                    let row = x * h
                     var sum = 0.0
                     var count = 0
                     let initEnd = min(r, h - 1)
                     for y in 0...initEnd {
-                        sum += Double(t[y * w + x])
+                        sum += Double(tSafe[row + y])
                         count += 1
                     }
                     for y in 0..<h {
-                        d[y * w + x] = Float(sum / Double(max(1, count)))
+                        dSafe[row + y] = Float(sum / Double(max(1, count)))
                         let nextAdd = y + r + 1
                         if nextAdd < h {
-                            sum += Double(t[nextAdd * w + x])
+                            sum += Double(tSafe[row + nextAdd])
                             count += 1
                         }
                         if y >= r {
-                            sum -= Double(t[(y - r) * w + x])
+                            sum -= Double(tSafe[row + y - r])
                             count -= 1
                         }
                     }
                 }
             }
         }
+
+        var dst = [Float](repeating: 0, count: n)
+        vDSP_mtrans(outT, 1, &dst, 1, vDSP_Length(h), vDSP_Length(w))
         return dst
     }
 }

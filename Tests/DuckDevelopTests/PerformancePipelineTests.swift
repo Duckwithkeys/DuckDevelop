@@ -455,14 +455,55 @@ struct PerformancePipelineTests {
         struct ClipUniforms {
             var imageRect: SIMD4<Float>
             var regionRect: SIMD4<Float>
+            var lutDomainMin: SIMD4<Float>
+            var lutDomainInvRange: SIMD4<Float>
             var viewportSize: SIMD2<Float>
             var hasRegion: Float
             var maskStyle: Float
             var clippingMode: Float
+            var beforeSplit: Float
             var _pad0: Float
+            var _pad1: Float
         }
 
-        func render(mode: Float) throws -> [UInt8] {
+        // 2x2x2 inverting 3D LUT (maps RGB -> 1 - RGB) to verify GPU 3D LUT sampling
+        let lutDesc = MTLTextureDescriptor()
+        lutDesc.textureType = .type3D
+        lutDesc.pixelFormat = .rgba32Float
+        lutDesc.width = 2
+        lutDesc.height = 2
+        lutDesc.depth = 2
+        lutDesc.usage = [.shaderRead]
+        let lutTex = try #require(device.makeTexture(descriptor: lutDesc))
+        var lutFloats: [Float] = []
+        for b in 0..<2 {
+            for g in 0..<2 {
+                for r in 0..<2 {
+                    lutFloats.append(contentsOf: [Float(1 - r), Float(1 - g), Float(1 - b), 1.0])
+                }
+            }
+        }
+        lutFloats.withUnsafeBytes { raw in
+            lutTex.replace(
+                region: MTLRegionMake3D(0, 0, 0, 2, 2, 2),
+                mipmapLevel: 0,
+                slice: 0,
+                withBytes: raw.baseAddress!,
+                bytesPerRow: 2 * 4 * MemoryLayout<Float>.stride,
+                bytesPerImage: 2 * 2 * 4 * MemoryLayout<Float>.stride
+            )
+        }
+
+        // Solid green Before texture to verify pixel-locked GPU Before/After split
+        let beforeTex = try #require(device.makeTexture(descriptor: texDesc))
+        let beforePixels: [UInt8] = [
+            0, 200, 0, 255,
+            0, 200, 0, 255,
+            0, 200, 0, 255,
+        ]
+        beforeTex.replace(region: MTLRegionMake2D(0, 0, 3, 1), mipmapLevel: 0, withBytes: beforePixels, bytesPerRow: 12)
+
+        func render(mode: Float, lutIntensity: Float = 0, beforeSplit: Float = -1) throws -> [UInt8] {
             let rpd = MTLRenderPassDescriptor()
             rpd.colorAttachments[0].texture = outTex
             rpd.colorAttachments[0].loadAction = .clear
@@ -472,17 +513,23 @@ struct PerformancePipelineTests {
             var u = ClipUniforms(
                 imageRect: SIMD4<Float>(0, 0, 3, 1),
                 regionRect: .zero,
+                lutDomainMin: SIMD4<Float>(0, 0, 0, lutIntensity),
+                lutDomainInvRange: SIMD4<Float>(1, 1, 1, 2),
                 viewportSize: SIMD2<Float>(3, 1),
                 hasRegion: 0,
                 maskStyle: 0,
                 clippingMode: mode,
-                _pad0: 0
+                beforeSplit: beforeSplit,
+                _pad0: 0,
+                _pad1: 0
             )
             enc.setRenderPipelineState(pipeline)
             enc.setFragmentBytes(&u, length: MemoryLayout<ClipUniforms>.stride, index: 0)
             enc.setFragmentTexture(baseTex, index: 0)
             enc.setFragmentTexture(baseTex, index: 1)
             enc.setFragmentTexture(baseTex, index: 2)
+            enc.setFragmentTexture(beforeTex, index: 3)
+            enc.setFragmentTexture(lutTex, index: 4)
             enc.setFragmentSamplerState(sampler, index: 0)
             enc.setFragmentSamplerState(sampler, index: 1)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
@@ -515,6 +562,16 @@ struct PerformancePipelineTests {
         #expect(both[2] > 220 && both[0] < 50, "Shadow clip pixel should render electric blue")
         #expect(both[4] == 128 && both[5] == 128 && both[6] == 128, "Midtone pixel must stay untouched")
         #expect(both[8] > 220 && both[10] < 60, "Highlight clip pixel should render signal red")
+
+        // GPU 3D LUT: inverting LUT at 100% turns x=0 (black) -> white and x=2 (white) -> black
+        let lutFull = try render(mode: 0.0, lutIntensity: 1.0)
+        #expect(lutFull[0] > 245 && lutFull[1] > 245 && lutFull[2] > 245, "Inverting GPU 3D LUT should map black to white")
+        #expect(lutFull[8] < 10 && lutFull[9] < 10 && lutFull[10] < 10, "Inverting GPU 3D LUT should map white to black")
+
+        // GPU Before/After split at 0.5: x=0 (left) shows green Before, x=2 (right) shows white After
+        let split = try render(mode: 0.0, lutIntensity: 0.0, beforeSplit: 0.5)
+        #expect(split[0] == 0 && split[1] == 200 && split[2] == 0, "Left of Before/After split should sample beforeTex")
+        #expect(split[8] == 255 && split[9] == 255 && split[10] == 255, "Right of Before/After split should sample baseTex")
     }
 
     @Test("SliderTypedValueParser maps small numbers, thousands commas, and decimal commas accurately")
@@ -539,6 +596,17 @@ struct PerformancePipelineTests {
         #expect(abs(SliderTypedValueParser.mapTypedControl(-1, controlValue: 0.06, controlText: "+6", min: -1, max: 1) - (-0.01)) < 1e-5)
         #expect(abs(SliderTypedValueParser.mapTypedControl(1, controlValue: 0, controlText: "0.00", min: -4, max: 4) - 1.0) < 1e-5)
         #expect(abs(SliderTypedValueParser.mapTypedControl(-1.5, controlValue: 0.5, controlText: "+0.50", min: -4, max: 4) - (-1.5)) < 1e-5)
+    }
+
+    @Test("PrecisionSliderMath magnetic neutral detent snaps near center and bypasses on Shift fine mode")
+    func precisionSliderMagneticDetent() {
+        #expect(PrecisionSliderMath.applyMagneticDetent(position: 0.515, defaultPosition: 0.5, bypass: false) == 0.5)
+        #expect(PrecisionSliderMath.applyMagneticDetent(position: 0.485, defaultPosition: 0.5, bypass: false) == 0.5)
+        #expect(PrecisionSliderMath.applyMagneticDetent(position: 0.55, defaultPosition: 0.5, bypass: false) == 0.55)
+        // Shift fine mode bypasses detent completely
+        #expect(PrecisionSliderMath.applyMagneticDetent(position: 0.51, defaultPosition: 0.5, bypass: true) == 0.51)
+        // Edge defaults (0 or 1) never trigger detent
+        #expect(PrecisionSliderMath.applyMagneticDetent(position: 0.01, defaultPosition: 0.0, bypass: false) == 0.01)
     }
 
     private final class NoOpSink: FrameSink, @unchecked Sendable {
@@ -621,7 +689,8 @@ struct PerformancePipelineTests {
             path: srcURL.path,
             recipePath: recipeURL.path,
             targetPath: directTiffURL.path,
-            quality: 95
+            quality: 95,
+            sdrRenditionMode: 0
         )
 
         // 3. In-memory `View::Full` renders (both Snapshot and Direct)
@@ -734,7 +803,8 @@ struct PerformancePipelineTests {
                                 path: src.path,
                                 recipePath: nil,
                                 targetPath: dst.path,
-                                quality: 90
+                                quality: 90,
+                                sdrRenditionMode: 0
                             )
                             return FileManager.default.fileExists(atPath: dst.path)
                         } else {

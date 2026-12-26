@@ -180,6 +180,30 @@ struct EditsPanelView: View {
                 controlRow("sharpening_radius")
                 controlRow("sharpening_detail")
                 controlRow("sharpening_masking")
+
+                Divider().opacity(0.2)
+
+                let upscalePack = model.modelPack(id: "upscale")
+                let upscaleInstalled = upscalePack?.installed ?? false
+                Toggle("AI Upscale (2×)", isOn: Binding(
+                    get: { model.isAIUpscale },
+                    set: { model.setAIUpscale($0) }
+                ))
+                .controlSize(.small)
+                .font(.system(size: 11, weight: .medium))
+                .disabled(!upscaleInstalled || model.isHDR)
+
+                if let pack = upscalePack, !pack.installed {
+                    ModelDownloadInlineCard(pack: pack) {
+                        model.downloadModelPack(id: "upscale")
+                    }
+                } else {
+                    Text(model.isHDR
+                         ? "Not available for HDR edits."
+                         : "Non-destructive 2× SPAN upscaling (mutually exclusive with AI Denoise).")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
             }
 
             // 10. Noise Reduction
@@ -341,6 +365,19 @@ struct EditsPanelView: View {
                             .controlSize(.small)
                         }
                         Spacer()
+                        Menu {
+                            Button("Export 17³ (Fast)…") { model.exportCubeLUTPanel(gridSize: 17) }
+                            Button("Export 33³ (Standard)…") { model.exportCubeLUTPanel(gridSize: 33) }
+                            Button("Export 65³ (High Precision)…") { model.exportCubeLUTPanel(gridSize: 65) }
+                        } label: {
+                            Label("Export", systemImage: "square.and.arrow.up")
+                                .font(.system(size: 11, weight: .medium))
+                        } primaryAction: {
+                            model.exportCubeLUTPanel(gridSize: 33)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("Export current Develop grade as a .cube 3D LUT")
                     }
 
                     if let lut = model.activeCubeLUT {

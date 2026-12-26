@@ -2,6 +2,16 @@
 
 All notable changes to **DuckDevelop** are documented in this file.
 
+## [0.4.0] — 2026-12-26
+
+- **RAWmakase v0.15.0 Engine Upgrade** — bumped `vendor/rawmakase` to official upstream `v0.15.0` (`b77a5e37b`), bringing automatic hot-pixel correction, Camera Raw rendering parity, persistent profile/decoded-preview caches, panorama DNG distortion fixes, Panasonic DC-S5D support, and signed WASM extension verification.
+- **Non-Destructive 2× AI Upscale (`spanx2_ch48`)** — added `Detail › AI Upscale (2×)` toggle with on-demand 2 MB model download, automatic mutual exclusion with AI Denoise and HDR mode, full panel bypass/reset support, shared `AiUpscale` export service, and consistent execution across direct, HEIF, FX post-pass, batch, and DuckSort exports.
+- **Per-Mask Color Grading & Point Tone Curves** — added collapsible **Tone Curve** and 4-way **Color Grading** (Shadows, Midtones, Highlights, Global + Blending/Balance, SDR-only notice in HDR) inside `MaskingPanelView`, with unified single-edit mask reset.
+- **Camera Raw HDR-to-SDR Rendition** — added `Off / Camera Raw` HDR-to-SDR tone-mapping option in `ExportOptionsSheet` (when HDR is active) and Settings → Export, wired consistently through direct, HEIF, FX post-pass, batch, and DuckSort exports with user-visible fallback notices.
+- **Export Active Grade as `.cube` 3D LUT** — added **3D LUT › Export** (`17³`, `33³`, `65³`) using real as-shot RAW camera metadata so exported `.cube` files match the exact Develop look with zero white-balance cast.
+- **Magnetic Neutral Slider Detents** — added subtle magnetic snapping to default/neutral positions on `PrecisionSliderTrack` (bypassed smoothly while holding `Shift`).
+- **Viewing, Masking & Export Performance Sweep** — moved `.cube` 3D LUT sampling and Before/After split compositing directly into `MetalCanvasShader` (zero `@MainActor` `CIContext` roundtrip), switched RAW-only filmstrip thumbnails to embedded JPEG previews first (50–100× faster) with batched commits, isolated `MetalCanvasLayerView` / `StatusToastHostView`, moved `ScopeData.compute` off the Rust render thread, added rotating 2-texture-per-resolution `baseTexturePool`, upgraded Rust mask refinement to exact O(N) parallel monotonic-deque morphology + edge-cropped parallel guided filter + `Arc`-cached 4096px guide frame, parallelized `warp_mask_preview` & `build_depth_range_mask` with 640px cached preview depth and direct 256×256 SAM live warp, switched `HairEdgeGuidedRefiner.boxFilter` to hardware-transposed `vDSP_mtrans`, added actor-cached Core ML LaMa + in-place `cropBox` repair patching + parallel bbox Clone Stamp, and added strip-buffered parallel tiled ONNX accumulation (>10–20× lower SuperRes RAM) with a bounded per-model session pool and single-parse `recipe_export_flags`.
+
 ## [0.3.0] — 2026-12-25
 
 - **Redesigned Darkroom UI & Connected Inspector Dock (PR #3)** — unified the window chrome onto a continuous color-neutral darkroom surface (`#18181A`, transparent titlebar, `.fullSizeContentView`), moved the 6 Inspector tabs (`Edits`, `Crop`, `Masks`, `Depth`, `Repair`, `History`) into a floating rounded Inspector dock, and unified all floating canvas tool banners onto `CanvasToolHUD` with native AppKit cursor tracking.

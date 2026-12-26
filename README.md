@@ -200,7 +200,7 @@ Verified working versions:
 | Component | Verified Version | Notes |
 | --- | --- | --- |
 | **DuckDevelop** | `0.3.0` | Reads & writes native RAWmakase `Recipe` JSON + `.duckdevelop-fx` |
-| **RAWmakase** | `0.14.0` (commit `f3baa37fb`) | Base `schema: 11` (newest supported: `19`) |
+| **RAWmakase** | `0.15.0` (tag `v0.15.0` / `b77a5e37b`) | Base `schema: 11` (newest supported: `19+`) |
 | **DuckSort** | `2.1.3` | Companion culling, XMP tagging, live IPC & routed headless export |
 
 Run `swift test` after any RAWmakase submodule update to verify `RawmakaseRecipeCompatibilityTests` still passes and the saved recipe envelope hasn't changed.

@@ -32,14 +32,27 @@ struct MaskOverlayBuffer: @unchecked Sendable {
     let revision: UInt64
 }
 
+struct MetalCubeLUTConfig: @unchecked Sendable {
+    let id: String
+    let dimension: Int
+    let domainMin: SIMD3<Float>
+    let domainMax: SIMD3<Float>
+    let rgbaData: Data
+    let intensity: Float
+}
+
 private struct CanvasUniforms {
-    var imageRect: SIMD4<Float>    // (minX, minY, width, height) in viewport points
-    var regionRect: SIMD4<Float>   // (minX, minY, width, height) in normalized [0, 1] photo UV
-    var viewportSize: SIMD2<Float> // (width, height) in points
-    var hasRegion: Float           // 1.0 if regionTexture is active, else 0.0
-    var maskStyle: Float = 0       // 0 = none, 1 = ruby, 2 = green, 3 = white, 4 = bw
-    var clippingMode: Float = 0    // 0 = off, 1 = shadows, 2 = highlights, 3 = both
+    var imageRect: SIMD4<Float>         // (minX, minY, width, height) in viewport points
+    var regionRect: SIMD4<Float>        // (minX, minY, width, height) in normalized [0, 1] photo UV
+    var lutDomainMin: SIMD4<Float>      // xyz = domainMin, w = lutIntensity
+    var lutDomainInvRange: SIMD4<Float> // xyz = 1 / (domainMax - domainMin), w = lutDimension
+    var viewportSize: SIMD2<Float>      // (width, height) in points
+    var hasRegion: Float                // 1.0 if regionTexture is active, else 0.0
+    var maskStyle: Float = 0            // 0 = none, 1 = ruby, 2 = green, 3 = white, 4 = bw
+    var clippingMode: Float = 0         // 0 = off, 1 = shadows, 2 = highlights, 3 = both
+    var beforeSplit: Float = -1         // < 0 = off, [0..1] = split X in photoUV
     var _pad0: Float = 0
+    var _pad1: Float = 0
 }
 
 struct MetalPreviewView: NSViewRepresentable {
@@ -51,6 +64,9 @@ struct MetalPreviewView: NSViewRepresentable {
     let nearestNeighbor: Bool
     var maskOverlay: MaskOverlayBuffer? = nil
     var clippingMode: Int32 = 0
+    var lutConfig: MetalCubeLUTConfig? = nil
+    var beforeBuffer: PreviewPixelBuffer? = nil
+    var beforeSplit: Float? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -147,6 +163,46 @@ struct MetalPreviewView: NSViewRepresentable {
             needsDraw = true
         }
 
+        if let lut = lutConfig, lut.intensity > 0.001, lut.dimension >= 2 {
+            if coord.lastLutID != lut.id {
+                if coord.uploadLUT(lut) {
+                    coord.lastLutID = lut.id
+                } else {
+                    coord.lastLutID = ""
+                }
+                needsDraw = true
+            }
+            if abs(coord.lutIntensity - lut.intensity) > 1e-4 {
+                coord.lutIntensity = lut.intensity
+                needsDraw = true
+            }
+            if coord.lutDomainMin != lut.domainMin || coord.lutDomainMax != lut.domainMax || coord.lutDimension != lut.dimension {
+                coord.lutDomainMin = lut.domainMin
+                coord.lutDomainMax = lut.domainMax
+                coord.lutDimension = lut.dimension
+                needsDraw = true
+            }
+        } else if coord.lutIntensity > 0 {
+            coord.lutIntensity = 0
+            needsDraw = true
+        }
+
+        if let split = beforeSplit, let beforeBuf = beforeBuffer {
+            if coord.lastBeforeRevision != beforeBuf.revision {
+                coord.uploadBefore(buffer: beforeBuf)
+                coord.lastBeforeRevision = beforeBuf.revision
+                needsDraw = true
+            }
+            if abs(coord.beforeSplit - split) > 1e-5 {
+                coord.beforeSplit = split
+                needsDraw = true
+                geometryChanged = true
+            }
+        } else if coord.beforeSplit >= 0 {
+            coord.beforeSplit = -1
+            needsDraw = true
+        }
+
         // Ensure drawableSize matches viewportSize before drawing so the very first frame
         // is never rendered at a tiny/stale size in the corner.
         let scale = nsView.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
@@ -182,6 +238,8 @@ struct MetalPreviewView: NSViewRepresentable {
         private var baseTexture: MTLTexture?
         private var baseTexWidth = 0
         private var baseTexHeight = 0
+        // 2-slot texture pool so toggling 1280px draft <-> 2048px full never reallocates MTLTexture
+        private var baseTexturePool: [(w: Int, h: Int, tex: MTLTexture)] = []
 
         private var regionTexture: MTLTexture?
         private var regionTexWidth = 0
@@ -191,9 +249,23 @@ struct MetalPreviewView: NSViewRepresentable {
         private var maskTexWidth = 0
         private var maskTexHeight = 0
 
+        private var beforeTexture: MTLTexture?
+        private var beforeTexWidth = 0
+        private var beforeTexHeight = 0
+
+        private var lutTexture: MTLTexture?
+        private var dummyLutTexture: MTLTexture?
+
         var lastBaseRevision: UInt64 = .max
         var lastRegionRevision: UInt64 = .max
         var lastMaskRevision: UInt64 = .max
+        var lastBeforeRevision: UInt64 = .max
+        var lastLutID: String = ""
+        var lutIntensity: Float = 0
+        var lutDimension: Int = 2
+        var lutDomainMin: SIMD3<Float> = .zero
+        var lutDomainMax: SIMD3<Float> = SIMD3<Float>(1, 1, 1)
+        var beforeSplit: Float = -1
         var maskStyleCode: Int32 = 0
         var clippingModeCode: Int32 = 0
         var syncWithTransaction = true
@@ -207,6 +279,7 @@ struct MetalPreviewView: NSViewRepresentable {
             let pipeline: MTLRenderPipelineState
             let linearSampler: MTLSamplerState
             let nearestSampler: MTLSamplerState
+            let dummyLutTexture: MTLTexture
         }
         nonisolated(unsafe) private static var resourceCache: [UInt64: CachedResources] = [:]
 
@@ -225,6 +298,7 @@ struct MetalPreviewView: NSViewRepresentable {
                 self.pipeline = cached.pipeline
                 self.linearSampler = cached.linearSampler
                 self.nearestSampler = cached.nearestSampler
+                self.dummyLutTexture = cached.dummyLutTexture
                 return
             }
             let source = MetalCanvasShader.source
@@ -243,6 +317,7 @@ struct MetalPreviewView: NSViewRepresentable {
             lin.magFilter = .linear
             lin.sAddressMode = .clampToEdge
             lin.tAddressMode = .clampToEdge
+            lin.rAddressMode = .clampToEdge
             linearSampler = device.makeSamplerState(descriptor: lin)
 
             let near = MTLSamplerDescriptor()
@@ -252,11 +327,21 @@ struct MetalPreviewView: NSViewRepresentable {
             near.tAddressMode = .clampToEdge
             nearestSampler = device.makeSamplerState(descriptor: near)
 
-            if let pipeline, let linearSampler, let nearestSampler {
+            let lutDesc = MTLTextureDescriptor()
+            lutDesc.textureType = .type3D
+            lutDesc.pixelFormat = .rgba32Float
+            lutDesc.width = 1
+            lutDesc.height = 1
+            lutDesc.depth = 1
+            lutDesc.usage = [.shaderRead]
+            dummyLutTexture = device.makeTexture(descriptor: lutDesc)
+
+            if let pipeline, let linearSampler, let nearestSampler, let dummyLutTexture {
                 Self.resourceCache[device.registryID] = CachedResources(
                     pipeline: pipeline,
                     linearSampler: linearSampler,
-                    nearestSampler: nearestSampler
+                    nearestSampler: nearestSampler,
+                    dummyLutTexture: dummyLutTexture
                 )
             }
         }
@@ -293,7 +378,79 @@ struct MetalPreviewView: NSViewRepresentable {
         }
 
         func uploadBase(buffer: PreviewPixelBuffer) {
-            upload(buffer: buffer, into: &baseTexture, width: &baseTexWidth, height: &baseTexHeight)
+            guard let device, buffer.width > 0, buffer.height > 0,
+                  buffer.rgba.count >= buffer.width * buffer.height * 4 else { return }
+            // Keep 2 rotating textures per resolution so consecutive async slider frames never
+            // overwrite a texture the GPU may still be sampling from the previous command buffer.
+            let matchingIndices = baseTexturePool.indices.filter {
+                baseTexturePool[$0].w == buffer.width && baseTexturePool[$0].h == buffer.height
+            }
+            let tex: MTLTexture
+            if matchingIndices.count >= 2, let lruIdx = matchingIndices.first {
+                let entry = baseTexturePool.remove(at: lruIdx)
+                baseTexturePool.append(entry)
+                tex = entry.tex
+            } else {
+                let desc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rgba8Unorm,
+                    width: buffer.width,
+                    height: buffer.height,
+                    mipmapped: false
+                )
+                desc.usage = [.shaderRead]
+                guard let newTex = device.makeTexture(descriptor: desc) else { return }
+                if baseTexturePool.count >= 4 {
+                    baseTexturePool.removeFirst()
+                }
+                baseTexturePool.append((buffer.width, buffer.height, newTex))
+                tex = newTex
+            }
+            baseTexture = tex
+            baseTexWidth = buffer.width
+            baseTexHeight = buffer.height
+            let region = MTLRegionMake2D(0, 0, buffer.width, buffer.height)
+            buffer.rgba.withUnsafeBytes { raw in
+                guard let ptr = raw.baseAddress else { return }
+                tex.replace(region: region, mipmapLevel: 0, withBytes: ptr, bytesPerRow: buffer.width * 4)
+            }
+        }
+
+        func uploadBefore(buffer: PreviewPixelBuffer) {
+            upload(buffer: buffer, into: &beforeTexture, width: &beforeTexWidth, height: &beforeTexHeight)
+        }
+
+        @discardableResult
+        func uploadLUT(_ lut: MetalCubeLUTConfig) -> Bool {
+            guard let device else {
+                lutTexture = nil
+                return false
+            }
+            let dim = lut.dimension
+            let expectedBytes = dim * dim * dim * 4 * MemoryLayout<Float>.stride
+            guard dim >= 2, lut.rgbaData.count >= expectedBytes else {
+                lutTexture = nil
+                return false
+            }
+            let desc = MTLTextureDescriptor()
+            desc.textureType = .type3D
+            desc.pixelFormat = .rgba32Float
+            desc.width = dim
+            desc.height = dim
+            desc.depth = dim
+            desc.usage = [.shaderRead]
+            guard let tex = device.makeTexture(descriptor: desc) else {
+                lutTexture = nil
+                return false
+            }
+            let region = MTLRegionMake3D(0, 0, 0, dim, dim, dim)
+            let bytesPerRow = dim * 4 * MemoryLayout<Float>.stride
+            let bytesPerImage = bytesPerRow * dim
+            lut.rgbaData.withUnsafeBytes { raw in
+                guard let ptr = raw.baseAddress else { return }
+                tex.replace(region: region, mipmapLevel: 0, slice: 0, withBytes: ptr, bytesPerRow: bytesPerRow, bytesPerImage: bytesPerImage)
+            }
+            lutTexture = tex
+            return true
         }
 
         func uploadRegion(buffer: PreviewPixelBuffer) {
@@ -367,6 +524,13 @@ struct MetalPreviewView: NSViewRepresentable {
             let effectiveViewport = (viewportSize.width > 0 && viewportSize.height > 0) ? viewportSize : view.bounds.size
             let useRegion = hasRegion && regionTexture != nil
             let useMask = maskStyleCode > 0 && maskTexture != nil
+            let useLut = lutIntensity > 0.001 && lutTexture != nil
+            let useBefore = beforeSplit >= 0 && beforeTexture != nil
+            let invRange = SIMD3<Float>(
+                1.0 / max(1e-5, lutDomainMax.x - lutDomainMin.x),
+                1.0 / max(1e-5, lutDomainMax.y - lutDomainMin.y),
+                1.0 / max(1e-5, lutDomainMax.z - lutDomainMin.z)
+            )
             var uniforms = CanvasUniforms(
                 imageRect: SIMD4<Float>(
                     Float(imageRect.minX),
@@ -380,13 +544,16 @@ struct MetalPreviewView: NSViewRepresentable {
                     Float(regionNormRect.width),
                     Float(regionNormRect.height)
                 ),
+                lutDomainMin: SIMD4<Float>(lutDomainMin.x, lutDomainMin.y, lutDomainMin.z, useLut ? lutIntensity : 0.0),
+                lutDomainInvRange: SIMD4<Float>(invRange.x, invRange.y, invRange.z, Float(lutDimension)),
                 viewportSize: SIMD2<Float>(
                     Float(max(1, effectiveViewport.width)),
                     Float(max(1, effectiveViewport.height))
                 ),
                 hasRegion: useRegion ? 1.0 : 0.0,
                 maskStyle: useMask ? Float(maskStyleCode) : 0.0,
-                clippingMode: Float(clippingModeCode)
+                clippingMode: Float(clippingModeCode),
+                beforeSplit: useBefore ? beforeSplit : -1.0
             )
 
             enc.setRenderPipelineState(pipeline)
@@ -394,6 +561,8 @@ struct MetalPreviewView: NSViewRepresentable {
             enc.setFragmentTexture(baseTex, index: 0)
             enc.setFragmentTexture(useRegion ? regionTexture : baseTex, index: 1)
             enc.setFragmentTexture(useMask ? maskTexture : baseTex, index: 2)
+            enc.setFragmentTexture(useBefore ? beforeTexture : baseTex, index: 3)
+            enc.setFragmentTexture(useLut ? lutTexture : dummyLutTexture, index: 4)
             enc.setFragmentSamplerState(nearestNeighbor ? nearestSampler : linearSampler, index: 0)
             enc.setFragmentSamplerState(linearSampler, index: 1)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)

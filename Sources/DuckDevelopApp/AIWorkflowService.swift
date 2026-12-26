@@ -1050,24 +1050,62 @@ enum RepairService {
         let offY = Int(((sourceNormalized.y - firstPt.y) * CGFloat(h)).rounded())
         let clampedOpacity = Float(min(1.0, max(0.0, opacity)))
 
-        for py in 0..<h {
-            let sy = py + offY
-            guard sy >= 0, sy < h else { continue }
-            let mRow = py * w
-            let dRow = py * bytesPerRow
-            let sRow = sy * bytesPerRow
-            for px in 0..<w {
-                let m = maskBytes[mRow + px]
-                if m == 0 { continue }
-                let sx = px + offX
-                guard sx >= 0, sx < w else { continue }
-                let alpha = (Float(m) / 255.0) * clampedOpacity
-                let inv = 1.0 - alpha
-                let di = dRow + px * 4
-                let si = sRow + sx * 4
-                dst[di]     = UInt8(min(255, max(0, Int((Float(src[di]) * inv + Float(src[si]) * alpha).rounded()))))
-                dst[di + 1] = UInt8(min(255, max(0, Int((Float(src[di + 1]) * inv + Float(src[si + 1]) * alpha).rounded()))))
-                dst[di + 2] = UInt8(min(255, max(0, Int((Float(src[di + 2]) * inv + Float(src[si + 2]) * alpha).rounded()))))
+        // Restrict Clone Stamp scan to the padded stroke bounding box and parallelize rows across cores.
+        var maxR = CGFloat(defaultRadius)
+        var minPX = w
+        var maxPX = 0
+        var minPY = h
+        var maxPY = 0
+        for s in strokes {
+            let sr = s.radiusFraction > 0 ? max(2.0, s.radiusFraction * minDim) : CGFloat(defaultRadius)
+            if sr > maxR { maxR = sr }
+            for pt in s.points {
+                let px = Int((pt.x * CGFloat(w)).rounded())
+                let py = Int((pt.y * CGFloat(h)).rounded())
+                if px < minPX { minPX = px }
+                if px > maxPX { maxPX = px }
+                if py < minPY { minPY = py }
+                if py > maxPY { maxPY = py }
+            }
+        }
+        let padPx = Int(ceil(Double(maxR) + blurSigma * 3.0 + 4.0))
+        let yStart = max(0, minPY - padPx)
+        let yEnd = min(h, maxPY + padPx + 1)
+        let xStart = max(0, minPX - padPx)
+        let xEnd = min(w, maxPX + padPx + 1)
+
+        if yStart < yEnd && xStart < xEnd {
+            let rowCount = yEnd - yStart
+            src.withUnsafeBufferPointer { sBuf in
+                maskBytes.withUnsafeBufferPointer { mBuf in
+                    dst.withUnsafeMutableBufferPointer { dBuf in
+                        guard let sPtr = sBuf.baseAddress, let mPtr = mBuf.baseAddress, let dPtr = dBuf.baseAddress else { return }
+                        nonisolated(unsafe) let sSafe = sPtr
+                        nonisolated(unsafe) let mSafe = mPtr
+                        nonisolated(unsafe) let dSafe = dPtr
+                        DispatchQueue.concurrentPerform(iterations: rowCount) { dy in
+                            let py = yStart + dy
+                            let sy = py + offY
+                            guard sy >= 0, sy < h else { return }
+                            let mRow = py * w
+                            let dRow = py * bytesPerRow
+                            let sRow = sy * bytesPerRow
+                            for px in xStart..<xEnd {
+                                let m = mSafe[mRow + px]
+                                if m == 0 { continue }
+                                let sx = px + offX
+                                guard sx >= 0, sx < w else { continue }
+                                let alpha = (Float(m) / 255.0) * clampedOpacity
+                                let inv = 1.0 - alpha
+                                let di = dRow + px * 4
+                                let si = sRow + sx * 4
+                                dSafe[di]     = UInt8(min(255, max(0, Int((Float(sSafe[di]) * inv + Float(sSafe[si]) * alpha).rounded()))))
+                                dSafe[di + 1] = UInt8(min(255, max(0, Int((Float(sSafe[di + 1]) * inv + Float(sSafe[si + 1]) * alpha).rounded()))))
+                                dSafe[di + 2] = UInt8(min(255, max(0, Int((Float(sSafe[di + 2]) * inv + Float(sSafe[si + 2]) * alpha).rounded()))))
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1194,31 +1232,99 @@ enum RepairService {
         }
 
         let compiledURL = try await AIModelManager.ensureCompiled(.lamaRepair)
+        let (mW, mH) = try await CoreMLLaMaCache.shared.inputSize(at: compiledURL)
 
-        return try await Task.detached(priority: .userInitiated) {
-            let config = MLModelConfiguration()
-            config.computeUnits = .all
-            let model = try MLModel(contentsOf: compiledURL, configuration: config)
+        let w = image.width
+        let h = image.height
+        let radius = max(2, Int((radiusFraction * CGFloat(min(w, h))).rounded()))
+        let xs = allPoints.map { Int($0.x * CGFloat(w)) }
+        let ys = allPoints.map { Int($0.y * CGFloat(h)) }
+        let box = DevelopMath.repairCropBox(
+            maskMinX: (xs.min() ?? 0) - radius,
+            maskMinY: (ys.min() ?? 0) - radius,
+            maskMaxX: (xs.max() ?? 0) + radius,
+            maskMaxY: (ys.max() ?? 0) + radius,
+            imageWidth: w, imageHeight: h,
+            targetSize: mW, padding: max(96, mW / 6)
+        )
+        let cropRect = CGRect(x: box.x, y: box.y, width: box.width, height: box.height)
+        guard let cropped = image.cropping(to: cropRect),
+              let healedPatch = try await CoreMLLaMaCache.shared.inpaint(
+                at: compiledURL,
+                cropped: cropped,
+                strokes: strokes,
+                cropBox: box,
+                imageWidth: w,
+                imageHeight: h,
+                radius: radius,
+                modelWidth: mW,
+                modelHeight: mH
+              ) else {
+            return image
+        }
 
-            let inputs = model.modelDescription.inputDescriptionsByName
-            let imageInput = inputs.first(where: { $0.key.lowercased().contains("image") }) ?? inputs.first
-            let maskInput = inputs.first(where: { $0.key.lowercased().contains("mask") })
-            guard let imgKey = imageInput?.key,
-                  let maskKey = maskInput?.key,
-                  let outKey = model.modelDescription.outputDescriptionsByName.keys.first else {
-                throw NSError(domain: "RepairService", code: -1, userInfo: [
-                    NSLocalizedDescriptionKey: "Unexpected LaMa Core ML model signature."
-                ])
-            }
+        return compositeMaskedPatch(
+            original: image,
+            patch: healedPatch,
+            cropBox: box,
+            strokes: strokes,
+            radius: radius
+        )
+    }
 
-            let mW = imageInput?.value.imageConstraint?.pixelsWide ?? 800
-            let mH = imageInput?.value.imageConstraint?.pixelsHigh ?? 800
-            let w = image.width
-            let h = image.height
-            let radius = max(2, Int((radiusFraction * CGFloat(min(w, h))).rounded()))
-            let xs = allPoints.map { Int($0.x * CGFloat(w)) }
-            let ys = allPoints.map { Int($0.y * CGFloat(h)) }
-            let box = DevelopMath.repairCropBox(
+    /// In-place full-resolution RGBA AI object removal: crops ONLY the small `cropBox` region
+    /// out of `rgba`, runs Big-LaMa / cached Core ML LaMa, feathers the patch, and copies
+    /// strictly the healed `cropBox` rows back into `rgba` (eliminates 180 MB `CGContext`
+    /// full-image redraws per op on 45 MP exports!).
+    static func applyLaMaInPlace(
+        rgba: inout Data,
+        width w: Int,
+        height h: Int,
+        strokes: [RepairStroke],
+        radiusFraction: CGFloat
+    ) async throws {
+        let allPoints = strokes.filter { !$0.erase }.flatMap(\.points)
+        guard !allPoints.isEmpty, w > 0, h > 0, rgba.count >= w * h * 4 else { return }
+
+        let radius = max(2, Int((radiusFraction * CGFloat(min(w, h))).rounded()))
+        let xs = allPoints.map { Int($0.x * CGFloat(w)) }
+        let ys = allPoints.map { Int($0.y * CGFloat(h)) }
+
+        let box: (x: Int, y: Int, width: Int, height: Int)
+        let origCropCG: CGImage
+        let healedPatch: CGImage
+
+        if HairMattingModelAsset.bigLamaCoreAI.isInstalled {
+            let rawSpan = max(
+                ((xs.max() ?? 0) - (xs.min() ?? 0)) + radius * 2,
+                ((ys.max() ?? 0) - (ys.min() ?? 0)) + radius * 2
+            )
+            let use1024 = rawSpan > 480
+            let targetSide = use1024 ? 1024 : 832
+            box = DevelopMath.repairCropBox(
+                maskMinX: (xs.min() ?? 0) - radius,
+                maskMinY: (ys.min() ?? 0) - radius,
+                maskMaxX: (xs.max() ?? 0) + radius,
+                maskMaxY: (ys.max() ?? 0) + radius,
+                imageWidth: w, imageHeight: h,
+                targetSize: targetSide, padding: max(128, targetSide / 5)
+            )
+            guard let crop = makeCroppedCGImage(from: rgba, width: w, height: h, cropBox: box),
+                  let maskCG = makeStrokeMaskCGImage(
+                    strokes: strokes, cropBox: box,
+                    imageWidth: w, imageHeight: h,
+                    radius: radius, outWidth: targetSide, outHeight: targetSide
+                  ) else { return }
+            origCropCG = crop
+            healedPatch = try await SubjectMattingManager.shared.inpaintWithBigLaMa(
+                image: crop,
+                mask: maskCG,
+                prefer1024: use1024
+            )
+        } else {
+            let compiledURL = try await AIModelManager.ensureCompiled(.lamaRepair)
+            let (mW, mH) = try await CoreMLLaMaCache.shared.inputSize(at: compiledURL)
+            box = DevelopMath.repairCropBox(
                 maskMinX: (xs.min() ?? 0) - radius,
                 maskMinY: (ys.min() ?? 0) - radius,
                 maskMaxX: (xs.max() ?? 0) + radius,
@@ -1226,38 +1332,226 @@ enum RepairService {
                 imageWidth: w, imageHeight: h,
                 targetSize: mW, padding: max(96, mW / 6)
             )
+            guard let crop = makeCroppedCGImage(from: rgba, width: w, height: h, cropBox: box),
+                  let patch = try await CoreMLLaMaCache.shared.inpaint(
+                    at: compiledURL,
+                    cropped: crop,
+                    strokes: strokes,
+                    cropBox: box,
+                    imageWidth: w,
+                    imageHeight: h,
+                    radius: radius,
+                    modelWidth: mW,
+                    modelHeight: mH
+                  ) else { return }
+            origCropCG = crop
+            healedPatch = patch
+        }
 
-            let cropRect = CGRect(x: box.x, y: box.y, width: box.width, height: box.height)
-            guard let cropped = image.cropping(to: cropRect),
-                  let imgBuf = makePixelBuffer(from: cropped, width: mW, height: mH),
-                  let maskBuf = makeMaskPixelBuffer(
-                    strokes: strokes, cropBox: box,
-                    imageWidth: w, imageHeight: h,
-                    radius: radius, outWidth: mW, outHeight: mH
-                  ) else {
-                return image
+        guard let blendedCrop = blendMaskedPatchCrop(
+            origCrop: origCropCG,
+            patch: healedPatch,
+            cropBox: box,
+            imageWidth: w,
+            imageHeight: h,
+            strokes: strokes,
+            radius: radius
+        ),
+        let patchRGBA = OnnxImageHelpers.extractRGBA(from: blendedCrop) else { return }
+
+        let bw = box.width
+        let bh = box.height
+        guard patchRGBA.count >= bw * bh * 4 else { return }
+        rgba.withUnsafeMutableBytes { dstRaw in
+            patchRGBA.withUnsafeBytes { srcRaw in
+                guard let dstBase = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let srcBase = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                let copyBytes = bw * 4
+                for row in 0..<bh {
+                    let dy = box.y + row
+                    guard dy >= 0, dy < h else { continue }
+                    let dstOff = (dy * w + box.x) * 4
+                    let srcOff = row * copyBytes
+                    memcpy(dstBase + dstOff, srcBase + srcOff, copyBytes)
+                }
             }
-
-            let provider = try MLDictionaryFeatureProvider(dictionary: [
-                imgKey: MLFeatureValue(pixelBuffer: imgBuf),
-                maskKey: MLFeatureValue(pixelBuffer: maskBuf),
-            ])
-            let output = try model.prediction(from: provider)
-            guard let outBuf = output.featureValue(for: outKey)?.imageBufferValue,
-                  let healedPatch = cgImage(from: outBuf) else {
-                return image
-            }
-
-            // Composite healed patch ONLY inside the feathered brush mask so untouched pixels stay 100% sharp!
-            return compositeMaskedPatch(
-                original: image,
-                patch: healedPatch,
-                cropBox: box,
-                strokes: strokes,
-                radius: radius
-            )
-        }.value
+        }
     }
+}
+
+/// Caches compiled Core ML LaMa `MLModel` in memory across repair operations (avoiding
+/// 187 MB reloads per stroke) with automatic 60-second idle unload.
+private actor CoreMLLaMaCache {
+    static let shared = CoreMLLaMaCache()
+    private var cachedURL: URL?
+    private var cachedModel: MLModel?
+    private var idleTask: Task<Void, Never>?
+
+    private func loadModel(at compiledURL: URL) throws -> MLModel {
+        scheduleIdleUnload()
+        if cachedURL == compiledURL, let m = cachedModel {
+            return m
+        }
+        let config = MLModelConfiguration()
+        config.computeUnits = .all
+        let m = try MLModel(contentsOf: compiledURL, configuration: config)
+        cachedURL = compiledURL
+        cachedModel = m
+        return m
+    }
+
+    func inputSize(at compiledURL: URL) throws -> (Int, Int) {
+        let model = try loadModel(at: compiledURL)
+        let inputs = model.modelDescription.inputDescriptionsByName
+        let imageInput = inputs.first(where: { $0.key.lowercased().contains("image") }) ?? inputs.first
+        let mW = imageInput?.value.imageConstraint?.pixelsWide ?? 800
+        let mH = imageInput?.value.imageConstraint?.pixelsHigh ?? 800
+        return (mW, mH)
+    }
+
+    func inpaint(
+        at compiledURL: URL,
+        cropped: CGImage,
+        strokes: [RepairStroke],
+        cropBox: (x: Int, y: Int, width: Int, height: Int),
+        imageWidth w: Int,
+        imageHeight h: Int,
+        radius: Int,
+        modelWidth mW: Int,
+        modelHeight mH: Int
+    ) throws -> CGImage? {
+        let model = try loadModel(at: compiledURL)
+        let inputs = model.modelDescription.inputDescriptionsByName
+        let imageInput = inputs.first(where: { $0.key.lowercased().contains("image") }) ?? inputs.first
+        let maskInput = inputs.first(where: { $0.key.lowercased().contains("mask") })
+        guard let imgKey = imageInput?.key,
+              let maskKey = maskInput?.key,
+              let outKey = model.modelDescription.outputDescriptionsByName.keys.first else {
+            throw NSError(domain: "RepairService", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "Unexpected LaMa Core ML model signature."
+            ])
+        }
+        guard let imgBuf = makePixelBuffer(from: cropped, width: mW, height: mH),
+              let maskBuf = makeMaskPixelBuffer(
+                strokes: strokes, cropBox: cropBox,
+                imageWidth: w, imageHeight: h,
+                radius: radius, outWidth: mW, outHeight: mH
+              ) else {
+            return nil
+        }
+        let provider = try MLDictionaryFeatureProvider(dictionary: [
+            imgKey: MLFeatureValue(pixelBuffer: imgBuf),
+            maskKey: MLFeatureValue(pixelBuffer: maskBuf),
+        ])
+        let output = try model.prediction(from: provider)
+        guard let outBuf = output.featureValue(for: outKey)?.imageBufferValue else {
+            return nil
+        }
+        return cgImage(from: outBuf)
+    }
+
+    private func scheduleIdleUnload() {
+        idleTask?.cancel()
+        idleTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 60_000_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.unload()
+        }
+    }
+
+    func unload() {
+        cachedModel = nil
+        cachedURL = nil
+    }
+}
+
+private func makeCroppedCGImage(
+    from rgba: Data,
+    width w: Int,
+    height h: Int,
+    cropBox: (x: Int, y: Int, width: Int, height: Int)
+) -> CGImage? {
+    let bw = cropBox.width
+    let bh = cropBox.height
+    guard bw > 0, bh > 0, cropBox.x >= 0, cropBox.y >= 0,
+          cropBox.x + bw <= w, cropBox.y + bh <= h else { return nil }
+    var cropBytes = Data(count: bw * bh * 4)
+    rgba.withUnsafeBytes { srcRaw in
+        cropBytes.withUnsafeMutableBytes { dstRaw in
+            guard let srcBase = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                  let dstBase = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            let rowBytes = bw * 4
+            for row in 0..<bh {
+                let srcOff = ((cropBox.y + row) * w + cropBox.x) * 4
+                memcpy(dstBase + row * rowBytes, srcBase + srcOff, rowBytes)
+            }
+        }
+    }
+    return OnnxImageHelpers.makeCGImage(rgba: cropBytes, width: bw, height: bh)
+}
+
+private func blendMaskedPatchCrop(
+    origCrop: CGImage,
+    patch: CGImage,
+    cropBox: (x: Int, y: Int, width: Int, height: Int),
+    imageWidth w: Int,
+    imageHeight h: Int,
+    strokes: [RepairStroke],
+    radius: Int
+) -> CGImage? {
+    let bw = cropBox.width
+    let bh = cropBox.height
+    guard bw > 0, bh > 0 else { return nil }
+    guard let maskCtx = CGContext(
+        data: nil, width: bw, height: bh,
+        bitsPerComponent: 8, bytesPerRow: bw,
+        space: CGColorSpaceCreateDeviceGray(),
+        bitmapInfo: CGImageAlphaInfo.none.rawValue
+    ) else { return nil }
+    maskCtx.setFillColor(gray: 0, alpha: 1)
+    maskCtx.fill(CGRect(x: 0, y: 0, width: bw, height: bh))
+    let minDim = CGFloat(min(w, h))
+    maskCtx.setLineCap(.round)
+    maskCtx.setLineJoin(.round)
+    for stroke in strokes where !stroke.points.isEmpty {
+        let gray: CGFloat = stroke.erase ? 0.0 : 1.0
+        maskCtx.setStrokeColor(gray: gray, alpha: 1)
+        maskCtx.setFillColor(gray: gray, alpha: 1)
+        let baseR = stroke.radiusFraction > 0 ? max(2.0, stroke.radiusFraction * minDim) : CGFloat(radius)
+        let r = stroke.erase ? baseR : max(2.0, baseR * 1.15)
+        maskCtx.setLineWidth(r * 2)
+        let mapped = stroke.points.map { pt -> CGPoint in
+            CGPoint(
+                x: pt.x * CGFloat(w) - CGFloat(cropBox.x),
+                y: CGFloat(bh) - (pt.y * CGFloat(h) - CGFloat(cropBox.y))
+            )
+        }
+        if mapped.count == 1 {
+            let p = mapped[0]
+            maskCtx.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
+        } else {
+            maskCtx.move(to: mapped[0])
+            for p in mapped.dropFirst() { maskCtx.addLine(to: p) }
+            maskCtx.strokePath()
+        }
+    }
+    guard let rawMask = maskCtx.makeImage() else { return nil }
+    let maskCI = CIImage(cgImage: rawMask)
+        .clampedToExtent()
+        .applyingGaussianBlur(sigma: max(2.0, Double(radius) * 0.25))
+        .cropped(to: CGRect(x: 0, y: 0, width: bw, height: bh))
+    let origCI = CIImage(cgImage: origCrop)
+    let patchCI = CIImage(cgImage: patch)
+        .transformed(by: CGAffineTransform(
+            scaleX: CGFloat(bw) / max(1, CGFloat(patch.width)),
+            y: CGFloat(bh) / max(1, CGFloat(patch.height))
+        ))
+    guard let blend = CIFilter(name: "CIBlendWithMask") else { return nil }
+    blend.setValue(patchCI, forKey: kCIInputImageKey)
+    blend.setValue(origCI, forKey: kCIInputBackgroundImageKey)
+    blend.setValue(maskCI, forKey: kCIInputMaskImageKey)
+    guard let blendedCI = blend.outputImage else { return nil }
+    return sharedGPUCIContext.createCGImage(blendedCI, from: CGRect(x: 0, y: 0, width: bw, height: bh))
 }
 
 // MARK: - CoreVideo PixelBuffer Helpers
