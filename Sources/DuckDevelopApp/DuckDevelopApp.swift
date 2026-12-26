@@ -38,7 +38,7 @@ struct DuckDevelopApp: App {
                 .keyboardShortcut(",", modifiers: .command)
             }
             CommandGroup(replacing: .newItem) {
-                Button("Open Photo…") {
+                Button("Open Photos or Folder…") {
                     model.openPhotoPanel()
                 }
                 .keyboardShortcut("o", modifiers: .command)

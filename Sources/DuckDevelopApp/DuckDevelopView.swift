@@ -1105,7 +1105,7 @@ struct DuckDevelopView: View {
                 Button {
                     model.openPhotoPanel()
                 } label: {
-                    Label("Open Photo…", systemImage: "photo")
+                    Label("Open Photos or Folder…", systemImage: "photo.on.rectangle")
                         .font(.system(size: 13, weight: .semibold))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
