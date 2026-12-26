@@ -1402,10 +1402,7 @@ struct SliderNumericValueView: View {
 
     private func commit() {
         defer { isEditing = false }
-        let cleaned = draftText
-            .replacingOccurrences(of: ",", with: ".")
-            .filter { $0.isNumber || $0 == "-" || $0 == "+" || $0 == "." }
-        if let val = Float(cleaned), val.isFinite {
+        if let val = SliderTypedValueParser.parseFloat(draftText) {
             onCommitNumber(val)
         }
     }
@@ -1415,13 +1412,7 @@ struct SliderNumericValueView: View {
     }
 
     static func numericSeed(from formatted: String, fallback: Float) -> String {
-        let cleaned = formatted
-            .replacingOccurrences(of: ",", with: ".")
-            .filter { $0.isNumber || $0 == "-" || $0 == "." }
-        if Float(cleaned) != nil && !cleaned.isEmpty {
-            return cleaned
-        }
-        return String(format: "%.2f", fallback)
+        SliderTypedValueParser.numericSeed(from: formatted, fallback: fallback)
     }
 }
 
@@ -1518,24 +1509,12 @@ struct FloatSliderRow: View {
                     displayText: formatted,
                     rawNumericSeed: SliderNumericValueView.numericSeed(from: formatted, fallback: shown),
                     onCommitNumber: { typed in
-                        // If formatted display is a 0–100 / 0–200 percentage/integer representation of a -1...1 or 0...2 slider,
-                        // map typed display units back into `range` automatically!
-                        let span = range.upperBound - range.lowerBound
-                        let mappedVal: Float
+                        let clamped: Float
                         if let parseTyped {
-                            mappedVal = parseTyped(typed)
-                        } else if span <= 4.0 && abs(typed) > range.upperBound && (formatted.contains("%") || abs(range.upperBound) <= 2.0) {
-                            if formatted.contains("°") && range.upperBound <= 1.0 {
-                                mappedVal = typed / 360.0
-                            } else {
-                                mappedVal = typed / 100.0
-                            }
-                        } else if formatted.contains("°") && range.upperBound == 1.0 && range.lowerBound == 0.0 {
-                            mappedVal = typed / 360.0
+                            clamped = min(range.upperBound, max(range.lowerBound, parseTyped(typed)))
                         } else {
-                            mappedVal = typed
+                            clamped = SliderTypedValueParser.mapTypedFloatSlider(typed, formatted: formatted, range: range)
                         }
-                        let clamped = min(range.upperBound, max(range.lowerBound, mappedVal))
                         localVal = nil
                         onChange(clamped, false)
                     }

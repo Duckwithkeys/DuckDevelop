@@ -2,8 +2,8 @@
 //  WaveformEngine.swift
 //  DuckDevelop
 //
-//  Fast RGB Histogram + RGB Parade / Luma Waveform computed straight from
-//  RAWmakase's live RGBA frame buffer.
+//  Fast RGB + Luminance Histogram and shadow/highlight clipping fractions
+//  computed straight from RAWmakase's live RGBA frame buffer.
 //
 
 import CoreGraphics
@@ -14,25 +14,15 @@ struct ScopeData: Sendable {
     let greenHist: [Float]
     let blueHist: [Float]
     let lumaHist: [Float]
-    let waveCols: Int         // e.g. 96 columns
-    let waveRows: Int         // e.g. 48 rows
-    let waveR: [Float]        // waveCols * waveRows normalized 0...1
-    let waveG: [Float]
-    let waveB: [Float]
     let shadowClipFraction: Float
     let highlightClipFraction: Float
 
     static func compute(rgba: Data, width: Int, height: Int) -> ScopeData? {
         guard width > 0, height > 0, rgba.count >= width * height * 4 else { return nil }
-        let cols = 96
-        let rows = 48
         var rH = [Float](repeating: 0, count: 128)
         var gH = [Float](repeating: 0, count: 128)
         var bH = [Float](repeating: 0, count: 128)
         var lH = [Float](repeating: 0, count: 128)
-        var wR = [Float](repeating: 0, count: cols * rows)
-        var wG = [Float](repeating: 0, count: cols * rows)
-        var wB = [Float](repeating: 0, count: cols * rows)
 
         let stepX = max(1, width / 256)
         let stepY = max(1, height / 192)
@@ -60,14 +50,6 @@ struct ScopeData: Sendable {
                     gH[g >> 1] += 1
                     bH[b >> 1] += 1
                     lH[l >> 1] += 1
-
-                    let col = min(cols - 1, (x * cols) / width)
-                    let rRow = min(rows - 1, (r * rows) / 256)
-                    let gRow = min(rows - 1, (g * rows) / 256)
-                    let bRow = min(rows - 1, (b * rows) / 256)
-                    wR[rRow * cols + col] += 1
-                    wG[gRow * cols + col] += 1
-                    wB[bRow * cols + col] += 1
                 }
             }
         }
@@ -78,23 +60,12 @@ struct ScopeData: Sendable {
             return arr.map { min($0 / scale, 1.0) }
         }
 
-        func normWave(_ arr: [Float]) -> [Float] {
-            let peak = max(arr.max() ?? 1, 1)
-            let denom = log1p(peak)
-            return arr.map { min(log1p($0) / denom, 1.0) }
-        }
-
         let totalSamples = Float(max(1, sampleCount))
         return ScopeData(
             redHist: normHist(rH),
             greenHist: normHist(gH),
             blueHist: normHist(bH),
             lumaHist: normHist(lH),
-            waveCols: cols,
-            waveRows: rows,
-            waveR: normWave(wR),
-            waveG: normWave(wG),
-            waveB: normWave(wB),
             shadowClipFraction: Float(shadowClipCount) / totalSamples,
             highlightClipFraction: Float(highlightClipCount) / totalSamples
         )

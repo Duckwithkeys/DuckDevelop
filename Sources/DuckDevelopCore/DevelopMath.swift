@@ -327,3 +327,87 @@ public enum CurveTATMath {
         return last.y
     }
 }
+
+public enum SliderTypedValueParser {
+    /// Normalizes a formatted numeric string into a clean parseable number string.
+    /// Strips thousands-grouping commas (e.g. `"5,500 K"` -> `"5500"`) while converting
+    /// European decimal commas (e.g. `"-0,25"` -> `"-0.25"`).
+    public static func cleanNumericString(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowed = String(trimmed.filter { $0.isNumber || $0 == "-" || $0 == "+" || $0 == "." || $0 == "," })
+        guard allowed.contains(",") else { return allowed }
+
+        // If a dot is already present (e.g. "1,234.56") or there are multiple commas ("1,000,000"),
+        // commas are thousands separators.
+        let commaCount = allowed.filter { $0 == "," }.count
+        if allowed.contains(".") || commaCount > 1 {
+            return allowed.replacingOccurrences(of: ",", with: "")
+        }
+
+        // Single comma and no dot: treat as thousands separator when followed by exactly 3 digits
+        // and preceded by 1–3 digits (e.g. "5,500", "12,000"); otherwise treat as decimal comma.
+        if let idx = allowed.firstIndex(of: ",") {
+            let before = allowed[..<idx].filter(\.isNumber)
+            let after = allowed[allowed.index(after: idx)...]
+            if (1...3).contains(before.count) && after.count == 3 && after.allSatisfy(\.isNumber) {
+                return allowed.replacingOccurrences(of: ",", with: "")
+            }
+        }
+        return allowed.replacingOccurrences(of: ",", with: ".")
+    }
+
+    public static func numericSeed(from formatted: String, fallback: Float) -> String {
+        let cleaned = cleanNumericString(formatted)
+        if Float(cleaned) != nil && !cleaned.isEmpty {
+            return cleaned
+        }
+        return String(format: "%.2f", fallback)
+    }
+
+    public static func parseFloat(_ raw: String) -> Float? {
+        let cleaned = cleanNumericString(raw)
+        guard let v = Float(cleaned), v.isFinite else { return nil }
+        return v
+    }
+
+    /// Maps a user-typed display number back into `range` for `FloatSliderRow`.
+    /// Properly handles small typed values (`-1`, `1`, `2`, `0.5`) on 100x-scaled
+    /// percentage/integer sliders (`-1...1`, `0...1`, `0...2`) and 360°-scaled hue sliders.
+    public static func mapTypedFloatSlider(
+        _ typed: Float,
+        formatted: String,
+        range: ClosedRange<Float>
+    ) -> Float {
+        let span = range.upperBound - range.lowerBound
+        let mapped: Float
+        if formatted.contains("°") && range.lowerBound == 0.0 && range.upperBound == 1.0 {
+            mapped = typed / 360.0
+        } else if span <= 4.0 && (formatted.contains("%") || (!formatted.contains(".") && abs(range.upperBound) <= 2.0)) {
+            mapped = typed / 100.0
+        } else {
+            mapped = typed
+        }
+        return min(range.upperBound, max(range.lowerBound, mapped))
+    }
+
+    /// Maps a user-typed display number back into `minVal...maxVal` for engine `ControlSliderRow`.
+    public static func mapTypedControl(
+        _ typed: Float,
+        controlValue: Float,
+        controlText: String,
+        min minVal: Float,
+        max maxVal: Float
+    ) -> Float {
+        let span = maxVal - minVal
+        let isScaled100: Bool = {
+            if abs(controlValue) > 0.005, let displayNum = parseFloat(controlText) {
+                let ratio = abs(displayNum / controlValue)
+                if ratio > 20.0 && ratio < 500.0 { return true }
+                if ratio < 5.0 { return false }
+            }
+            return span <= 2.5 && !controlText.contains(".")
+        }()
+        let mapped = isScaled100 ? (typed / 100.0) : typed
+        return min(maxVal, max(minVal, mapped))
+    }
+}

@@ -81,6 +81,7 @@ struct CopiedDevelopEdits {
     let profileAmount: Float
     let isHDR: Bool
     let isAIDenoise: Bool
+    let wbExplicitlyEdited: Bool
     let controlValues: [String: Float]
     let curvePoints: [CurvePoint]
     let refineCurveSat: Float
@@ -2406,6 +2407,17 @@ final class DuckDevelopModel {
     var disabledPanels: Set<String> = []
     private var panelControlSnapshots: [String: [String: Float]] = [:]
     private var panelExtSnapshots: [String: ExtendedState] = [:]
+    private struct PanelBypassSnapshot {
+        var curvePoints: [CurvePoint]? = nil
+        var pointColors: [PointColorItem]? = nil
+        var lutPath: String? = nil
+        var lutIntensity: Float? = nil
+        var isHDR: Bool? = nil
+        var isAIDenoise: Bool? = nil
+        var jpegDenoiseEnabled: Bool? = nil
+        var jpegDenoiseStrength: Float? = nil
+    }
+    private var panelBypassSnapshots: [String: PanelBypassSnapshot] = [:]
     var cropAspectRatio: CropAspectRatio = .original
     var cropOverlay: CropOverlayType = .ruleOfThirds
     var spotModeIsClone = false
@@ -2921,6 +2933,9 @@ final class DuckDevelopModel {
             if let extSnap = panelExtSnapshots.removeValue(forKey: id) {
                 restoreExtended(forPanel: id, from: extSnap)
             }
+            if let bypassSnap = panelBypassSnapshots.removeValue(forKey: id) {
+                restoreBypassSnapshot(forPanel: id, from: bypassSnap)
+            }
             refreshHistoryAndState(label: "Enable \(id.capitalized)")
         } else {
             guard disabledPanels.insert(id).inserted else { return }
@@ -2930,9 +2945,112 @@ final class DuckDevelopModel {
             }
             if !snap.isEmpty { panelControlSnapshots[id] = snap }
             if let ext = extended { panelExtSnapshots[id] = ext }
-            resetPanelValuesOnly(id)
+            var bypass = PanelBypassSnapshot()
+            switch id {
+            case "tone":
+                bypass.isHDR = isHDR
+            case "curve":
+                bypass.curvePoints = curveState?.points
+            case "mixer":
+                bypass.pointColors = extended?.pointColors
+            case "lut":
+                bypass.lutPath = activeCubeLUTPath
+                bypass.lutIntensity = cubeLUTIntensity
+            case "ai_denoise":
+                bypass.isAIDenoise = isAIDenoise
+                bypass.jpegDenoiseEnabled = jpegDenoiseEnabled
+                bypass.jpegDenoiseStrength = jpegDenoiseStrength
+            default:
+                break
+            }
+            panelBypassSnapshots[id] = bypass
+            if id == "lut" {
+                // Non-destructive bypass: temporarily disable LUT compositing without erasing .duckdevelop-fx
+                activeCubeLUT = nil
+                recompositePreviewFX()
+            } else {
+                resetPanelValuesOnly(id)
+            }
             refreshHistoryAndState(label: "Bypass \(id.capitalized)")
         }
+    }
+
+    private func restoreBypassSnapshot(forPanel id: String, from snap: PanelBypassSnapshot) {
+        guard let editor, let key = currentKey else { return }
+        switch id {
+        case "tone":
+            if let wasHDR = snap.isHDR, wasHDR != isHDR {
+                setHDR(wasHDR)
+            }
+        case "curve":
+            if let pts = snap.curvePoints, pts.count >= 2 {
+                var latest = try? editor.curveReset(key: key)
+                latest = (try? editor.curveMove(key: key, index: 0, x: pts[0].x, y: pts[0].y, held: true)) ?? latest
+                latest = (try? editor.curveMove(key: key, index: 1, x: pts[pts.count - 1].x, y: pts[pts.count - 1].y, held: false)) ?? latest
+                for interior in pts.dropFirst().dropLast() {
+                    if let ins = try? editor.curveInsert(key: key, x: interior.x, y: interior.y) {
+                        latest = ins.curve
+                    }
+                }
+                if let latest { curveState = latest }
+            }
+        case "mixer":
+            if let pcs = snap.pointColors, !pcs.isEmpty {
+                for pc in pcs {
+                    let (r, g, b) = Self.hsvToRGB(h: pc.hue, s: pc.saturation, v: pc.value)
+                    if let extAfterAdd = try? editor.addPointColorRgb(key: key, r: r, g: g, b: b),
+                       let added = extAfterAdd.pointColors.last {
+                        _ = try? editor.updatePointColor(
+                            key: key,
+                            index: added.index,
+                            hueShift: pc.hueShift,
+                            satShift: pc.satShift,
+                            lumShift: pc.lumShift,
+                            range: pc.range,
+                            variance: pc.variance,
+                            held: false
+                        )
+                    }
+                }
+                extended = try? editor.extendedState(key: key)
+            }
+        case "lut":
+            if let path = snap.lutPath, let parsed = try? CubeLUTParser.parse(url: URL(fileURLWithPath: path)) {
+                activeCubeLUT = parsed
+                activeCubeLUTPath = path
+                cubeLUTIntensity = snap.lutIntensity ?? 1.0
+                recompositePreviewFX()
+            }
+        case "ai_denoise":
+            if let wasRawAI = snap.isAIDenoise, wasRawAI != isAIDenoise {
+                setAIDenoise(wasRawAI)
+            }
+            if let str = snap.jpegDenoiseStrength {
+                jpegDenoiseStrength = str
+            }
+            if let wasJpeg = snap.jpegDenoiseEnabled, wasJpeg != jpegDenoiseEnabled {
+                toggleJPEGDenoise(wasJpeg)
+            }
+        default:
+            break
+        }
+    }
+
+    private static func hsvToRGB(h: Float, s: Float, v: Float) -> (Float, Float, Float) {
+        let hh = ((h.truncatingRemainder(dividingBy: 1.0)) + 1.0).truncatingRemainder(dividingBy: 1.0) * 6.0
+        let c = v * s
+        let x = c * (1.0 - abs(hh.truncatingRemainder(dividingBy: 2.0) - 1.0))
+        let m = v - c
+        let (r1, g1, b1): (Float, Float, Float)
+        switch Int(hh) {
+        case 0: (r1, g1, b1) = (c, x, 0)
+        case 1: (r1, g1, b1) = (x, c, 0)
+        case 2: (r1, g1, b1) = (0, c, x)
+        case 3: (r1, g1, b1) = (0, x, c)
+        case 4: (r1, g1, b1) = (x, 0, c)
+        default: (r1, g1, b1) = (c, 0, x)
+        }
+        return (min(1, max(0, r1 + m)), min(1, max(0, g1 + m)), min(1, max(0, b1 + m)))
     }
 
     func resetPanel(_ id: String) {
@@ -2940,6 +3058,7 @@ final class DuckDevelopModel {
         disabledPanels.remove(id)
         panelControlSnapshots.removeValue(forKey: id)
         panelExtSnapshots.removeValue(forKey: id)
+        panelBypassSnapshots.removeValue(forKey: id)
         resetPanelValuesOnly(id)
         refreshHistoryAndState(label: "Reset \(id.capitalized)")
     }
@@ -3336,6 +3455,7 @@ final class DuckDevelopModel {
         disabledPanels = []
         panelControlSnapshots = [:]
         panelExtSnapshots = [:]
+        panelBypassSnapshots = [:]
         activeTab = .edits
         statusBanner = nil
         showExportSheet = false
@@ -3531,6 +3651,7 @@ final class DuckDevelopModel {
             profileAmount: ext.profileAmount,
             isHDR: isHDR,
             isAIDenoise: isAIDenoise,
+            wbExplicitlyEdited: wbExplicitlyEdited,
             controlValues: vals,
             curvePoints: curveState?.points ?? [CurvePoint(x: 0, y: 0), CurvePoint(x: 1, y: 1)],
             refineCurveSat: ext.refineCurveSat,
@@ -3574,6 +3695,7 @@ final class DuckDevelopModel {
         disabledPanels.removeAll()
         panelControlSnapshots.removeAll()
         panelExtSnapshots.removeAll()
+        panelBypassSnapshots.removeAll()
 
         if let prof = copied.profileName, profiles.contains(where: { $0.name == prof }) {
             _ = try? editor.setProfile(key: key, profileName: prof)
@@ -3647,14 +3769,20 @@ final class DuckDevelopModel {
         if let latestCurve {
             curveState = latestCurve
         }
-        wbExplicitlyEdited = true
+        wbExplicitlyEdited = copied.wbExplicitlyEdited
 
         // Apply Post-Stage FX (.cube LUT + JPEG Denoise)
-        if let lutPath = copied.lutPath, let parsed = try? CubeLUTParser.parse(url: URL(fileURLWithPath: lutPath)) {
-            activeCubeLUT = parsed
-            activeCubeLUTPath = lutPath
-            cubeLUTIntensity = copied.lutIntensity
-        } else if copied.lutPath == nil {
+        if let lutPath = copied.lutPath {
+            if let parsed = try? CubeLUTParser.parse(url: URL(fileURLWithPath: lutPath)) {
+                activeCubeLUT = parsed
+                activeCubeLUTPath = lutPath
+                cubeLUTIntensity = copied.lutIntensity
+            } else {
+                activeCubeLUT = nil
+                activeCubeLUTPath = nil
+                cubeLUTIntensity = 1.0
+            }
+        } else {
             activeCubeLUT = nil
             activeCubeLUTPath = nil
             cubeLUTIntensity = 1.0
@@ -3665,6 +3793,7 @@ final class DuckDevelopModel {
 
         refreshHistoryAndState(label: "Paste Adjustments")
         saveRecipe(silent: true)
+        saveFXSidecar()
         statusBanner = "Pasted adjustments from \(copied.sourceName)"
     }
 

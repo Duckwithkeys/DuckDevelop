@@ -415,64 +415,14 @@ struct PerformancePipelineTests {
         #expect(bw[leftIdx] == 0 && bw[rightIdx] == 255)
     }
 
-    @Test("MetalPreviewView clippingMode fragment shader highlights crushed shadows in blue and blown highlights in red")
+    @Test("MetalPreviewView clippingMode fragment shader highlights shadows/highlights across all 4 modes using real MetalCanvasShader")
     func metalClippingWarningShaderRendersShadowAndHighlightWarnings() throws {
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue() else {
             return
         }
 
-        let shaderSource = """
-        #include <metal_stdlib>
-        using namespace metal;
-
-        struct CanvasUniforms {
-            float4 imageRect;
-            float4 regionRect;
-            float2 viewportSize;
-            float  hasRegion;
-            float  maskStyle;
-            float  clippingMode;
-            float  _pad0;
-        };
-
-        struct VSOut {
-            float4 pos [[position]];
-            float2 uv;
-        };
-
-        vertex VSOut duck_vs(uint vid [[vertex_id]]) {
-            float2 positions[4] = { float2(-1, -1), float2(1, -1), float2(-1, 1), float2(1, 1) };
-            float2 uvs[4] = { float2(0, 1), float2(1, 1), float2(0, 0), float2(1, 0) };
-            VSOut out;
-            out.pos = float4(positions[vid], 0.0, 1.0);
-            out.uv = uvs[vid];
-            return out;
-        }
-
-        fragment float4 duck_fs(VSOut in [[stage_in]],
-                                constant CanvasUniforms &u [[buffer(0)]],
-                                texture2d<float> baseTex [[texture(0)]],
-                                sampler samp [[sampler(0)]]) {
-            float2 pt = in.uv * u.viewportSize;
-            float2 photoUV = (pt - u.imageRect.xy) / max(u.imageRect.zw, float2(1.0));
-            float4 baseColor = baseTex.sample(samp, photoUV);
-            if (u.clippingMode > 0.5 && u.maskStyle < 0.5) {
-                float peak = max(baseColor.r, max(baseColor.g, baseColor.b));
-                float trough = min(baseColor.r, min(baseColor.g, baseColor.b));
-                bool showShadows = (u.clippingMode > 0.5 && u.clippingMode < 1.5) || (u.clippingMode > 2.5);
-                bool showHighlights = (u.clippingMode > 1.5);
-                if (showHighlights && peak >= (253.0 / 255.0)) {
-                    baseColor = float4(1.0, 0.12, 0.14, 1.0);
-                } else if (showShadows && peak <= (2.0 / 255.0) && trough <= (1.0 / 255.0)) {
-                    baseColor = float4(0.08, 0.52, 1.0, 1.0);
-                }
-            }
-            return baseColor;
-        }
-        """
-
-        let lib = try device.makeLibrary(source: shaderSource, options: nil)
+        let lib = try device.makeLibrary(source: MetalCanvasShader.source, options: nil)
         let vs = try #require(lib.makeFunction(name: "duck_vs"))
         let fs = try #require(lib.makeFunction(name: "duck_fs"))
         let pipeDesc = MTLRenderPipelineDescriptor()
@@ -531,7 +481,10 @@ struct PerformancePipelineTests {
             enc.setRenderPipelineState(pipeline)
             enc.setFragmentBytes(&u, length: MemoryLayout<ClipUniforms>.stride, index: 0)
             enc.setFragmentTexture(baseTex, index: 0)
+            enc.setFragmentTexture(baseTex, index: 1)
+            enc.setFragmentTexture(baseTex, index: 2)
             enc.setFragmentSamplerState(sampler, index: 0)
+            enc.setFragmentSamplerState(sampler, index: 1)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             enc.endEncoding()
             cmd.commit()
@@ -541,15 +494,51 @@ struct PerformancePipelineTests {
             return readback
         }
 
-        // Mode 3 (both): x=0 becomes blue (B > 220, R < 50), x=1 stays gray (128), x=2 becomes red (R > 220, B < 60)
+        // Mode 0 (off): all pixels match input
+        let off = try render(mode: 0.0)
+        #expect(off[0] == 0 && off[4] == 128 && off[8] == 255)
+
+        // Mode 1 (shadows only): x=0 becomes blue, x=1 gray, x=2 stays white
+        let shadowsOnly = try render(mode: 1.0)
+        #expect(shadowsOnly[2] > 220 && shadowsOnly[0] < 50, "Mode 1 should highlight shadows in blue")
+        #expect(shadowsOnly[4] == 128 && shadowsOnly[5] == 128 && shadowsOnly[6] == 128)
+        #expect(shadowsOnly[8] == 255 && shadowsOnly[9] == 255 && shadowsOnly[10] == 255, "Mode 1 must leave highlights untouched")
+
+        // Mode 2 (highlights only): x=0 stays black, x=1 gray, x=2 becomes red
+        let highlightsOnly = try render(mode: 2.0)
+        #expect(highlightsOnly[0] == 0 && highlightsOnly[1] == 0 && highlightsOnly[2] == 0, "Mode 2 must leave shadows untouched")
+        #expect(highlightsOnly[4] == 128 && highlightsOnly[5] == 128 && highlightsOnly[6] == 128)
+        #expect(highlightsOnly[8] > 220 && highlightsOnly[10] < 60, "Mode 2 should highlight blown whites in red")
+
+        // Mode 3 (both): x=0 becomes blue, x=1 stays gray, x=2 becomes red
         let both = try render(mode: 3.0)
         #expect(both[2] > 220 && both[0] < 50, "Shadow clip pixel should render electric blue")
         #expect(both[4] == 128 && both[5] == 128 && both[6] == 128, "Midtone pixel must stay untouched")
         #expect(both[8] > 220 && both[10] < 60, "Highlight clip pixel should render signal red")
+    }
 
-        // Mode 0 (off): all pixels match input
-        let off = try render(mode: 0.0)
-        #expect(off[0] == 0 && off[4] == 128 && off[8] == 255)
+    @Test("SliderTypedValueParser maps small numbers, thousands commas, and decimal commas accurately")
+    func sliderTypedValueParserHandlesAllRangesAndLocales() {
+        // Thousands separator vs European decimal comma
+        #expect(SliderTypedValueParser.numericSeed(from: "5,500 K", fallback: 5500) == "5500")
+        #expect(SliderTypedValueParser.numericSeed(from: "-0,25 EV", fallback: 0) == "-0.25")
+        #expect(SliderTypedValueParser.parseFloat("12,000") == 12000)
+        #expect(SliderTypedValueParser.parseFloat("+1,5") == 1.5)
+
+        // Small typed values on [-1, 1] normalized percentage/integer sliders (must NOT jump to 100%)
+        #expect(abs(SliderTypedValueParser.mapTypedFloatSlider(1, formatted: "0%", range: -1...1) - 0.01) < 1e-5)
+        #expect(abs(SliderTypedValueParser.mapTypedFloatSlider(-1, formatted: "0", range: -1...1) - (-0.01)) < 1e-5)
+        #expect(abs(SliderTypedValueParser.mapTypedFloatSlider(2, formatted: "100%", range: 0...2) - 0.02) < 1e-5)
+        #expect(abs(SliderTypedValueParser.mapTypedFloatSlider(50, formatted: "100%", range: 0...1) - 0.5) < 1e-5)
+
+        // Hue [0, 1] formatted in degrees
+        #expect(abs(SliderTypedValueParser.mapTypedFloatSlider(180, formatted: "90°", range: 0...1) - 0.5) < 1e-5)
+
+        // Engine ControlSliderRow: Contrast [-1, 1] displayed as integer (-100..+100) vs Exposure [-4, 4] displayed as decimal (+0.00)
+        #expect(abs(SliderTypedValueParser.mapTypedControl(1, controlValue: 0, controlText: "0", min: -1, max: 1) - 0.01) < 1e-5)
+        #expect(abs(SliderTypedValueParser.mapTypedControl(-1, controlValue: 0.06, controlText: "+6", min: -1, max: 1) - (-0.01)) < 1e-5)
+        #expect(abs(SliderTypedValueParser.mapTypedControl(1, controlValue: 0, controlText: "0.00", min: -4, max: 4) - 1.0) < 1e-5)
+        #expect(abs(SliderTypedValueParser.mapTypedControl(-1.5, controlValue: 0.5, controlText: "+0.50", min: -4, max: 4) - (-1.5)) < 1e-5)
     }
 
     private final class NoOpSink: FrameSink, @unchecked Sendable {

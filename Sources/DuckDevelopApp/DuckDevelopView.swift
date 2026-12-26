@@ -411,6 +411,12 @@ struct DuckDevelopView: View {
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            model.isSpacePanning = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            model.isSpacePanning = false
+        }
         .onDisappear {
             model.isSpacePanning = false
             if let monitor = scrollMonitor {
@@ -1989,15 +1995,13 @@ struct ControlSliderRow: View {
                     displayText: control.text,
                     rawNumericSeed: SliderNumericValueView.numericSeed(from: control.text, fallback: control.value),
                     onCommitNumber: { typed in
-                        // Handle normalized [-1, 1] or [0, 1] engine parameters that format as [-100, +100] / [0, 100]
-                        let span = control.max - control.min
-                        let mapped: Float
-                        if span <= 4.0 && abs(typed) > control.max && !control.text.contains(".") {
-                            mapped = typed / 100.0
-                        } else {
-                            mapped = typed
-                        }
-                        let clamped = min(control.max, max(control.min, mapped))
+                        let clamped = SliderTypedValueParser.mapTypedControl(
+                            typed,
+                            controlValue: control.value,
+                            controlText: control.text,
+                            min: control.min,
+                            max: control.max
+                        )
                         dragPos = nil
                         onChange(clamped, false)
                     }

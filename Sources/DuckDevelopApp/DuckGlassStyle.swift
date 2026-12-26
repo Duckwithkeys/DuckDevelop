@@ -31,22 +31,28 @@ enum DuckTheme {
 struct DarkroomWindowConfigurator: NSViewRepresentable {
     var onAttach: ((NSWindow) -> Void)? = nil
 
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         DispatchQueue.main.async {
-            configure(view.window)
+            configureIfNeeded(view.window, coordinator: context.coordinator)
         }
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        guard let win = nsView.window, context.coordinator.configuredWindow !== win else { return }
         DispatchQueue.main.async {
-            configure(nsView.window)
+            configureIfNeeded(win, coordinator: context.coordinator)
         }
     }
 
-    private func configure(_ window: NSWindow?) {
-        guard let window else { return }
+    private func configureIfNeeded(_ window: NSWindow?, coordinator: Coordinator) {
+        guard let window, coordinator.configuredWindow !== window else { return }
+        coordinator.configuredWindow = window
         if !window.titlebarAppearsTransparent {
             window.titlebarAppearsTransparent = true
         }
@@ -70,6 +76,10 @@ struct DarkroomWindowConfigurator: NSViewRepresentable {
         }
         window.backgroundColor = DuckTheme.windowBackgroundNS
         onAttach?(window)
+    }
+
+    final class Coordinator {
+        weak var configuredWindow: NSWindow?
     }
 }
 
