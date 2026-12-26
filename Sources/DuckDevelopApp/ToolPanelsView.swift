@@ -1720,19 +1720,16 @@ struct RepairPanelView: View {
                     }
                 }
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack {
-                        Text("Brush Size").font(.system(size: 11))
-                        Spacer()
-                        let minDim = Double(min(model.photoInfo?.width ?? 1000, model.photoInfo?.height ?? 1000))
-                        let px = max(1, Int((Double(model.repairBrushRadius) * minDim * 2).rounded()))
-                        Text("\(px) px")
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                    Slider(value: $model.repairBrushRadius, in: 0.001...0.10)
-                        .controlSize(.small)
-                }
+                let minDim = Float(min(model.photoInfo?.width ?? 1000, model.photoInfo?.height ?? 1000))
+                FloatSliderRow(
+                    label: "Brush Size",
+                    value: Float(model.repairBrushRadius),
+                    range: 0.001...0.10,
+                    defaultValue: 0.018,
+                    format: { "\(max(1, Int(($0 * minDim * 2).rounded()))) px" },
+                    parseTyped: { px in px / max(1, minDim * 2) },
+                    onChange: { v, _ in model.repairBrushRadius = CGFloat(v) }
+                )
 
                 if model.repairMode == .clone {
                     Button {
@@ -1750,23 +1747,23 @@ struct RepairPanelView: View {
                     .buttonStyle(.plain)
 
                     if showCloneFineTune {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text("Feather").font(.system(size: 11))
-                                Spacer()
-                                Text("\(Int((model.repairFeather * 100).rounded()))%")
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Slider(value: $model.repairFeather, in: 0...1).controlSize(.small)
-                            HStack {
-                                Text("Opacity").font(.system(size: 11))
-                                Spacer()
-                                Text("\(Int((model.repairOpacity * 100).rounded()))%")
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Slider(value: $model.repairOpacity, in: 0.1...1).controlSize(.small)
+                        VStack(alignment: .leading, spacing: 6) {
+                            FloatSliderRow(
+                                label: "Feather",
+                                value: Float(model.repairFeather),
+                                range: 0...1,
+                                defaultValue: 0.55,
+                                format: { "\(Int(($0 * 100).rounded()))%" },
+                                onChange: { v, _ in model.repairFeather = CGFloat(v) }
+                            )
+                            FloatSliderRow(
+                                label: "Opacity",
+                                value: Float(model.repairOpacity),
+                                range: 0.1...1.0,
+                                defaultValue: 1.0,
+                                format: { "\(Int(($0 * 100).rounded()))%" },
+                                onChange: { v, _ in model.repairOpacity = CGFloat(v) }
+                            )
                         }
                     }
                 }
@@ -1802,9 +1799,9 @@ struct RepairPanelView: View {
                     )
                 }
             }
-            .padding(10)
-            .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.07), lineWidth: 1))
+            .padding(11)
+            .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75))
 
             // Card 2: Skin Retouch (Frequency Separation Smooth Brush)
             VStack(alignment: .leading, spacing: 8) {
@@ -1905,14 +1902,14 @@ struct RepairPanelView: View {
                     }
                 }
             }
-            .padding(10)
+            .padding(11)
             .background(
-                model.isSkinRetouchActive ? Color.pink.opacity(0.07) : Color.white.opacity(0.04),
-                in: RoundedRectangle(cornerRadius: 10)
+                model.isSkinRetouchActive ? Color.pink.opacity(0.07) : DuckTheme.cardFill,
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(model.isSkinRetouchActive ? Color.pink.opacity(0.35) : Color.white.opacity(0.06), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(model.isSkinRetouchActive ? Color.pink.opacity(0.35) : DuckTheme.cardStroke, lineWidth: 0.75)
             )
 
             // Card 4: Export Enhancement (Super Resolution + Debanding)
@@ -1924,7 +1921,7 @@ struct RepairPanelView: View {
                             (model.exportSuperRes != .off || model.exportDeband != .off) ? Color.accentColor : .secondary
                         )
                         .frame(width: 24, height: 24)
-                        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
+                        .background(DuckTheme.subtleControlFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Export Enhancement")
                             .font(.system(size: 12, weight: .semibold))
@@ -1933,6 +1930,16 @@ struct RepairPanelView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    Button {
+                        model.exportPhotoPanel()
+                    } label: {
+                        Text("Export…")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(DuckTheme.subtleControlFill, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
@@ -1977,9 +1984,9 @@ struct RepairPanelView: View {
                     .labelsHidden()
                 }
             }
-            .padding(10)
-            .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.06), lineWidth: 1))
+            .padding(11)
+            .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75))
         }
     }
 }
@@ -2132,7 +2139,7 @@ struct OpenSourceLicensesSheet: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Open-Source Licenses")
-                        .font(.system(size: 16, weight: .bold))
+                        .font(.system(size: 15, weight: .semibold))
                     Text("DuckDevelop is built with permissively licensed open-source libraries and AI models.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
@@ -2140,10 +2147,14 @@ struct OpenSourceLicensesSheet: View {
                 Spacer()
                 Button("Done") { dismiss() }
                     .buttonStyle(.borderedProminent)
+                    .tint(DuckTheme.rawBadgeFill)
                     .controlSize(.small)
+                    .keyboardShortcut(.defaultAction)
             }
 
-            Divider()
+            Rectangle()
+                .fill(Color.white.opacity(0.07))
+                .frame(height: 0.75)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
@@ -2155,22 +2166,27 @@ struct OpenSourceLicensesSheet: View {
                                 Spacer()
                                 Text(item.license)
                                     .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                    .padding(.horizontal, 6)
+                                    .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
-                                    .background(.white.opacity(0.08), in: Capsule())
+                                    .background(DuckTheme.subtleControlFill, in: Capsule())
                                     .foregroundStyle(.secondary)
                             }
                             Text(item.role)
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         }
-                        .padding(9)
-                        .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+                        .padding(10)
+                        .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
+                        )
                     }
                 }
             }
         }
         .padding(18)
         .frame(width: 480, height: 460)
+        .background(DuckTheme.inspectorBackground)
     }
 }

@@ -74,13 +74,14 @@ struct DuckDevelopView: View {
                                 }
                             }
 
-                        // Hug-sized Floating Liquid Glass Filmstrip (centered under the photo — zero empty void!)
+                        // Floating Liquid Glass Filmstrip (restored 58×58 RAW/JPEG tile bar centered inside canvas pane)
                         if model.filmstrip.count > 1 {
                             VStack {
                                 Spacer()
                                 if model.showFilmstrip {
-                                    filmstripBar(maxAvailableWidth: max(260, canvasGeo.size.width - 28))
-                                        .padding(.bottom, 10)
+                                    filmstripBar
+                                        .padding(.horizontal, 14)
+                                        .padding(.bottom, 12)
                                 } else {
                                     Button {
                                         withAnimation(panelAnimation) {
@@ -496,24 +497,26 @@ struct DuckDevelopView: View {
         }
 
         if let src = model.pairedSource {
-            ToolbarSpacer(.fixed, placement: .navigation)
-
-            // Zone 2 (Document Identity & Source): Filename + Dimensions + Paired RAW/JPEG switch
+            // Filename + Dimensions in its own balanced Liquid Glass pill
             ToolbarItem(placement: .navigation) {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(src.baseName)
-                            .font(.system(size: 12, weight: .semibold))
-                            .lineLimit(1)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(src.baseName)
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize()
+                    if let info = model.photoInfo, info.width > 0, info.height > 0 {
+                        Text("\(info.width) × \(info.height)")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
                             .fixedSize()
-                        if let info = model.photoInfo, info.width > 0, info.height > 0 {
-                            Text("\(info.width) × \(info.height)")
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .fixedSize()
-                        }
                     }
+                }
+                .padding(.horizontal, 12)
+            }
 
+            // Dedicated native draggable Liquid Glass RAW | JPEG Picker pill (exact DuckSort pattern)
+            ToolbarItem(placement: .navigation) {
+                Group {
                     if src.hasBoth {
                         Picker("Source Format", selection: Binding(
                             get: { src.active },
@@ -523,20 +526,16 @@ struct DuckDevelopView: View {
                             Text(src.renderedLabel).tag(PairedPhotoSource.ActiveKind.jpeg)
                         }
                         .pickerStyle(.segmented)
-                        .controlSize(.small)
                         .fixedSize()
                         .help("Switch between RAW and \(src.renderedLabel)")
                     } else if src.rawURL != nil || src.jpegURL != nil {
                         Text(src.rawURL != nil ? "RAW" : src.renderedLabel)
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.white.opacity(0.08), in: Capsule())
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(src.rawURL != nil ? Color.blue : Color.green)
                             .fixedSize()
+                            .padding(.horizontal, 8)
                     }
                 }
-                .padding(.horizontal, 10)
             }
 
             ToolbarSpacer(.flexible, placement: .primaryAction)
@@ -784,7 +783,7 @@ struct DuckDevelopView: View {
     private var photoCanvas: some View {
         GeometryReader { geo in
             let availWidth = max(1, geo.size.width)
-            let bottomInset: CGFloat = (model.filmstrip.count > 1 && model.showFilmstrip) ? 84 : 16
+            let bottomInset: CGFloat = (model.filmstrip.count > 1 && model.showFilmstrip) ? 96 : 16
             let availRect = CGRect(x: 0, y: 8, width: availWidth, height: max(1, geo.size.height - bottomInset))
             let _ = { canvasSizeBox.size = geo.size }()
 
@@ -1022,7 +1021,7 @@ struct DuckDevelopView: View {
         let inspectorWidth: CGFloat = model.showInspector ? 348 : 0
         let canvasW = canvasSizeBox.size.width > 0 ? canvasSizeBox.size.width : max(1, window.contentLayoutRect.width - inspectorWidth)
         let canvasH = canvasSizeBox.size.height > 0 ? canvasSizeBox.size.height : contentH
-        let bottomInset: CGFloat = (model.filmstrip.count > 1 && model.showFilmstrip) ? 84 : 16
+        let bottomInset: CGFloat = (model.filmstrip.count > 1 && model.showFilmstrip) ? 96 : 16
         let availH = max(1, canvasH - bottomInset)
         let availRect = CGRect(x: 0, y: 8, width: canvasW, height: availH)
         let canvasTopY = contentH - canvasH
@@ -1049,7 +1048,7 @@ struct DuckDevelopView: View {
         let inspectorWidth: CGFloat = model.showInspector ? 348 : 0
         let canvasW = canvasSizeBox.size.width > 0 ? canvasSizeBox.size.width : max(1, window.contentLayoutRect.width - inspectorWidth)
         let canvasH = canvasSizeBox.size.height > 0 ? canvasSizeBox.size.height : contentH
-        let bottomInset: CGFloat = (model.filmstrip.count > 1 && model.showFilmstrip) ? 84 : 16
+        let bottomInset: CGFloat = (model.filmstrip.count > 1 && model.showFilmstrip) ? 96 : 16
         let availRect = CGRect(x: 0, y: 8, width: canvasW, height: max(1, canvasH - bottomInset))
         return clampedPanOffset(pan, zoom: zoom, availRect: availRect)
     }
@@ -1263,6 +1262,31 @@ struct DuckDevelopView: View {
                     }
 
                     Button {
+                        model.copyAdjustments()
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 22)
+                            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy Adjustments (⇧⌘C)")
+
+                    Button {
+                        model.pasteAdjustments()
+                    } label: {
+                        Image(systemName: "doc.on.clipboard")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(model.hasCopiedAdjustments ? .primary : .tertiary)
+                            .frame(width: 24, height: 22)
+                            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!model.hasCopiedAdjustments)
+                    .help("Paste Adjustments (⇧⌘V)")
+
+                    Button {
                         model.showScopeHUD.toggle()
                     } label: {
                         Image(systemName: "chart.bar.xaxis")
@@ -1321,56 +1345,27 @@ struct DuckDevelopView: View {
                 .fill(Color.white.opacity(0.06))
                 .frame(height: 0.75)
 
-            // Cohesive Studio Footer: Copy • Paste • Reset
-            HStack(spacing: 6) {
-                Button {
-                    model.copyAdjustments()
-                } label: {
-                    Label("Copy", systemImage: "doc.on.doc")
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .help("Copy Adjustments (⇧⌘C)")
-
-                Button {
-                    model.pasteAdjustments()
-                } label: {
-                    Label("Paste", systemImage: "doc.on.clipboard")
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .disabled(!model.hasCopiedAdjustments)
-                .opacity(model.hasCopiedAdjustments ? 1.0 : 0.45)
-                .help("Paste Adjustments (⇧⌘V)")
-
-                Spacer()
-
+            // Full-width Reset All Edits capsule button (restored to match familiar darkroom footer)
+            HStack(spacing: 8) {
                 Button {
                     model.resetAll()
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.counterclockwise")
-                            .font(.system(size: 10.5, weight: .medium))
-                        Text("Reset")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    Text("Reset All Edits")
+                        .font(.callout.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(.white.opacity(0.07), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .stroke(.white.opacity(0.10), lineWidth: 0.75)
+                        )
                 }
                 .buttonStyle(.plain)
                 .help("Reset All Edits (undoable with ⌘Z)")
                 .accessibilityLabel("Reset All Edits")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
         }
         .background(DuckTheme.inspectorBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
@@ -1380,20 +1375,14 @@ struct DuckDevelopView: View {
         .shadow(color: .black.opacity(0.30), radius: 14, y: 4)
     }
 
-    // MARK: - Hug-Sized Photographic Liquid Glass Filmstrip (Matches DuckSort — Zero Empty Void!)
+    // MARK: - Bottom Liquid Glass Filmstrip (Restored 58×58 RAW / JPEG Badge Design)
 
-    private func filmstripBar(maxAvailableWidth: CGFloat) -> some View {
+    private var filmstripBar: some View {
         let visibleIndices = model.filteredFilmstripIndices
-        let tileW: CGFloat = 66
-        let tileH: CGFloat = 48
-        let tileSpacing: CGFloat = 6
-        let naturalStripW = CGFloat(max(1, visibleIndices.count)) * (tileW + tileSpacing) - tileSpacing + 8
-        let clampedScrollW = min(naturalStripW, max(160, maxAvailableWidth - 134))
-
-        return HStack(spacing: 8) {
+        return HStack(spacing: 10) {
             if visibleIndices.isEmpty {
                 HStack(spacing: 8) {
-                    Text("No \(model.filmstripFilter.rawValue.lowercased()) photos")
+                    Text("No \(model.filmstripFilter.rawValue.lowercased()) photos in this folder")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
                     Button("Show All") {
@@ -1402,16 +1391,22 @@ struct DuckDevelopView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
-                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: tileSpacing) {
+                        LazyHStack(spacing: 6) {
                             ForEach(visibleIndices, id: \.self) { idx in
                                 let item = model.filmstrip[idx]
                                 let isCurrent = idx == model.currentFilmstripIndex
+                                let activeSrc = isCurrent ? (model.pairedSource ?? item.source) : item.source
+                                let showingRaw = activeSrc.hasBoth
+                                    ? (activeSrc.active == .raw)
+                                    : (activeSrc.rawURL != nil)
+                                let formatLabel = showingRaw ? "RAW" : activeSrc.renderedLabel
                                 let hasEdit = item.hasEditSidecar
                                     || (isCurrent && ((model.history?.unsaved ?? false) || model.hasActivePostStageFX))
+
                                 Button {
                                     model.selectFilmstripIndex(idx)
                                 } label: {
@@ -1420,31 +1415,32 @@ struct DuckDevelopView: View {
                                             Image(nsImage: thumb)
                                                 .resizable()
                                                 .aspectRatio(contentMode: .fill)
-                                                .frame(width: tileW, height: tileH)
+                                                .frame(width: 58, height: 58)
                                                 .clipped()
                                         } else {
                                             Rectangle()
-                                                .fill(Color.white.opacity(0.07))
-                                                .frame(width: tileW, height: tileH)
+                                                .fill(Color.white.opacity(0.08))
+                                                .frame(width: 58, height: 58)
                                                 .overlay(ProgressView().controlSize(.mini))
                                         }
 
                                         let itemRating = isCurrent ? model.rating : item.rating
                                         let itemFlag = isCurrent ? model.flag : item.flag
+                                        // Top-left indicators: Star Rating + Pick/Reject Flag (matching DuckSort filmstrip)
                                         if itemRating > 0 || itemFlag != .none {
-                                            HStack(spacing: 2) {
+                                            HStack(spacing: 3) {
                                                 if itemRating > 0 {
                                                     Image(systemName: "star.fill")
-                                                        .font(.system(size: 8.5, weight: .bold))
-                                                        .foregroundStyle(.black)
-                                                        .frame(width: 13, height: 13)
-                                                        .background(Color.yellow, in: Circle())
+                                                        .font(.system(size: 9, weight: .bold))
+                                                        .foregroundStyle(.white)
+                                                        .frame(width: 14, height: 14)
+                                                        .background(Color.yellow.opacity(0.92), in: Circle())
                                                 }
                                                 if itemFlag == .picked || itemFlag == .rejected {
                                                     Image(systemName: itemFlag == .picked ? "flag.fill" : "flag.slash.fill")
-                                                        .font(.system(size: 8.5, weight: .bold))
+                                                        .font(.system(size: 9, weight: .bold))
                                                         .foregroundStyle(.white)
-                                                        .frame(width: 13, height: 13)
+                                                        .frame(width: 14, height: 14)
                                                         .background(itemFlag == .picked ? Color.red : Color.orange, in: Circle())
                                                 }
                                             }
@@ -1455,31 +1451,36 @@ struct DuckDevelopView: View {
                                         if hasEdit {
                                             Circle()
                                                 .fill(DuckTheme.editedBadgeFill)
-                                                .frame(width: 7, height: 7)
-                                                .overlay(Circle().stroke(Color.black.opacity(0.55), lineWidth: 1))
-                                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                                                .padding(4)
-                                        }
-
-                                        // Only badge paired RAW+JPEG shots quietly — never spam 14 blue "RAW" stickers!
-                                        if item.source.hasBoth {
-                                            Text("R+J")
-                                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                                .foregroundStyle(.white.opacity(0.92))
-                                                .padding(.horizontal, 3.5)
-                                                .padding(.vertical, 1)
-                                                .background(Color.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 3))
+                                                .frame(width: 16, height: 16)
+                                                .overlay(
+                                                    Image(systemName: "wand.and.stars")
+                                                        .font(.system(size: 9, weight: .bold))
+                                                        .foregroundStyle(.black)
+                                                )
                                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                                                 .padding(3)
                                         }
+
+                                        if activeSrc.rawURL != nil || activeSrc.jpegURL != nil {
+                                            Text(formatLabel)
+                                                .font(.system(size: 10, weight: .bold))
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 1)
+                                                .background(
+                                                    showingRaw ? DuckTheme.rawBadgeFill : DuckTheme.renderedBadgeFill,
+                                                    in: RoundedRectangle(cornerRadius: 3)
+                                                )
+                                                .foregroundStyle(.white)
+                                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                                                .padding(3)
+                                        }
                                     }
-                                    .frame(width: tileW, height: tileH)
-                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                                             .strokeBorder(
-                                                isCurrent ? Color.white : Color.white.opacity(0.14),
-                                                lineWidth: isCurrent ? 2.0 : 0.75
+                                                isCurrent ? Color.accentColor : Color.white.opacity(0.15),
+                                                lineWidth: isCurrent ? 2.5 : 1
                                             )
                                     )
                                 }
@@ -1512,14 +1513,13 @@ struct DuckDevelopView: View {
                                         }
                                     }
                                 }
-                                .accessibilityLabel("\(item.source.baseName), \(item.source.rawURL != nil ? "RAW" : item.source.renderedLabel)\(hasEdit ? ", edited" : "")")
+                                .accessibilityLabel("\(item.source.baseName), \(formatLabel)\(hasEdit ? ", edited" : "")")
                                 .accessibilityAddTraits(isCurrent ? .isSelected : [])
                                 .id(item.id)
                             }
                         }
                         .padding(.horizontal, 4)
                     }
-                    .frame(width: clampedScrollW)
                     .onChange(of: model.currentFilmstripIndex) { _, newIdx in
                         if newIdx >= 0, newIdx < model.filmstrip.count {
                             if reduceMotion {
@@ -1534,72 +1534,69 @@ struct DuckDevelopView: View {
                 }
             }
 
-            Divider()
-                .frame(height: 28)
-                .opacity(0.28)
-
-            Menu {
-                ForEach(FilmstripFilter.allCases) { f in
-                    Button {
-                        model.filmstripFilter = f
-                    } label: {
-                        if model.filmstripFilter == f {
-                            Label(f.rawValue, systemImage: "checkmark")
-                        } else {
-                            Text(f.rawValue)
+            HStack(spacing: 6) {
+                Menu {
+                    ForEach(FilmstripFilter.allCases) { f in
+                        Button {
+                            model.filmstripFilter = f
+                        } label: {
+                            if model.filmstripFilter == f {
+                                Label(f.rawValue, systemImage: "checkmark")
+                            } else {
+                                Text(f.rawValue)
+                            }
                         }
                     }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    if let badge = model.filmstripFilter.shortBadge {
-                        Text(badge)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
-                        Text("·")
-                            .foregroundStyle(.tertiary)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: model.filmstripFilter == .all ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(model.filmstripFilter == .all ? Color.secondary : Color.accentColor)
+                        if let badge = model.filmstripFilter.shortBadge {
+                            Text(badge)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Text(
+                            model.filmstripFilter == .all
+                                ? "\(model.currentFilmstripIndex + 1) / \(model.filmstrip.count)"
+                                : "\(visibleIndices.count) / \(model.filmstrip.count)"
+                        )
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.secondary)
                     }
-                    Text(
-                        model.filmstripFilter == .all
-                            ? "\(model.currentFilmstripIndex + 1)/\(model.filmstrip.count)"
-                            : "\(visibleIndices.count)/\(model.filmstrip.count)"
-                    )
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .fixedSize()
                 }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .fixedSize()
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(Color.white.opacity(0.06), in: Capsule())
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help("Filter Filmstrip")
+                .help("Filter Filmstrip")
 
-            Button {
-                withAnimation(panelAnimation) {
-                    model.showFilmstrip = false
+                Button {
+                    withAnimation(panelAnimation) {
+                        model.showFilmstrip = false
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(Color.white.opacity(0.07), in: Circle())
                 }
-            } label: {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Circle())
+                .buttonStyle(.plain)
+                .help("Hide Filmstrip (F)")
+                .accessibilityLabel("Hide Filmstrip")
             }
-            .buttonStyle(.plain)
-            .help("Hide Filmstrip (F)")
-            .accessibilityLabel("Hide Filmstrip")
+            .padding(.trailing, 4)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .frame(height: 64)
-        .duckGlassPanel(cornerRadius: 14)
+        .padding(.vertical, 8)
+        .frame(height: 76)
+        .duckGlassPanel(cornerRadius: 16)
     }
 }
 
-// MARK: - Multi-Format Export Sheet
+// MARK: - Multi-Format Darkroom Export Sheet
 
 struct ExportOptionsSheet: View {
     @Bindable var model: DuckDevelopModel
@@ -1608,146 +1605,285 @@ struct ExportOptionsSheet: View {
 
     private func subtitle(for fmt: ExportFormat) -> String {
         switch fmt {
-        case .jpeg: return "Universal • Small file"
-        case .heif: return "Apple HEIC • Compact & sharp"
-        case .tiff: return "Lossless 16-bit • Print"
-        case .jxl: return "Next-gen • High efficiency"
+        case .jpeg: return "Universal • 8-bit sRGB / Display P3"
+        case .heif: return "Apple HEIC • 10-bit compact & sharp"
+        case .tiff: return "Lossless 16-bit • Archival & print"
+        case .jxl: return "Next-gen JPEG XL • High efficiency"
+        }
+    }
+
+    private func icon(for fmt: ExportFormat) -> String {
+        switch fmt {
+        case .jpeg: return "photo"
+        case .heif: return "sparkles.rectangle.stack"
+        case .tiff: return "printer.fill"
+        case .jxl: return "bolt.horizontal.circle"
+        }
+    }
+
+    private var usesLossyQuality: Bool {
+        model.exportFormat == .jpeg || model.exportFormat == .heif || model.exportFormat == .jxl
+    }
+
+    private var sourceFormatBadge: (label: String, isRaw: Bool)? {
+        guard let src = model.pairedSource else { return nil }
+        if src.hasBoth {
+            return src.active == .raw ? ("RAW", true) : (src.renderedLabel, false)
+        } else if src.rawURL != nil {
+            return ("RAW", true)
+        } else if src.jpegURL != nil {
+            return (src.renderedLabel, false)
+        }
+        return nil
+    }
+
+    private var outputDimensionSummary: (text: String, upscaled: Bool)? {
+        guard let info = model.photoInfo, info.width > 0, info.height > 0 else { return nil }
+        let out = DevelopMath.superResolutionSize(
+            width: Int(info.width),
+            height: Int(info.height),
+            mode: model.exportSuperRes
+        )
+        let mp = Double(out.width) * Double(out.height) / 1_000_000.0
+        let mpText = String(format: "%.1f MP", mp)
+        if model.exportSuperRes == .off {
+            return ("\(out.width) × \(out.height)  •  \(mpText)", false)
+        } else {
+            return ("\(info.width) × \(info.height) → \(out.width) × \(out.height)  •  \(mpText)", true)
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 12) {
+            // Studio Header
             HStack(spacing: 10) {
-                Image(systemName: "square.and.arrow.up.circle.fill")
-                    .font(.system(size: 24))
-                    .foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Export Developed Photo")
-                        .font(.headline)
-                    Text(model.pairedSource?.baseName ?? "Untitled")
-                        .font(.caption)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(DuckTheme.rawBadgeFill.opacity(0.20))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Export Photo")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text("Render full-resolution Metal RAW pipeline with active masks and AI effects")
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("FORMAT")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
+            // Live Output Summary Card
+            HStack(spacing: 10) {
+                if let thumb = (model.currentFilmstripIndex >= 0 && model.currentFilmstripIndex < model.filmstrip.count)
+                    ? model.filmstrip[model.currentFilmstripIndex].thumbnail
+                    : model.previewImage {
+                    Image(nsImage: thumb)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 44, height: 44)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+                        )
+                }
 
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("\(model.pairedSource?.baseName ?? "Untitled").\(model.exportFormat.fileExtension)")
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .lineLimit(1)
+                        if let badge = sourceFormatBadge {
+                            Text("from \(badge.label)")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    badge.isRaw ? DuckTheme.rawBadgeFill : DuckTheme.renderedBadgeFill,
+                                    in: Capsule()
+                                )
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        if let dims = outputDimensionSummary {
+                            Text(dims.text)
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(dims.upscaled ? Color.accentColor : .secondary)
+                        }
+                        Text("•")
+                            .foregroundStyle(.tertiary)
+                        Text(usesLossyQuality ? "\(Int(model.exportQuality.rounded()))% Quality" : "16-bit Lossless")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+            }
+            .padding(11)
+            .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
+            )
+
+            // File Format Grid
+            VStack(alignment: .leading, spacing: 7) {
+                Text("File Format")
+                    .font(.system(size: 12, weight: .semibold))
+
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                     ForEach(ExportFormat.allCases) { fmt in
                         let selected = model.exportFormat == fmt
                         Button {
                             model.exportFormat = fmt
                         } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: icon(for: fmt))
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(selected ? Color.accentColor : .secondary)
                                     Text(fmt.rawValue)
                                         .font(.system(size: 12, weight: .semibold))
                                     Spacer()
                                     if selected {
                                         Image(systemName: "checkmark.circle.fill")
-                                            .font(.system(size: 12))
+                                            .font(.system(size: 12.5))
                                             .foregroundStyle(Color.accentColor)
                                     }
                                 }
                                 Text(subtitle(for: fmt))
-                                    .font(.system(size: 10))
+                                    .font(.system(size: 10.5))
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
-                            .padding(14)
+                            .padding(11)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(
-                                selected ? Color.accentColor.opacity(0.18) : Color.white.opacity(0.06),
+                                selected ? Color.accentColor.opacity(0.16) : DuckTheme.cardFill,
                                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(selected ? Color.accentColor : Color.white.opacity(0.12), lineWidth: selected ? 1.5 : 1)
+                                    .strokeBorder(
+                                        selected ? Color.accentColor.opacity(0.85) : DuckTheme.cardStroke,
+                                        lineWidth: selected ? 1.25 : 0.75
+                                    )
                             )
+                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
                 }
             }
 
-            if model.exportFormat == .jpeg || model.exportFormat == .heif || model.exportFormat == .jxl {
+            // Quality Card (PrecisionSliderTrack + Click-to-Type percentage + Quick Presets)
+            if usesLossyQuality {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Compression & Quality")
+                            .font(.system(size: 12, weight: .semibold))
+                        Spacer()
+                        HStack(spacing: 4) {
+                            ForEach([80, 92, 100], id: \.self) { preset in
+                                let active = Int(model.exportQuality.rounded()) == preset
+                                Button("\(preset)%") {
+                                    model.exportQuality = Double(preset)
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10, weight: active ? .semibold : .medium, design: .monospaced))
+                                .foregroundStyle(active ? .white : .secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    active ? Color.accentColor.opacity(0.45) : DuckTheme.subtleControlFill,
+                                    in: Capsule()
+                                )
+                            }
+                        }
+                    }
+
+                    FloatSliderRow(
+                        label: "Quality",
+                        value: Float(model.exportQuality),
+                        range: 50...100,
+                        defaultValue: 92,
+                        format: { "\(Int($0.rounded()))%" },
+                        onChange: { v, _ in
+                            model.exportQuality = Double(v.rounded())
+                        }
+                    )
+                }
+                .padding(12)
+                .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
+                )
+            }
+
+            // Output Enhancements (Super Resolution + Debanding in one clean Inspector-style section)
+            VStack(alignment: .leading, spacing: 10) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("QUALITY")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                        Text("AI Super Resolution")
+                            .font(.system(size: 12, weight: .semibold))
                         Spacer()
-                        Text("\(Int(model.exportQuality))%")
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        Text("SPAN Neural Upscaler")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
                     }
-                    Slider(value: $model.exportQuality, in: 50...100)
-                }
-                .padding(14)
-                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
+                    Picker("Super Resolution", selection: $model.exportSuperRes) {
+                        ForEach(SuperResolutionMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
 
-            // AI Super Resolution (Real-ESRGAN x4, on-demand Core ML download)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("SUPER RESOLUTION")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if let info = model.photoInfo, info.width > 0, info.height > 0 {
-                        let out = DevelopMath.superResolutionSize(
-                            width: Int(info.width),
-                            height: Int(info.height),
-                            mode: model.exportSuperRes
-                        )
-                        let mp = Int((Double(out.width) * Double(out.height) / 1_000_000.0).rounded())
-                        Text(model.exportSuperRes == .off
-                             ? "\(info.width) × \(info.height)"
-                             : "\(info.width) × \(info.height) → \(out.width) × \(out.height) (\(mp) MP)")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundStyle(model.exportSuperRes == .off ? Color.secondary : Color.accentColor)
+                    if model.exportSuperRes != .off && !aiModels.isInstalled(.superResolution) {
+                        AIModelDownloadRow(pack: .superResolution)
                     }
                 }
-                Picker("Super Resolution", selection: $model.exportSuperRes) {
-                    ForEach(SuperResolutionMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
 
-                if model.exportSuperRes != .off && !aiModels.isInstalled(.superResolution) {
-                    AIModelDownloadRow(pack: .superResolution)
+                Rectangle()
+                    .fill(Color.white.opacity(0.06))
+                    .frame(height: 0.75)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Sky & Gradient Debanding")
+                            .font(.system(size: 12, weight: .semibold))
+                        Spacer()
+                        Text("Eliminates 8-bit sky banding")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Picker("Debanding", selection: $model.exportDeband) {
+                        ForEach(DebandLevel.allCases) { level in
+                            Text(level.rawValue).tag(level)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
                 }
             }
             .padding(12)
-            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
+            )
 
-            // Native Debanding (zero download)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("DEBANDING")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("Native • Zero Download")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                Picker("Debanding", selection: $model.exportDeband) {
-                    ForEach(DebandLevel.allCases) { level in
-                        Text(level.rawValue).tag(level)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-            }
-            .padding(12)
-            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-            Divider().opacity(0.3)
+            Rectangle()
+                .fill(Color.white.opacity(0.07))
+                .frame(height: 0.75)
+                .padding(.top, 2)
 
             HStack(spacing: 10) {
                 Button("Cancel") { dismiss() }
@@ -1763,21 +1899,24 @@ struct ExportOptionsSheet: View {
                         model.exportAllFilmstrip(format: fmt, quality: q)
                     }
                     .buttonStyle(.bordered)
+                    .disabled(model.exportSuperRes != .off && !aiModels.isInstalled(.superResolution))
                 }
 
-                Button("Export Current…") {
+                Button("Export Photo…") {
                     let fmt = model.exportFormat
                     let q = UInt8(model.exportQuality)
                     dismiss()
                     model.exportCurrent(format: fmt, quality: q)
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(DuckTheme.rawBadgeFill)
                 .keyboardShortcut(.defaultAction)
                 .disabled(model.exportSuperRes != .off && !aiModels.isInstalled(.superResolution))
             }
         }
-        .padding(20)
-        .frame(width: 440)
+        .padding(18)
+        .frame(width: 468)
+        .background(DuckTheme.inspectorBackground)
     }
 }
 

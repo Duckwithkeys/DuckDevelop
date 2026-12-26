@@ -232,6 +232,7 @@ private struct SettingsGeneralPane: View {
 
 private struct SettingsExportPane: View {
     @Bindable var model: DuckDevelopModel
+    @ObservedObject private var aiModels = AIModelManager.shared
 
     var body: some View {
         Form {
@@ -244,21 +245,77 @@ private struct SettingsExportPane: View {
                 .pickerStyle(.menu)
 
                 if model.exportFormat == .jpeg || model.exportFormat == .heif || model.exportFormat == .jxl {
-                    LabeledContent("Quality") {
-                        HStack(spacing: 10) {
-                            Slider(value: $model.exportQuality, in: 50...100)
-                                .frame(width: 220)
-                            Text("\(Int(model.exportQuality.rounded()))%")
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                                .frame(width: 40, alignment: .trailing)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Quality")
+                            Spacer()
+                            HStack(spacing: 4) {
+                                ForEach([80, 92, 100], id: \.self) { preset in
+                                    let active = Int(model.exportQuality.rounded()) == preset
+                                    Button("\(preset)%") {
+                                        model.exportQuality = Double(preset)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .tint(active ? .accentColor : nil)
+                                }
+                            }
+                            SliderNumericValueView(
+                                displayText: "\(Int(model.exportQuality.rounded()))%",
+                                rawNumericSeed: "\(Int(model.exportQuality.rounded()))",
+                                onCommitNumber: { typed in
+                                    model.exportQuality = Double(min(100, max(50, typed)).rounded())
+                                }
+                            )
+                            .frame(width: 56, alignment: .trailing)
                         }
+
+                        PrecisionSliderTrack(
+                            position: DevelopMath.normalizedPosition(value: Float(model.exportQuality), min: 50, max: 100),
+                            defaultPosition: 0,
+                            onDrag: { p, _ in
+                                let mapped = DevelopMath.valueFromPosition(position: p, min: 50, max: 100)
+                                model.exportQuality = Double(mapped.rounded())
+                            },
+                            onReset: {
+                                model.exportQuality = 92
+                            }
+                        )
+                    }
+                } else {
+                    LabeledContent("Bit Depth") {
+                        Text("16-bit Lossless")
+                            .foregroundStyle(.secondary)
                     }
                 }
             } header: {
-                Text("Output")
+                Text("Format & Quality")
             } footer: {
-                Text("Supported export formats are JPEG, HEIF (.heic), TIFF (16-bit), and JPEG XL. Existing PNG, HEIC, and HIF files can still be opened and edited.")
+                Text("Supported export formats are JPEG, HEIF (.heic), TIFF (16-bit), and JPEG XL. Click the percentage to type an exact value or double-click the slider to reset to 92%.")
+            }
+
+            Section {
+                Picker("AI Super Resolution", selection: $model.exportSuperRes) {
+                    ForEach(SuperResolutionMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if model.exportSuperRes != .off && !aiModels.isInstalled(.superResolution) {
+                    AIModelDownloadRow(pack: .superResolution)
+                }
+
+                Picker("Sky & Gradient Debanding", selection: $model.exportDeband) {
+                    ForEach(DebandLevel.allCases) { level in
+                        Text(level.rawValue).tag(level)
+                    }
+                }
+                .pickerStyle(.segmented)
+            } header: {
+                Text("Export Enhancements")
+            } footer: {
+                Text("Super Resolution upscales exported photos 2× or 4× on Apple Silicon; Debanding eliminates 8-bit sky and gradient banding with zero model download.")
             }
 
             Section {

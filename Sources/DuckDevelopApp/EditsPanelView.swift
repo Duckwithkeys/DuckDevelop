@@ -42,6 +42,44 @@ struct EditsPanelView: View {
 
             // 2. Tone
             panel("tone", title: "Tone") {
+                HStack(spacing: 6) {
+                    Button {
+                        model.toggleAutoTone()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "wand.and.stars")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("Auto Tone")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(model.isAutoToneApplied ? Color.black : .primary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .background(
+                            model.isAutoToneApplied ? DuckTheme.editedBadgeFill : DuckTheme.subtleControlFill,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help(model.isAutoToneApplied ? "Turn Off Auto Tone" : "Auto Enhance Tone")
+
+                    Button {
+                        model.setHDR(!model.isHDR)
+                    } label: {
+                        Text("HDR")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(model.isHDR ? .black : .secondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(
+                                model.isHDR ? Color.white : DuckTheme.subtleControlFill,
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Toggle Extended Dynamic Range (HDR)")
+                }
+
                 controlRow("exposure")
                 controlRow("contrast")
                 controlRow("highlights")
@@ -483,22 +521,6 @@ struct EditsPanelView: View {
                 }
                 .buttonStyle(.plain)
 
-                Button {
-                    model.setHDR(!model.isHDR)
-                } label: {
-                    Text("HDR")
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(model.isHDR ? .black : .secondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 5.5)
-                        .background(
-                            model.isHDR ? Color.white : DuckTheme.subtleControlFill,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        )
-                }
-                .buttonStyle(.plain)
-                .help("Toggle Extended Dynamic Range (HDR)")
-
                 Menu {
                     Toggle("Solo Mode (One Section Open)", isOn: $soloMode)
                         .onChange(of: soloMode) { _, on in
@@ -909,24 +931,19 @@ struct EditsPanelView: View {
                                 }
                             )
                             .frame(width: 96, height: 96)
-                            Slider(
-                                value: Binding(
-                                    get: { Double(mid.luminance) },
-                                    set: {
-                                        let isHeld = (draggingGradingLumaRegion == mid.index)
-                                        model.setGradingWheel(region: mid.index, hue: mid.hue, saturation: mid.saturation, luminance: Float($0), held: isHeld)
-                                    }
-                                ),
-                                in: -1...1,
-                                onEditingChanged: { editing in
-                                    draggingGradingLumaRegion = editing ? mid.index : nil
-                                    if !editing {
-                                        model.setGradingWheel(region: mid.index, hue: mid.hue, saturation: mid.saturation, luminance: mid.luminance, held: false)
-                                    }
+                            PrecisionSliderTrack(
+                                position: DevelopMath.normalizedPosition(value: mid.luminance, min: -1, max: 1),
+                                defaultPosition: 0.5,
+                                onDrag: { p, held in
+                                    let lum = DevelopMath.valueFromPosition(position: p, min: -1, max: 1)
+                                    model.setGradingWheel(region: mid.index, hue: mid.hue, saturation: mid.saturation, luminance: lum, held: held)
+                                },
+                                onReset: {
+                                    model.setGradingWheel(region: mid.index, hue: mid.hue, saturation: mid.saturation, luminance: 0, held: false)
                                 }
                             )
                             .frame(width: 96)
-                            .controlSize(.mini)
+                            .help("Midtones Luminance (double-click to reset)")
                         }
 
                         HStack(spacing: 12) {
@@ -948,24 +965,19 @@ struct EditsPanelView: View {
                                         }
                                     )
                                     .frame(width: 96, height: 96)
-                                    Slider(
-                                        value: Binding(
-                                            get: { Double(w.luminance) },
-                                            set: {
-                                                let isHeld = (draggingGradingLumaRegion == w.index)
-                                                model.setGradingWheel(region: w.index, hue: w.hue, saturation: w.saturation, luminance: Float($0), held: isHeld)
-                                            }
-                                        ),
-                                        in: -1...1,
-                                        onEditingChanged: { editing in
-                                            draggingGradingLumaRegion = editing ? w.index : nil
-                                            if !editing {
-                                                model.setGradingWheel(region: w.index, hue: w.hue, saturation: w.saturation, luminance: w.luminance, held: false)
-                                            }
+                                    PrecisionSliderTrack(
+                                        position: DevelopMath.normalizedPosition(value: w.luminance, min: -1, max: 1),
+                                        defaultPosition: 0.5,
+                                        onDrag: { p, held in
+                                            let lum = DevelopMath.valueFromPosition(position: p, min: -1, max: 1)
+                                            model.setGradingWheel(region: w.index, hue: w.hue, saturation: w.saturation, luminance: lum, held: held)
+                                        },
+                                        onReset: {
+                                            model.setGradingWheel(region: w.index, hue: w.hue, saturation: w.saturation, luminance: 0, held: false)
                                         }
                                     )
                                     .frame(width: 96)
-                                    .controlSize(.mini)
+                                    .help("\(label) Luminance (double-click to reset)")
                                 }
                             }
                         }
@@ -1266,21 +1278,14 @@ private struct EditsSectionCard<Content: View>: View {
     let onReset: () -> Void
     @ViewBuilder let content: () -> Content
 
-    @State private var isHeaderHovered = false
-
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 2) {
+            HStack(spacing: 6) {
                 Button(action: onToggleOpen) {
                     HStack(spacing: 6) {
-                        Image(systemName: isOpen ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(.tertiary)
-                            .frame(width: 10)
                         Text(title)
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(isEnabled ? .primary : .tertiary)
-                            .strikethrough(!isEnabled, color: .secondary)
                         if isModified {
                             Circle()
                                 .fill(isEnabled ? DuckTheme.editedBadgeFill : Color.secondary)
@@ -1294,40 +1299,41 @@ private struct EditsSectionCard<Content: View>: View {
                 }
                 .buttonStyle(.plain)
 
-                // Quiet darkroom Eye bypass + Reset icons (NO loud blue iOS switches!)
-                if !isEnabled || isHeaderHovered {
-                    Button {
-                        onToggleEnabled(!isEnabled)
-                    } label: {
-                        Image(systemName: isEnabled ? "eye" : "eye.slash.fill")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(isEnabled ? .secondary : DuckTheme.editedBadgeFill)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(isEnabled ? "Bypass \(title)" : "Enable \(title)")
-                    .accessibilityLabel(isEnabled ? "Bypass \(title)" : "Enable \(title)")
-                }
+                Toggle("", isOn: Binding(
+                    get: { isEnabled },
+                    set: { onToggleEnabled($0) }
+                ))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .controlSize(.mini)
+                .help(isEnabled ? "Bypass \(title)" : "Enable \(title)")
+                .accessibilityLabel("Enable \(title)")
 
-                if isModified || isHeaderHovered {
-                    Button(action: onReset) {
-                        Image(systemName: "arrow.counterclockwise")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Reset \(title)")
-                    .accessibilityLabel("Reset \(title)")
+                Button(action: onReset) {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(isModified ? .secondary : .tertiary)
+                        .frame(width: 22, height: 24)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .help("Reset \(title)")
+                .accessibilityLabel("Reset \(title)")
+
+                Button(action: onToggleOpen) {
+                    Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 16, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isOpen ? "Collapse \(title)" : "Expand \(title)")
             }
-            .onHover { isHeaderHovered = $0 }
 
             if isOpen {
                 content()
-                    .opacity(isEnabled ? 1.0 : 0.42)
+                    .opacity(isEnabled ? 1.0 : 0.45)
                     .disabled(!isEnabled)
             }
         }
@@ -1485,6 +1491,7 @@ struct FloatSliderRow: View {
     let range: ClosedRange<Float>
     let defaultValue: Float
     let format: (Float) -> String
+    var parseTyped: ((Float) -> Float)? = nil
     let onChange: (Float, Bool) -> Void
 
     @State private var localVal: Float?
@@ -1515,7 +1522,9 @@ struct FloatSliderRow: View {
                         // map typed display units back into `range` automatically!
                         let span = range.upperBound - range.lowerBound
                         let mappedVal: Float
-                        if span <= 4.0 && abs(typed) > range.upperBound && (formatted.contains("%") || abs(range.upperBound) <= 2.0) {
+                        if let parseTyped {
+                            mappedVal = parseTyped(typed)
+                        } else if span <= 4.0 && abs(typed) > range.upperBound && (formatted.contains("%") || abs(range.upperBound) <= 2.0) {
                             if formatted.contains("°") && range.upperBound <= 1.0 {
                                 mappedVal = typed / 360.0
                             } else {

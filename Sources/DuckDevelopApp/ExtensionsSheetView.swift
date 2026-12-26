@@ -18,10 +18,10 @@ struct ExtensionsSheetView: View {
     @State private var statusMessage: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
                 Image(systemName: "puzzlepiece.extension")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
                 Text("Plugins")
                     .font(.system(size: 15, weight: .semibold))
@@ -43,13 +43,17 @@ struct ExtensionsSheetView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                    .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
+                    )
             }
 
             if items.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "puzzlepiece")
-                        .font(.system(size: 28))
+                        .font(.system(size: 26))
                         .foregroundStyle(.secondary.opacity(0.7))
                     Text("No plugins installed")
                         .font(.system(size: 13, weight: .medium))
@@ -60,7 +64,11 @@ struct ExtensionsSheetView: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 140)
                 .padding(16)
-                .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
+                )
             } else {
                 ScrollView {
                     VStack(spacing: 8) {
@@ -103,7 +111,11 @@ struct ExtensionsSheetView: View {
                                 .help("Remove plugin")
                             }
                             .padding(12)
-                            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
+                            )
                         }
                     }
                 }
@@ -111,17 +123,23 @@ struct ExtensionsSheetView: View {
             }
 
             if !isEmbeddedInSettings {
-                Divider().opacity(0.25)
+                Rectangle()
+                    .fill(Color.white.opacity(0.07))
+                    .frame(height: 0.75)
+                    .padding(.top, 2)
 
                 HStack {
                     Spacer()
                     Button("Done") { dismiss() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(DuckTheme.rawBadgeFill)
                         .keyboardShortcut(.defaultAction)
                 }
             }
         }
-        .padding(20)
-        .frame(width: isEmbeddedInSettings ? nil : 440)
+        .padding(isEmbeddedInSettings ? 16 : 18)
+        .frame(width: isEmbeddedInSettings ? nil : 452)
+        .background(isEmbeddedInSettings ? Color.clear : DuckTheme.inspectorBackground)
         .onAppear(perform: reload)
     }
 
