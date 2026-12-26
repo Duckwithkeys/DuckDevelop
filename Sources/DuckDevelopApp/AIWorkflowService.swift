@@ -544,6 +544,65 @@ enum DebandFilter {
         ), let outImg = outCtx.makeImage() else { return image }
         return outImg
     }
+
+    /// Direct multi-core RGBA-to-RGBA edge-preserving deband + 4x4 Bayer ordered dither
+    /// with zero CGContext/CGImage copies (used by full-res exports).
+    static func applyToRGBA(rgba: Data, width w: Int, height h: Int, level: DebandLevel) -> Data {
+        let total = w * h * 4
+        guard level != .off, w > 2, h > 2, rgba.count >= total else { return rgba }
+        var dst = Data(count: total)
+        let bytesPerRow = w * 4
+        let threshold = level.threshold * 255.0
+        let dither = level.ditherAmount * 255.0
+        let offsets: [(Int, Int)] = [(-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, -1), (-1, 1), (1, 1)]
+
+        rgba.withUnsafeBytes { srcRaw in
+            dst.withUnsafeMutableBytes { dstRaw in
+                guard let srcBase = srcRaw.bindMemory(to: UInt8.self).baseAddress,
+                      let dstBase = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return }
+                nonisolated(unsafe) let srcPtr = srcBase
+                nonisolated(unsafe) let dstPtr = dstBase
+                DispatchQueue.concurrentPerform(iterations: h) { y in
+                    let rowOff = y * bytesPerRow
+                    for x in 0..<w {
+                        let i = rowOff + x * 4
+                        let r0 = Float(srcPtr[i])
+                        let g0 = Float(srcPtr[i + 1])
+                        let b0 = Float(srcPtr[i + 2])
+
+                        var sumR = r0
+                        var sumG = g0
+                        var sumB = b0
+                        var weight: Float = 1.0
+
+                        for (dx, dy) in offsets {
+                            let nx = min(w - 1, max(0, x + dx))
+                            let ny = min(h - 1, max(0, y + dy))
+                            let j = ny * bytesPerRow + nx * 4
+                            let nr = Float(srcPtr[j])
+                            let ng = Float(srcPtr[j + 1])
+                            let nb = Float(srcPtr[j + 2])
+                            let diff = max(abs(nr - r0), max(abs(ng - g0), abs(nb - b0)))
+                            if diff <= threshold {
+                                let wgt = 1.0 - (diff / max(1.0, threshold))
+                                sumR += nr * wgt
+                                sumG += ng * wgt
+                                sumB += nb * wgt
+                                weight += wgt
+                            }
+                        }
+
+                        let d = DevelopMath.bayer4x4(x: x, y: y) * dither
+                        dstPtr[i]     = UInt8(min(255, max(0, Int((sumR / weight + d).rounded()))))
+                        dstPtr[i + 1] = UInt8(min(255, max(0, Int((sumG / weight + d).rounded()))))
+                        dstPtr[i + 2] = UInt8(min(255, max(0, Int((sumB / weight + d).rounded()))))
+                        dstPtr[i + 3] = srcPtr[i + 3]
+                    }
+                }
+            }
+        }
+        return dst
+    }
 }
 
 // MARK: - Tiled ONNX Image Helpers (2× SPAN, NIND JPEG/HEIF Denoise)
@@ -614,6 +673,40 @@ enum OnnxImageHelpers {
         }
         return makeCGImage(rgba: out, width: w, height: h) ?? processed
     }
+
+    static func blendRGBA(original: Data, processed: Data, width: Int, height: Int, strength: Float) -> Data {
+        let t = min(1.0, max(0.0, strength))
+        if t >= 0.999 { return processed }
+        if t <= 0.001 { return original }
+        let total = width * height * 4
+        guard width > 0, height > 0, original.count >= total, processed.count >= total else {
+            return processed
+        }
+        var out = Data(count: total)
+        let inv = 1.0 - t
+        original.withUnsafeBytes { aBuf in
+            processed.withUnsafeBytes { bBuf in
+                out.withUnsafeMutableBytes { oBuf in
+                    guard let ap = aBuf.bindMemory(to: UInt8.self).baseAddress,
+                          let bp = bBuf.bindMemory(to: UInt8.self).baseAddress,
+                          let op = oBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+                    DispatchQueue.concurrentPerform(iterations: height) { y in
+                        let row = y * width * 4
+                        var i = row
+                        let end = row + width * 4
+                        while i < end {
+                            op[i]     = UInt8(min(255, max(0, Int((Float(ap[i]) * inv + Float(bp[i]) * t).rounded()))))
+                            op[i + 1] = UInt8(min(255, max(0, Int((Float(ap[i + 1]) * inv + Float(bp[i + 1]) * t).rounded()))))
+                            op[i + 2] = UInt8(min(255, max(0, Int((Float(ap[i + 2]) * inv + Float(bp[i + 2]) * t).rounded()))))
+                            op[i + 3] = 255
+                            i += 4
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
 }
 
 // MARK: - Tiled 2× SPAN Super Resolution (2× single pass or 4× chained passes)
@@ -625,6 +718,41 @@ enum SuperResolutionService {
         onProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> CGImage {
         guard mode != .off else { return image }
+        guard let rgba = OnnxImageHelpers.extractRGBA(from: image) else {
+            throw NSError(domain: "SuperResolutionService", code: -2, userInfo: [
+                NSLocalizedDescriptionKey: "Could not read pixels for 2× SPAN upscaling."
+            ])
+        }
+        let upscaled = try await upscaleRGBA(
+            rgba: rgba,
+            width: image.width,
+            height: image.height,
+            mode: mode,
+            onProgress: onProgress
+        )
+        guard let outCG = OnnxImageHelpers.makeCGImage(
+            rgba: upscaled.rgba,
+            width: upscaled.width,
+            height: upscaled.height,
+            colorSpace: image.colorSpace
+        ) else {
+            throw NSError(domain: "SuperResolutionService", code: -3, userInfo: [
+                NSLocalizedDescriptionKey: "Failed to create upscaled image."
+            ])
+        }
+        return outCG
+    }
+
+    /// Direct RGBA-to-RGBA 2× / 4× SPAN Super Resolution using 512×512 tiles (4× fewer GPU/ANE
+    /// kernel dispatches than 256×256) with zero intermediate CGImage round-trips between passes.
+    static func upscaleRGBA(
+        rgba: Data,
+        width: Int,
+        height: Int,
+        mode: SuperResolutionMode,
+        onProgress: (@Sendable (Int, Int) -> Void)? = nil
+    ) async throws -> (rgba: Data, width: Int, height: Int) {
+        guard mode != .off else { return (rgba, width, height) }
         guard let modelURL = AIModelPack.superResolution.onnxModelURL else {
             throw NSError(domain: "SuperResolutionService", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "2× SPAN Super Resolution model is not installed. Download it in Tools → Super Resolution."
@@ -633,37 +761,27 @@ enum SuperResolutionService {
 
         let passes = mode == .x4 ? 2 : 1
         return try await Task.detached(priority: .userInitiated) {
-            var current = image
+            var curRGBA = rgba
+            var curW = UInt32(width)
+            var curH = UInt32(height)
             for pass in 0..<passes {
                 onProgress?(pass, passes)
-                guard let rgba = OnnxImageHelpers.extractRGBA(from: current) else {
-                    throw NSError(domain: "SuperResolutionService", code: -2, userInfo: [
-                        NSLocalizedDescriptionKey: "Could not read pixels for 2× SPAN upscaling."
-                    ])
-                }
                 let result = try runOnnxTiledRgbModel(
                     modelPath: modelURL.path,
-                    rgba: rgba,
-                    width: UInt32(current.width),
-                    height: UInt32(current.height),
-                    tileSize: 256,
-                    overlap: 16,
+                    rgba: curRGBA,
+                    width: curW,
+                    height: curH,
+                    tileSize: 512,
+                    overlap: 24,
                     scale: 2,
                     padMultiple: 1
                 )
-                guard let nextCG = OnnxImageHelpers.makeCGImage(
-                    rgba: result.rgba,
-                    width: Int(result.width),
-                    height: Int(result.height)
-                ) else {
-                    throw NSError(domain: "SuperResolutionService", code: -3, userInfo: [
-                        NSLocalizedDescriptionKey: "Failed to create upscaled image."
-                    ])
-                }
-                current = nextCG
+                curRGBA = result.rgba
+                curW = result.width
+                curH = result.height
                 onProgress?(pass + 1, passes)
             }
-            return current
+            return (curRGBA, Int(curW), Int(curH))
         }.value
     }
 }
@@ -672,37 +790,49 @@ enum SuperResolutionService {
 
 enum JPEGDenoiseService {
     static func denoise(image: CGImage, strength: Float = 1.0) async throws -> CGImage {
+        guard let rgba = OnnxImageHelpers.extractRGBA(from: image) else {
+            throw NSError(domain: "JPEGDenoiseService", code: -2, userInfo: [
+                NSLocalizedDescriptionKey: "Could not read image pixels for AI Denoise."
+            ])
+        }
+        let outRGBA = try await denoiseRGBA(rgba: rgba, width: image.width, height: image.height, strength: strength)
+        guard let denoised = OnnxImageHelpers.makeCGImage(
+            rgba: outRGBA,
+            width: image.width,
+            height: image.height,
+            colorSpace: image.colorSpace
+        ) else {
+            throw NSError(domain: "JPEGDenoiseService", code: -3, userInfo: [
+                NSLocalizedDescriptionKey: "Failed to build denoised image."
+            ])
+        }
+        return denoised
+    }
+
+    static func denoiseRGBA(rgba: Data, width: Int, height: Int, strength: Float = 1.0) async throws -> Data {
         guard let modelURL = AIModelPack.jpegDenoise.onnxModelURL else {
             throw NSError(domain: "JPEGDenoiseService", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "NIND JPEG/HEIF AI Denoise model is not installed."
             ])
         }
         return try await Task.detached(priority: .userInitiated) {
-            guard let rgba = OnnxImageHelpers.extractRGBA(from: image) else {
-                throw NSError(domain: "JPEGDenoiseService", code: -2, userInfo: [
-                    NSLocalizedDescriptionKey: "Could not read image pixels for AI Denoise."
-                ])
-            }
             let result = try runOnnxTiledRgbModel(
                 modelPath: modelURL.path,
                 rgba: rgba,
-                width: UInt32(image.width),
-                height: UInt32(image.height),
+                width: UInt32(width),
+                height: UInt32(height),
                 tileSize: 512,
                 overlap: 32,
                 scale: 1,
                 padMultiple: 16
             )
-            guard let denoised = OnnxImageHelpers.makeCGImage(
-                rgba: result.rgba,
-                width: Int(result.width),
-                height: Int(result.height)
-            ) else {
-                throw NSError(domain: "JPEGDenoiseService", code: -3, userInfo: [
-                    NSLocalizedDescriptionKey: "Failed to build denoised image."
-                ])
-            }
-            return OnnxImageHelpers.blend(original: image, processed: denoised, strength: strength)
+            return OnnxImageHelpers.blendRGBA(
+                original: rgba,
+                processed: result.rgba,
+                width: width,
+                height: height,
+                strength: strength
+            )
         }.value
     }
 }
@@ -755,6 +885,72 @@ enum CubeLUTFilter {
             finalCI = lutCI
         }
         return sharedGPUCIContext.createCGImage(finalCI, from: inputCI.extent) ?? image
+    }
+
+    /// Direct RGBA-to-RGBA GPU 3D LUT evaluation with zero intermediate CGImage allocations.
+    static func applyToRGBA(rgba: Data, width: Int, height: Int, lut: ParsedCubeLUT, intensity: Float) -> Data {
+        let t = min(1.0, max(0.0, intensity))
+        let total = width * height * 4
+        guard t > 0.001, width > 0, height > 0, rgba.count >= total else { return rgba }
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let inputCI = CIImage(
+            bitmapData: rgba.prefix(total),
+            bytesPerRow: width * 4,
+            size: CGSize(width: width, height: height),
+            format: .RGBA8,
+            colorSpace: srgb
+        )
+
+        var cubeInputCI = inputCI
+        let (minR, minG, minB) = lut.domainMin
+        let (maxR, maxG, maxB) = lut.domainMax
+        let needsDomainRemap = abs(minR) > 1e-5 || abs(minG) > 1e-5 || abs(minB) > 1e-5
+            || abs(maxR - 1.0) > 1e-5 || abs(maxG - 1.0) > 1e-5 || abs(maxB - 1.0) > 1e-5
+        if needsDomainRemap, let matrix = CIFilter(name: "CIColorMatrix") {
+            let sr = CGFloat(1.0 / max(1e-5, maxR - minR))
+            let sg = CGFloat(1.0 / max(1e-5, maxG - minG))
+            let sb = CGFloat(1.0 / max(1e-5, maxB - minB))
+            matrix.setValue(inputCI, forKey: kCIInputImageKey)
+            matrix.setValue(CIVector(x: sr, y: 0, z: 0, w: 0), forKey: "inputRVector")
+            matrix.setValue(CIVector(x: 0, y: sg, z: 0, w: 0), forKey: "inputGVector")
+            matrix.setValue(CIVector(x: 0, y: 0, z: sb, w: 0), forKey: "inputBVector")
+            matrix.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+            matrix.setValue(CIVector(x: -CGFloat(minR) * sr, y: -CGFloat(minG) * sg, z: -CGFloat(minB) * sb, w: 0), forKey: "inputBiasVector")
+            if let remapped = matrix.outputImage {
+                cubeInputCI = remapped
+            }
+        }
+
+        guard let cubeFilter = CIFilter(name: "CIColorCubeWithColorSpace") else { return rgba }
+        cubeFilter.setValue(cubeInputCI, forKey: kCIInputImageKey)
+        cubeFilter.setValue(lut.dimension, forKey: "inputCubeDimension")
+        cubeFilter.setValue(lut.rgbaData, forKey: "inputCubeData")
+        cubeFilter.setValue(srgb, forKey: "inputColorSpace")
+        guard let lutCI = cubeFilter.outputImage else { return rgba }
+
+        let finalCI: CIImage
+        if t < 0.999, let dissolve = CIFilter(name: "CIDissolveTransition") {
+            dissolve.setValue(inputCI, forKey: kCIInputImageKey)
+            dissolve.setValue(lutCI, forKey: kCIInputTargetImageKey)
+            dissolve.setValue(t, forKey: kCIInputTimeKey)
+            finalCI = dissolve.outputImage ?? lutCI
+        } else {
+            finalCI = lutCI
+        }
+
+        var out = Data(count: total)
+        out.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.baseAddress else { return }
+            sharedGPUCIContext.render(
+                finalCI,
+                toBitmap: ptr,
+                rowBytes: width * 4,
+                bounds: inputCI.extent,
+                format: .RGBA8,
+                colorSpace: srgb
+            )
+        }
+        return out
     }
 }
 
@@ -882,6 +1078,65 @@ enum RepairService {
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ), let outImg = outCtx.makeImage() else { return image }
         return outImg
+    }
+
+    /// Direct multi-core RGBA-to-RGBA edge-preserving deband + 4x4 Bayer ordered dither
+    /// with zero CGContext/CGImage copies (used by full-res exports).
+    static func applyToRGBA(rgba: Data, width w: Int, height h: Int, level: DebandLevel) -> Data {
+        let total = w * h * 4
+        guard level != .off, w > 2, h > 2, rgba.count >= total else { return rgba }
+        var dst = Data(count: total)
+        let bytesPerRow = w * 4
+        let threshold = level.threshold * 255.0
+        let dither = level.ditherAmount * 255.0
+        let offsets: [(Int, Int)] = [(-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, -1), (-1, 1), (1, 1)]
+
+        rgba.withUnsafeBytes { srcRaw in
+            dst.withUnsafeMutableBytes { dstRaw in
+                guard let srcBase = srcRaw.bindMemory(to: UInt8.self).baseAddress,
+                      let dstBase = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return }
+                nonisolated(unsafe) let srcPtr = srcBase
+                nonisolated(unsafe) let dstPtr = dstBase
+                DispatchQueue.concurrentPerform(iterations: h) { y in
+                    let rowOff = y * bytesPerRow
+                    for x in 0..<w {
+                        let i = rowOff + x * 4
+                        let r0 = Float(srcPtr[i])
+                        let g0 = Float(srcPtr[i + 1])
+                        let b0 = Float(srcPtr[i + 2])
+
+                        var sumR = r0
+                        var sumG = g0
+                        var sumB = b0
+                        var weight: Float = 1.0
+
+                        for (dx, dy) in offsets {
+                            let nx = min(w - 1, max(0, x + dx))
+                            let ny = min(h - 1, max(0, y + dy))
+                            let j = ny * bytesPerRow + nx * 4
+                            let nr = Float(srcPtr[j])
+                            let ng = Float(srcPtr[j + 1])
+                            let nb = Float(srcPtr[j + 2])
+                            let diff = max(abs(nr - r0), max(abs(ng - g0), abs(nb - b0)))
+                            if diff <= threshold {
+                                let wgt = 1.0 - (diff / max(1.0, threshold))
+                                sumR += nr * wgt
+                                sumG += ng * wgt
+                                sumB += nb * wgt
+                                weight += wgt
+                            }
+                        }
+
+                        let d = DevelopMath.bayer4x4(x: x, y: y) * dither
+                        dstPtr[i]     = UInt8(min(255, max(0, Int((sumR / weight + d).rounded()))))
+                        dstPtr[i + 1] = UInt8(min(255, max(0, Int((sumG / weight + d).rounded()))))
+                        dstPtr[i + 2] = UInt8(min(255, max(0, Int((sumB / weight + d).rounded()))))
+                        dstPtr[i + 3] = srcPtr[i + 3]
+                    }
+                }
+            }
+        }
+        return dst
     }
 
     /// Runs local AI object removal: prefers macOS 27 Native Core AI **Big-LaMa** (832²/1024² GPU)

@@ -1157,8 +1157,12 @@ struct MaskCanvasOverlay: View {
 
         ZStack(alignment: .topLeading) {
             if let mask = selected, !mask.hidden {
-                // 1. On-Demand Composited Mask Overlay (auto-hides when editing sliders!)
-                if model.showMaskOverlay && !model.isEditingMaskSlider,
+                // 1. On-Demand Composited Mask Overlay:
+                //    On the primary Metal path (`model.previewBuffer != nil`), `MetalPreviewView` composites
+                //    the 1-channel `r8Unorm` mask directly in its GPU fragment shader with zero CPU cost;
+                //    we only draw the `NSImage` fallback here when CPU Repair preview is active.
+                if model.previewBuffer == nil,
+                   model.showMaskOverlay && !model.isEditingMaskSlider,
                    let img = model.maskOverlayImage {
                     Image(nsImage: img)
                         .resizable()

@@ -72,15 +72,18 @@ pub fn merge_hdr_dng(
             message: "Select at least 2 bracketed RAW photos to merge to HDR.".into(),
         });
     }
-    let mut inputs = Vec::with_capacity(paths.len());
-    for p in &paths {
-        inputs.push(
-            FrameInput::read(Path::new(p)).map_err(|e| EditorError::Library {
-                kind: Kind::Other,
-                message: e.to_string(),
-            })?,
-        );
-    }
+    let inputs: Vec<FrameInput> = {
+        use rayon::prelude::*;
+        paths
+            .par_iter()
+            .map(|p| {
+                FrameInput::read(Path::new(p)).map_err(|e| EditorError::Library {
+                    kind: Kind::Other,
+                    message: e.to_string(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
     let opts = MergeOptions {
         demosaic: Demosaic::default(),
         align,

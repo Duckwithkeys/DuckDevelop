@@ -12,7 +12,10 @@ if [ ! -f "vendor/rawmakase/Cargo.toml" ]; then
 fi
 
 case "$(uname -m)" in
-arm64) target=aarch64-apple-darwin ;;
+arm64)
+    target=aarch64-apple-darwin
+    export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=apple-m1"
+    ;;
 x86_64) target=x86_64-apple-darwin ;;
 *) echo "$0: unsupported arch $(uname -m)" >&2; exit 1 ;;
 esac

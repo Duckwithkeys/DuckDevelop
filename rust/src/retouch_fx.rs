@@ -138,40 +138,64 @@ pub fn apply_skin_retouch_strokes(
     let rw = rx1 - rx0 + 1;
     let rh = ry1 - ry0 + 1;
 
-    let mut out = rgba[..n * 4].to_vec();
-    for c in 0..3 {
-        let mut ch = vec![0.0f32; rw * rh];
-        for ly in 0..rh {
-            let sy = ry0 + ly;
-            let dst_row = ly * rw;
-            for lx in 0..rw {
-                let sx = rx0 + lx;
-                ch[dst_row + lx] = rgba[(sy * w + sx) * 4 + c] as f32 / 255.0;
-            }
-        }
-        let fine_blur = box_filter_f32(&box_filter_f32(&ch, rw, rh, fine_r), rw, rh, fine_r);
-        let broad_blur = box_filter_f32(&box_filter_f32(&ch, rw, rh, broad_r), rw, rh, broad_r);
+    let active_w = bbox_max_x - bbox_min_x + 1;
+    let active_h = bbox_max_y - bbox_min_y + 1;
 
-        for sy in bbox_min_y..=bbox_max_y {
-            let ly = sy - ry0;
-            let local_row = ly * rw;
-            let full_row = sy * w;
-            for sx in bbox_min_x..=bbox_max_x {
-                let m = mask[full_row + sx];
-                if m <= 0.001 {
-                    continue;
+    use rayon::prelude::*;
+    let channel_patches: Vec<Vec<u8>> = (0..3usize)
+        .into_par_iter()
+        .map(|c| {
+            let mut ch = vec![0.0f32; rw * rh];
+            for ly in 0..rh {
+                let sy = ry0 + ly;
+                let dst_row = ly * rw;
+                for lx in 0..rw {
+                    let sx = rx0 + lx;
+                    ch[dst_row + lx] = rgba[(sy * w + sx) * 4 + c] as f32 / 255.0;
                 }
-                let li = local_row + (sx - rx0);
-                let orig = ch[li];
-                let high_freq = orig - fine_blur[li];
-                let edge_diff = (orig - broad_blur[li]).abs();
-                let edge_guard = (-edge_diff * edge_diff * 22.0).exp();
-                let eff_m = m * edge_guard;
-
-                let smoothed = broad_blur[li] + high_freq * (0.15 + 0.85 * tex_preserve);
-                let blended = orig * (1.0 - eff_m) + smoothed * eff_m;
-                out[(full_row + sx) * 4 + c] = (blended.clamp(0.0, 1.0) * 255.0).round() as u8;
             }
+            let fine_blur = box_filter_f32(&box_filter_f32(&ch, rw, rh, fine_r), rw, rh, fine_r);
+            let broad_blur = box_filter_f32(&box_filter_f32(&ch, rw, rh, broad_r), rw, rh, broad_r);
+
+            let mut patch = vec![0u8; active_w * active_h];
+            for sy in bbox_min_y..=bbox_max_y {
+                let ly = sy - ry0;
+                let local_row = ly * rw;
+                let full_row = sy * w;
+                let patch_row = (sy - bbox_min_y) * active_w;
+                for sx in bbox_min_x..=bbox_max_x {
+                    let px = sx - bbox_min_x;
+                    let m = mask[full_row + sx];
+                    if m <= 0.001 {
+                        patch[patch_row + px] = rgba[(full_row + sx) * 4 + c];
+                        continue;
+                    }
+                    let li = local_row + (sx - rx0);
+                    let orig = ch[li];
+                    let high_freq = orig - fine_blur[li];
+                    let edge_diff = (orig - broad_blur[li]).abs();
+                    let edge_guard = (-edge_diff * edge_diff * 22.0).exp();
+                    let eff_m = m * edge_guard;
+
+                    let smoothed = broad_blur[li] + high_freq * (0.15 + 0.85 * tex_preserve);
+                    let blended = orig * (1.0 - eff_m) + smoothed * eff_m;
+                    patch[patch_row + px] = (blended.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+            patch
+        })
+        .collect();
+
+    let mut out = rgba[..n * 4].to_vec();
+    for sy in bbox_min_y..=bbox_max_y {
+        let full_row = sy * w;
+        let patch_row = (sy - bbox_min_y) * active_w;
+        for sx in bbox_min_x..=bbox_max_x {
+            let px = sx - bbox_min_x;
+            let o = (full_row + sx) * 4;
+            out[o] = channel_patches[0][patch_row + px];
+            out[o + 1] = channel_patches[1][patch_row + px];
+            out[o + 2] = channel_patches[2][patch_row + px];
         }
     }
 

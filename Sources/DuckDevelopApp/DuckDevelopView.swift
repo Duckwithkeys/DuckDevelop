@@ -719,13 +719,21 @@ struct DuckDevelopView: View {
                     // native-pixel zoom tile in ONE Metal pass, synchronized with Core Animation so
                     // zoom, pan, Repair strokes, Masks, and Crop overlays never drift or jolt.
                     if let buf = model.previewBuffer {
+                        let activeMaskOverlay: MaskOverlayBuffer? = (
+                            model.showInspector
+                            && model.activeTab == .masks
+                            && model.showMaskOverlay
+                            && !model.isEditingMaskSlider
+                            && !(model.selectedMaskIndex.flatMap { idx in model.extended?.masks.first(where: { $0.index == idx })?.hidden } ?? true)
+                        ) ? model.maskOverlayBuffer : nil
                         MetalPreviewView(
                             buffer: buf,
                             viewportSize: geo.size,
                             imageRect: imgRect,
                             regionBuffer: model.zoomScale > 1.2 ? model.regionBuffer : nil,
                             regionNormRect: model.zoomScale > 1.2 ? model.regionRectNormalized : nil,
-                            nearestNeighbor: model.zoomScale >= 6
+                            nearestNeighbor: model.zoomScale >= 6,
+                            maskOverlay: activeMaskOverlay
                         )
                         .frame(width: geo.size.width, height: geo.size.height)
                         .allowsHitTesting(false)

@@ -55,6 +55,15 @@ enum MaskOverlayStyle: String, CaseIterable, Identifiable, Sendable {
     case bw = "B&W Mask"
 
     var id: String { rawValue }
+
+    var metalStyleCode: Int32 {
+        switch self {
+        case .ruby: return 1
+        case .green: return 2
+        case .white: return 3
+        case .bw: return 4
+        }
+    }
 }
 
 enum CropAspectRatio: String, CaseIterable, Identifiable {
@@ -232,24 +241,14 @@ struct PairedPhotoSource: Equatable, Sendable {
 
 enum XMPRatingFlagStore {
     static func read(from xmpURL: URL) -> (rating: Int, flag: PhotoFlag) {
-        guard let text = try? String(contentsOf: xmpURL, encoding: .utf8) else {
-            return (0, .none)
+        let parsed = FastXMPMetadataParser.read(from: xmpURL)
+        let flag: PhotoFlag
+        switch parsed.flagCode {
+        case 1: flag = .picked
+        case -1: flag = .rejected
+        default: flag = .none
         }
-        var rating = 0
-        if let r = extractInt(pattern: #"xmp:Rating="(-?\d+)""#, in: text)
-            ?? extractInt(pattern: #"<xmp:Rating>(-?\d+)</xmp:Rating>"#, in: text) {
-            rating = min(5, max(0, r))
-        }
-        var flag: PhotoFlag = .none
-        if let pick = extractInt(pattern: #"digiKam:PickLabel="(\d+)""#, in: text) {
-            if pick == 3 { flag = .picked }
-            else if pick == 1 { flag = .rejected }
-        } else if text.contains("xmp:Label=\"Picked\"") || text.contains("xmp:Label=\"Green\"") {
-            flag = .picked
-        } else if text.contains("xmp:Label=\"Rejected\"") || text.contains("xmp:Label=\"Red\"") {
-            flag = .rejected
-        }
-        return (rating, flag)
+        return (parsed.rating, flag)
     }
 
     static func write(rating: Int, flag: PhotoFlag, to xmpURL: URL) {
@@ -400,6 +399,7 @@ final class DuckDevelopModel {
     var depthRangeFeather: Float = 0.12
     var depthRangeInvert: Bool = false
     private var cachedDepthEffectsCG: CGImage? = nil
+    private var cachedDepthEffectsRGBA: (rgba: Data, width: Int, height: Int)? = nil
     private var depthEffectsTask: Task<Void, Never>? = nil
     private var cachedMaskSpaceDepthMap: DepthMapBuffer? = nil
 
@@ -417,6 +417,7 @@ final class DuckDevelopModel {
 
     var showLicensesSheet: Bool = false
     private var cachedRetouchFXCG: CGImage? = nil
+    private var cachedRetouchFXRGBA: (rgba: Data, width: Int, height: Int)? = nil
     private var retouchFXTask: Task<Void, Never>? = nil
 
     private var baseRenderedCG: CGImage? = nil
@@ -436,6 +437,7 @@ final class DuckDevelopModel {
         return cg
     }
     private var cachedJPEGDenoisedCG: CGImage? = nil
+    private var cachedJPEGDenoisedRGBA: (rgba: Data, width: Int, height: Int)? = nil
     private var fxTask: Task<Void, Never>? = nil
 
     var currentFXSidecar: DevelopFXSidecar {
@@ -481,10 +483,13 @@ final class DuckDevelopModel {
         retouchFXTask?.cancel()
         retouchFXTask = nil
         cachedJPEGDenoisedCG = nil
+        cachedJPEGDenoisedRGBA = nil
         cachedDepthMap = nil
         cachedMaskSpaceDepthMap = nil
         cachedDepthEffectsCG = nil
+        cachedDepthEffectsRGBA = nil
         cachedRetouchFXCG = nil
+        cachedRetouchFXRGBA = nil
         isRunningJPEGDenoise = false
         isEstimatingDepth = false
         isDepthFocusPickerActive = false
@@ -555,6 +560,7 @@ final class DuckDevelopModel {
         if !depthFX.isActive {
             depthEffectsTask?.cancel()
             cachedDepthEffectsCG = nil
+            cachedDepthEffectsRGBA = nil
             isDepthFocusPickerActive = false
             recompositePreviewFX()
             if !held { saveFXSidecar() }
@@ -574,6 +580,7 @@ final class DuckDevelopModel {
         depthEffectsTask?.cancel()
         depthFX = DepthEffectsFX()
         cachedDepthEffectsCG = nil
+        cachedDepthEffectsRGBA = nil
         isDepthFocusPickerActive = false
         recompositePreviewFX()
         saveFXSidecar()
@@ -597,14 +604,25 @@ final class DuckDevelopModel {
 
     func scheduleDepthEffectsRender(held: Bool) {
         guard depthFX.isActive,
-              let base = ensureBaseRenderedCG(),
               let expectedKey = currentKey,
               let modelURL = AIModelPack.depthAnythingV2.onnxModelURL else { return }
+        let inputSource: (rgba: Data, w: UInt32, h: UInt32)? = {
+            if let raw = latestFrameRGBA, latestFrameWidth > 0, latestFrameHeight > 0 {
+                return (raw, latestFrameWidth, latestFrameHeight)
+            }
+            if let base = ensureBaseRenderedCG(), let raw = OnnxImageHelpers.extractRGBA(from: base) {
+                return (raw, UInt32(base.width), UInt32(base.height))
+            }
+            return nil
+        }()
+        guard let src = inputSource else { return }
         let fxSnapshot = depthFX
         let rustParams = Self.makeRustDepthParams(fxSnapshot)
         let existingDepth = cachedDepthMap
-        let baseW = UInt32(base.width)
-        let baseH = UInt32(base.height)
+        let baseW = src.w
+        let baseH = src.h
+        let baseRGBA = src.rgba
+        let needsCG = !appliedRepairOps.isEmpty
 
         depthEffectsTask?.cancel()
         if existingDepth == nil {
@@ -618,7 +636,6 @@ final class DuckDevelopModel {
                 try? await Task.sleep(nanoseconds: 35_000_000)
                 if Task.isCancelled { return }
             }
-            guard let rgba = OnnxImageHelpers.extractRGBA(from: base) else { return }
             do {
                 let depthMap: DepthMapBuffer
                 if let existingDepth {
@@ -626,14 +643,14 @@ final class DuckDevelopModel {
                 } else {
                     depthMap = try estimateDepthMap(
                         modelPath: modelURL.path,
-                        rgba: rgba,
+                        rgba: baseRGBA,
                         width: baseW,
                         height: baseH
                     )
                 }
                 if Task.isCancelled { return }
                 let processed = try applyDepthEffects(
-                    rgba: rgba,
+                    rgba: baseRGBA,
                     depth: depthMap.depth,
                     width: baseW,
                     height: baseH,
@@ -642,16 +659,18 @@ final class DuckDevelopModel {
                     params: rustParams
                 )
                 if Task.isCancelled { return }
-                let outCG = OnnxImageHelpers.makeCGImage(
-                    rgba: processed.rgba,
-                    width: Int(processed.width),
-                    height: Int(processed.height)
-                )
+                let outW = Int(processed.width)
+                let outH = Int(processed.height)
+                let outRGBA = processed.rgba
+                let outCG: CGImage? = needsCG
+                    ? OnnxImageHelpers.makeCGImage(rgba: outRGBA, width: outW, height: outH)
+                    : nil
                 await MainActor.run { [weak self] in
                     guard let self, self.currentKey == expectedKey, !Task.isCancelled else { return }
                     self.isEstimatingDepth = false
                     self.cachedDepthMap = depthMap
-                    self.cachedDepthEffectsCG = outCG
+                    self.cachedDepthEffectsRGBA = (rgba: outRGBA, width: outW, height: outH)
+                    self.cachedDepthEffectsCG = outCG ?? (self.appliedRepairOps.isEmpty ? nil : OnnxImageHelpers.makeCGImage(rgba: outRGBA, width: outW, height: outH))
                     if existingDepth == nil {
                         self.statusBanner = "3D depth map ready"
                     }
@@ -918,8 +937,12 @@ final class DuckDevelopModel {
             }
             do {
                 let denoised = try await JPEGDenoiseService.denoise(image: base, strength: 1.0)
+                let denoisedRGBA = await Task.detached(priority: .userInitiated) {
+                    OnnxImageHelpers.extractRGBA(from: denoised).map { ($0, denoised.width, denoised.height) }
+                }.value
                 guard !Task.isCancelled, let self else { return }
                 self.cachedJPEGDenoisedCG = denoised
+                self.cachedJPEGDenoisedRGBA = denoisedRGBA
                 self.isRunningJPEGDenoise = false
                 self.regionImage = nil
                 self.regionBuffer = nil
@@ -949,6 +972,7 @@ final class DuckDevelopModel {
             fxTask?.cancel()
             isRunningJPEGDenoise = false
             cachedJPEGDenoisedCG = nil
+            cachedJPEGDenoisedRGBA = nil
             recompositePreviewFX()
             return
         }
@@ -1057,25 +1081,43 @@ final class DuckDevelopModel {
         retouchFXTask?.cancel()
         guard !skinRetouchStrokes.isEmpty else {
             cachedRetouchFXCG = nil
+            cachedRetouchFXRGBA = nil
             recompositePreviewFX()
             return
         }
-        guard let base = ensureBaseRenderedCG(), let expectedKey = currentKey else { return }
+        guard let expectedKey = currentKey else { return }
+        let inputSource: (rgba: Data, w: UInt32, h: UInt32)? = {
+            if let raw = latestFrameRGBA, latestFrameWidth > 0, latestFrameHeight > 0 {
+                return (raw, latestFrameWidth, latestFrameHeight)
+            }
+            if let base = ensureBaseRenderedCG(), let raw = OnnxImageHelpers.extractRGBA(from: base) {
+                return (raw, UInt32(base.width), UInt32(base.height))
+            }
+            return nil
+        }()
+        guard let src = inputSource else { return }
         let skin = skinRetouchStrokes.map {
             SkinRetouchStrokeFfi(radius: $0.radius, strength: $0.strength, texturePreserve: $0.texturePreserve, pointsXy: $0.pointsXY)
         }
-        let bw = UInt32(base.width)
-        let bh = UInt32(base.height)
+        let bw = src.w
+        let bh = src.h
+        let baseRGBA = src.rgba
+        let needsCG = !appliedRepairOps.isEmpty
 
         retouchFXTask = Task.detached(priority: .userInitiated) {
-            guard let rgba = OnnxImageHelpers.extractRGBA(from: base) else { return }
             do {
-                let res = try applySkinRetouchStrokes(rgba: rgba, width: bw, height: bh, strokes: skin)
+                let res = try applySkinRetouchStrokes(rgba: baseRGBA, width: bw, height: bh, strokes: skin)
                 if Task.isCancelled { return }
-                let outCG = OnnxImageHelpers.makeCGImage(rgba: res.rgba, width: Int(bw), height: Int(bh))
+                let outW = Int(bw)
+                let outH = Int(bh)
+                let outRGBA = res.rgba
+                let outCG: CGImage? = needsCG
+                    ? OnnxImageHelpers.makeCGImage(rgba: outRGBA, width: outW, height: outH)
+                    : nil
                 await MainActor.run { [weak self] in
                     guard let self, self.currentKey == expectedKey, !Task.isCancelled else { return }
-                    self.cachedRetouchFXCG = outCG
+                    self.cachedRetouchFXRGBA = (rgba: outRGBA, width: outW, height: outH)
+                    self.cachedRetouchFXCG = outCG ?? (self.appliedRepairOps.isEmpty ? nil : OnnxImageHelpers.makeCGImage(rgba: outRGBA, width: outW, height: outH))
                     self.recompositePreviewFX()
                 }
             } catch {
@@ -1088,36 +1130,80 @@ final class DuckDevelopModel {
     }
 
     func recompositePreviewFX() {
-        guard let base = ensureBaseRenderedCG() else { return }
         let isRAW = (pairedSource?.active == .raw && pairedSource?.rawURL != nil)
-        let hasDenoise = !isRAW && jpegDenoiseEnabled && cachedJPEGDenoisedCG != nil && jpegDenoiseStrength > 0.001
-        let hasRetouch = !skinRetouchStrokes.isEmpty && !isComparingSkinRetouch && cachedRetouchFXCG != nil
-        let hasDepth = depthFX.isActive && cachedDepthEffectsCG != nil
+        let hasDenoise = !isRAW && jpegDenoiseEnabled && (cachedJPEGDenoisedRGBA != nil || cachedJPEGDenoisedCG != nil) && jpegDenoiseStrength > 0.001
+        let hasRetouch = !skinRetouchStrokes.isEmpty && !isComparingSkinRetouch && (cachedRetouchFXRGBA != nil || cachedRetouchFXCG != nil)
+        let hasDepth = depthFX.isActive && (cachedDepthEffectsRGBA != nil || cachedDepthEffectsCG != nil)
         let hasLUT = activeCubeLUT != nil && cubeLUTIntensity > 0.001
 
-        guard hasDenoise || hasRetouch || hasDepth || hasLUT else {
-            previewImage = NSImage(cgImage: base, size: NSSize(width: base.width, height: base.height))
-            if let rgba = latestFrameRGBA, latestFrameWidth > 0, latestFrameHeight > 0 {
+        // Fast Metal RGBA path (99.9% of edits — zero CGImage/NSImage allocations, stays on MTKView!)
+        if appliedRepairOps.isEmpty,
+           let baseRGBA = latestFrameRGBA,
+           latestFrameWidth > 0, latestFrameHeight > 0 {
+            let w = Int(latestFrameWidth)
+            let h = Int(latestFrameHeight)
+            guard hasDenoise || hasRetouch || hasDepth || hasLUT else {
+                previewImage = nil
                 previewBuffer = PreviewPixelBuffer(
-                    width: Int(latestFrameWidth),
-                    height: Int(latestFrameHeight),
-                    rgba: rgba,
+                    width: w,
+                    height: h,
+                    rgba: baseRGBA,
                     revision: allocateTextureRevision()
                 )
-            } else {
-                previewBuffer = nil
+                return
             }
+
+            var currentRGBA = baseRGBA
+            if hasRetouch, let ret = cachedRetouchFXRGBA, ret.width == w, ret.height == h {
+                currentRGBA = ret.rgba
+            }
+            if hasDenoise, let den = cachedJPEGDenoisedRGBA, den.width == w, den.height == h {
+                currentRGBA = OnnxImageHelpers.blendRGBA(
+                    original: currentRGBA,
+                    processed: den.rgba,
+                    width: w,
+                    height: h,
+                    strength: jpegDenoiseStrength
+                )
+            }
+            if hasDepth, let dep = cachedDepthEffectsRGBA, dep.width == w, dep.height == h {
+                currentRGBA = dep.rgba
+            }
+            if let lut = activeCubeLUT, cubeLUTIntensity > 0.001 {
+                currentRGBA = CubeLUTFilter.applyToRGBA(
+                    rgba: currentRGBA,
+                    width: w,
+                    height: h,
+                    lut: lut,
+                    intensity: cubeLUTIntensity
+                )
+            }
+            previewImage = nil
+            previewBuffer = PreviewPixelBuffer(
+                width: w,
+                height: h,
+                rgba: currentRGBA,
+                revision: allocateTextureRevision()
+            )
+            return
+        }
+
+        // Fallback CGImage path when CPU Repair (LaMa / Clone Stamp) is active on the photo
+        guard let base = ensureBaseRenderedCG() else { return }
+        guard hasDenoise || hasRetouch || hasDepth || hasLUT else {
+            previewImage = NSImage(cgImage: base, size: NSSize(width: base.width, height: base.height))
+            previewBuffer = nil
             return
         }
 
         var current = base
-        if hasRetouch, let retCG = cachedRetouchFXCG {
+        if hasRetouch, let retCG = cachedRetouchFXCG ?? cachedRetouchFXRGBA.flatMap({ OnnxImageHelpers.makeCGImage(rgba: $0.rgba, width: $0.width, height: $0.height) }) {
             current = retCG
         }
         if hasDenoise, let denoised = cachedJPEGDenoisedCG {
             current = OnnxImageHelpers.blend(original: current, processed: denoised, strength: jpegDenoiseStrength)
         }
-        if hasDepth, let depthCG = cachedDepthEffectsCG {
+        if hasDepth, let depthCG = cachedDepthEffectsCG ?? cachedDepthEffectsRGBA.flatMap({ OnnxImageHelpers.makeCGImage(rgba: $0.rgba, width: $0.width, height: $0.height) }) {
             current = depthCG
         }
         if let lut = activeCubeLUT, cubeLUTIntensity > 0.001 {
@@ -1268,6 +1354,7 @@ final class DuckDevelopModel {
         didSet { refreshMaskOverlayIfNeeded() }
     }
     var maskOverlayImage: NSImage?
+    var maskOverlayBuffer: MaskOverlayBuffer?
     var isEditingMaskSlider = false {
         didSet { refreshMaskOverlayIfNeeded() }
     }
@@ -1297,9 +1384,13 @@ final class DuckDevelopModel {
         return nil
     }
 
-    /// Returns `previewImage` if already built, or lazily wraps the latest RGBA frame into an `NSImage` on demand.
+    /// Returns `previewImage` if already built, or lazily wraps the active Metal `previewBuffer` (including live FX!) or `latestFrameRGBA` into an `NSImage` on demand.
     func currentPreviewNSImage() -> NSImage? {
         if let img = previewImage { return img }
+        if let buf = previewBuffer, buf.width > 0, buf.height > 0,
+           let cg = OnnxImageHelpers.makeCGImage(rgba: buf.rgba, width: buf.width, height: buf.height) {
+            return NSImage(cgImage: cg, size: NSSize(width: buf.width, height: buf.height))
+        }
         guard let rgba = latestFrameRGBA, latestFrameWidth > 0, latestFrameHeight > 0 else { return nil }
         guard let cg = OnnxImageHelpers.makeCGImage(
             rgba: rgba,
@@ -1336,7 +1427,28 @@ final class DuckDevelopModel {
     var draftCrop: (l: Float, t: Float, r: Float, b: Float)?
     private var preCropSnapshot: (l: Float, t: Float, r: Float, b: Float)?
     var showInspector = true
-    var showScopeHUD = true
+    var showScopeHUD = true {
+        didSet {
+            scopeThrottleBox?.setVisible(showScopeHUD)
+            if showScopeHUD {
+                refreshScopeFromLatestFrame()
+            }
+        }
+    }
+
+    private func refreshScopeFromLatestFrame() {
+        guard let rgba = latestFrameRGBA, latestFrameWidth > 0, latestFrameHeight > 0 else { return }
+        let w = Int(latestFrameWidth)
+        let h = Int(latestFrameHeight)
+        let expectedKey = currentKey
+        Task.detached(priority: .utility) {
+            let scope = ScopeData.compute(rgba: rgba, width: w, height: h)
+            await MainActor.run { [weak self] in
+                guard let self, self.currentKey == expectedKey, self.showScopeHUD, let scope else { return }
+                self.scopeData = scope
+            }
+        }
+    }
     var isAutoToneApplied = false
     private var autoToneAppliedKeys: Set<String> = []
     private var preAutoToneValues: [String: Float] = [:]
@@ -1736,6 +1848,7 @@ final class DuckDevelopModel {
                 self.extended = ext
                 self.cachedMaskOverlay = nil
                 self.maskOverlayImage = nil
+                self.maskOverlayBuffer = nil
                 self.showMaskOverlay = true
                 self.refreshMaskOverlayIfNeeded()
                 let labelSuffix = useCoreAI ? "SAM 2.1" : "SAM"
@@ -1999,6 +2112,7 @@ final class DuckDevelopModel {
                     self.syncRefineSlidersForSelection()
                     self.cachedMaskOverlay = nil
                     self.maskOverlayImage = nil
+                    self.maskOverlayBuffer = nil
                     self.showMaskOverlay = true
                     self.refreshMaskOverlayIfNeeded()
                     self.refreshHistoryAndState(label: target != nil ? "Updated Portrait: \(title)" : "Portrait: \(title)")
@@ -2098,6 +2212,7 @@ final class DuckDevelopModel {
                     self.extended = ext
                     self.cachedMaskOverlay = nil
                     self.maskOverlayImage = nil
+                    self.maskOverlayBuffer = nil
                     self.showMaskOverlay = true
                     self.refreshMaskOverlayIfNeeded()
                     self.refreshHistoryAndState(label: resetToOriginal ? "Reset Mask Refinement" : "Refined Mask Edges")
@@ -2190,6 +2305,7 @@ final class DuckDevelopModel {
         didSet {
             if selectedMaskIndex != oldValue {
                 maskOverlayImage = nil
+                maskOverlayBuffer = nil
             }
             refreshMaskOverlayIfNeeded()
         }
@@ -2203,8 +2319,17 @@ final class DuckDevelopModel {
     var currentHistoryIndex: Int = 0
 
     private var maskOverlayRevision: UInt64 = 0
-    private var cachedMaskOverlay: (key: UInt64, maskIndex: UInt32, rev: UInt64, overlay: MaskOverlay)?
+    private var isDraggingMaskHandle = false
+    private var cachedMaskOverlay: (key: UInt64, maskIndex: UInt32, rev: UInt64, maxEdge: UInt32, overlay: MaskOverlay)?
     private var maskOverlayTask: Task<Void, Never>?
+    private var thumbnailLoadTask: Task<Void, Never>?
+    private var xmpHydrateTask: Task<Void, Never>?
+    nonisolated(unsafe) private static let thumbnailCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 360
+        cache.totalCostLimit = 96 * 1024 * 1024
+        return cache
+    }()
 
     private var editor: Editor?
     private let relay = FrameRelay()
@@ -2221,6 +2346,38 @@ final class DuckDevelopModel {
     private var viewportRegionTask: Task<Void, Never>?
     private var repairReplayTask: Task<Void, Never>?
     private var isInRegionView = false
+
+    /// Thread-safe visibility + ~15fps throttle for `ScopeData` so hidden scopes cost 0.0 ms
+    /// and active slider drags never compute scopes more than ~15 times/sec.
+    final class ScopeThrottleBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastTimestamp: CFAbsoluteTime = 0
+        private var visible: Bool
+        init(visible: Bool) { self.visible = visible }
+        func setVisible(_ v: Bool) {
+            lock.lock()
+            visible = v
+            if v { lastTimestamp = 0 }
+            lock.unlock()
+        }
+        func resetThrottle() {
+            lock.lock()
+            lastTimestamp = 0
+            lock.unlock()
+        }
+        func shouldCompute(interval: CFAbsoluteTime = 0.065) -> Bool {
+            let now = CFAbsoluteTimeGetCurrent()
+            lock.lock()
+            defer { lock.unlock() }
+            guard visible else { return false }
+            if now - lastTimestamp >= interval {
+                lastTimestamp = now
+                return true
+            }
+            return false
+        }
+    }
+    private var scopeThrottleBox: ScopeThrottleBox?
 
     private func allocateTextureRevision() -> UInt64 {
         nextTextureRevision &+= 1
@@ -2342,23 +2499,8 @@ final class DuckDevelopModel {
         try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
 
-        // Thread-safe throttle for ScopeData (histogram/waveform) so rapid 60fps slider drags
-        // compute scopes at ~15fps instead of burning CPU on every intermediate frame.
-        final class ScopeThrottle: @unchecked Sendable {
-            private let lock = NSLock()
-            private var lastTimestamp: CFAbsoluteTime = 0
-            func shouldCompute(interval: CFAbsoluteTime = 0.065) -> Bool {
-                let now = CFAbsoluteTimeGetCurrent()
-                lock.lock()
-                defer { lock.unlock() }
-                if now - lastTimestamp >= interval {
-                    lastTimestamp = now
-                    return true
-                }
-                return false
-            }
-        }
-        let scopeThrottle = ScopeThrottle()
+        let scopeThrottle = ScopeThrottleBox(visible: showScopeHUD)
+        self.scopeThrottleBox = scopeThrottle
 
         relay.onFrame = { [weak self] frame in
             let rev = frame.revision
@@ -2411,14 +2553,17 @@ final class DuckDevelopModel {
                         self.regionRectNormalized = nil
                     }
                     self.cachedJPEGDenoisedCG = nil
+                    self.cachedJPEGDenoisedRGBA = nil
                     self.cachedDepthEffectsCG = nil
+                    self.cachedDepthEffectsRGBA = nil
                     self.cachedRetouchFXCG = nil
+                    self.cachedRetouchFXRGBA = nil
                     let hasLiveLUT = self.activeCubeLUT != nil && self.cubeLUTIntensity > 0.001
                     let hasDepthFX = self.depthFX.isActive && AIModelPack.depthAnythingV2.onnxModelURL != nil
                     let hasRetouchFX = !self.skinRetouchStrokes.isEmpty
                     let isRAWFrame = (self.pairedSource?.active == .raw && self.pairedSource?.rawURL != nil)
                     let needsJPEGDenoise = !isRAWFrame && self.jpegDenoiseEnabled && AIModelManager.shared.isInstalled(.jpegDenoise)
-                    let needsCPUImage = !self.appliedRepairOps.isEmpty || hasLiveLUT || hasDepthFX || hasRetouchFX || needsJPEGDenoise
+                    let needsCPUImage = !self.appliedRepairOps.isEmpty || needsJPEGDenoise
                     let baseCG: CGImage? = needsCPUImage
                         ? OnnxImageHelpers.makeCGImage(rgba: rgba, width: Int(w), height: Int(h))
                         : nil
@@ -2470,11 +2615,22 @@ final class DuckDevelopModel {
                                 self.previewBuffer = nil
                             }
                         }
-                    } else if hasLiveLUT, let baseCG, let lut = self.activeCubeLUT {
+                    } else if hasLiveLUT, let lut = self.activeCubeLUT {
                         self.repairReplayTask?.cancel()
-                        let graded = CubeLUTFilter.apply(to: baseCG, lut: lut, intensity: self.cubeLUTIntensity)
-                        self.previewImage = NSImage(cgImage: graded, size: NSSize(width: graded.width, height: graded.height))
-                        self.previewBuffer = nil
+                        let gradedRGBA = CubeLUTFilter.applyToRGBA(
+                            rgba: rgba,
+                            width: Int(w),
+                            height: Int(h),
+                            lut: lut,
+                            intensity: self.cubeLUTIntensity
+                        )
+                        self.previewImage = nil
+                        self.previewBuffer = PreviewPixelBuffer(
+                            width: Int(w),
+                            height: Int(h),
+                            rgba: gradedRGBA,
+                            revision: self.allocateTextureRevision()
+                        )
                     } else {
                         // Fast Metal zero-NSImage path: upload raw RGBA directly to GPU without allocating a CGImage/NSImage!
                         self.repairReplayTask?.cancel()
@@ -2803,53 +2959,82 @@ final class DuckDevelopModel {
     }
 
     func openPhotos(urls: [URL]) {
-        // Expand any selected directories into their supported RAW/JPEG files
-        let fm = FileManager.default
-        let supported = PairedPhotoSource.rawExtensions.union(PairedPhotoSource.renderedExtensions)
-        var expanded: [URL] = []
-        for url in urls {
-            var isDir: ObjCBool = false
-            if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                if let entries = try? fm.contentsOfDirectory(
-                    at: url,
-                    includingPropertiesForKeys: [.isRegularFileKey],
-                    options: [.skipsHiddenFiles]
-                ) {
-                    let matching = entries
-                        .filter { supported.contains($0.pathExtension.lowercased()) }
-                        .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-                    expanded.append(contentsOf: matching)
-                }
-            } else if supported.contains(url.pathExtension.lowercased()) {
-                expanded.append(url)
-            }
-        }
+        thumbnailLoadTask?.cancel()
+        xmpHydrateTask?.cancel()
 
-        // Deduplicate paired RAW+JPEG stems so each shot appears once in the filmstrip
-        var seenStems = Set<String>()
-        var items: [FilmstripItem] = []
-        for url in expanded {
-            let pair = PairedPhotoSource.discover(for: url)
-            let stemKey = (pair.rawURL ?? pair.jpegURL)?.deletingPathExtension().path.lowercased() ?? url.path.lowercased()
-            if seenStems.insert(stemKey).inserted {
-                let xmpMeta = pair.xmpSidecarURL.map { XMPRatingFlagStore.read(from: $0) }
-                items.append(FilmstripItem(
-                    source: pair,
-                    thumbnail: nil,
-                    rating: xmpMeta?.rating ?? 0,
-                    flag: xmpMeta?.flag ?? .none,
-                    hasEditSidecar: Self.hasEditSidecarOnDisk(for: pair)
-                ))
-            }
-        }
-        guard !items.isEmpty else {
+        // O(N) single-pass directory stem indexer: pairs RAW+JPEG and checks .xmp / .duckdevelop / .duckdevelop-fx
+        // from one directory listing per folder instead of O(N²) sibling rescans and thousands of fileExists calls!
+        let catalogEntries = CatalogDirectoryIndexer.buildEntries(
+            from: urls,
+            rawExtensions: PairedPhotoSource.rawExtensions,
+            renderedExtensions: PairedPhotoSource.renderedExtensions
+        )
+        guard !catalogEntries.isEmpty else {
             statusBanner = "No supported RAW or JPEG photos found."
             return
         }
+
+        var items: [FilmstripItem] = []
+        items.reserveCapacity(catalogEntries.count)
+        var pendingXMP: [(index: Int, id: UUID, xmpURL: URL)] = []
+
+        for (idx, entry) in catalogEntries.enumerated() {
+            let pair = PairedPhotoSource(
+                rawURL: entry.rawURL,
+                jpegURL: entry.renderedURL,
+                active: entry.rawURL != nil ? .raw : .jpeg
+            )
+            let thumbKey = (pair.jpegURL ?? pair.rawURL)?.path as NSString?
+            let cachedThumb = thumbKey.flatMap { Self.thumbnailCache.object(forKey: $0) }
+
+            // Hydrate item 0 immediately (< 0.1 ms) so the active photo's stars/flag are exact on frame 1,
+            // and defer off-screen XMP disk reads to a background task so large shoots open instantaneously.
+            var rating = 0
+            var flag: PhotoFlag = .none
+            if idx == 0, let xmpURL = entry.xmpURL {
+                let meta = XMPRatingFlagStore.read(from: xmpURL)
+                rating = meta.rating
+                flag = meta.flag
+            }
+            let item = FilmstripItem(
+                source: pair,
+                thumbnail: cachedThumb,
+                rating: rating,
+                flag: flag,
+                hasEditSidecar: entry.hasEditSidecar
+            )
+            items.append(item)
+            if idx > 0, let xmpURL = entry.xmpURL {
+                pendingXMP.append((index: idx, id: item.id, xmpURL: xmpURL))
+            }
+        }
+
         filmstrip = items
         currentFilmstripIndex = 0
         loadFilmstripItem(at: 0)
-        loadFilmstripThumbnails()
+        loadFilmstripThumbnails(around: 0)
+
+        if !pendingXMP.isEmpty {
+            xmpHydrateTask = Task.detached(priority: .utility) { [weak self] in
+                var updates: [(index: Int, id: UUID, rating: Int, flag: PhotoFlag)] = []
+                updates.reserveCapacity(pendingXMP.count)
+                for job in pendingXMP {
+                    if Task.isCancelled { return }
+                    let meta = XMPRatingFlagStore.read(from: job.xmpURL)
+                    if meta.rating != 0 || meta.flag != .none {
+                        updates.append((job.index, job.id, meta.rating, meta.flag))
+                    }
+                }
+                guard !updates.isEmpty, !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    for u in updates where u.index < self.filmstrip.count && self.filmstrip[u.index].id == u.id {
+                        self.filmstrip[u.index].rating = u.rating
+                        self.filmstrip[u.index].flag = u.flag
+                    }
+                }
+            }
+        }
     }
 
     func openPhoto(url: URL) {
@@ -2883,12 +3068,16 @@ final class DuckDevelopModel {
         isSpacePanning = false
         cachedMaskOverlay = nil
         maskOverlayImage = nil
+        maskOverlayBuffer = nil
         cachedMaskProxy = nil
         maskOverlayTask?.cancel()
+        thumbnailLoadTask?.cancel()
+        xmpHydrateTask?.cancel()
         subjectMattingTask?.cancel()
         objectSelectTask?.cancel()
         neighborPreloadTask?.cancel()
         isInteractiveDraftActive = false
+        isDraggingMaskHandle = false
         subjectMattingFallbackNotice = nil
         SubjectMattingManager.shared.unloadAllModelsNow()
         draftCrop = nil
@@ -2909,11 +3098,24 @@ final class DuckDevelopModel {
 
     func selectFilmstripIndex(_ idx: Int) {
         guard idx >= 0, idx < filmstrip.count, idx != currentFilmstripIndex else { return }
+        let prevIdx = currentFilmstripIndex
         if history?.unsaved == true {
             saveRecipe()
         }
         currentFilmstripIndex = idx
         loadFilmstripItem(at: idx)
+
+        // On large shoots, trim far-away decoded NSImage references from the struct array (they stay
+        // warm in `Self.thumbnailCache` up to 360 entries) and re-prioritize outward from `idx`!
+        if filmstrip.count > 260 {
+            let keepWindow = 180
+            for i in 0..<filmstrip.count where abs(i - idx) > keepWindow && filmstrip[i].thumbnail != nil {
+                filmstrip[i].thumbnail = nil
+            }
+        }
+        if abs(idx - prevIdx) > 12 || filmstrip[idx].thumbnail == nil {
+            loadFilmstripThumbnails(around: idx)
+        }
     }
 
     func selectNextPhoto() {
@@ -2937,6 +3139,7 @@ final class DuckDevelopModel {
         isSpacePanning = false
         cachedMaskOverlay = nil
         maskOverlayImage = nil
+        maskOverlayBuffer = nil
         cachedMaskProxy = nil
         maskOverlayTask?.cancel()
         repairStrokes.removeAll()
@@ -2956,42 +3159,79 @@ final class DuckDevelopModel {
         preloadFilmstripNeighbors(around: idx)
     }
 
-    private func loadFilmstripThumbnails() {
-        let items = filmstrip
-        // Bounded concurrency (4 workers) so opening a large folder never starves the active RAW decode!
-        Task.detached(priority: .utility) {
-            await withTaskGroup(of: Void.self) { group in
+    private func loadFilmstripThumbnails(around centerIndex: Int) {
+        thumbnailLoadTask?.cancel()
+        guard !filmstrip.isEmpty else { return }
+        let order = CenterOutOrder.indices(count: filmstrip.count, center: centerIndex)
+
+        struct ThumbJob: Sendable {
+            let idx: Int
+            let id: UUID
+            let url: URL
+        }
+
+        var jobs: [ThumbJob] = []
+        jobs.reserveCapacity(order.count)
+        for idx in order {
+            if filmstrip[idx].thumbnail != nil { continue }
+            guard let url = filmstrip[idx].source.jpegURL ?? filmstrip[idx].source.rawURL else { continue }
+            if let cached = Self.thumbnailCache.object(forKey: url.path as NSString) {
+                filmstrip[idx].thumbnail = cached
+                continue
+            }
+            jobs.append(ThumbJob(idx: idx, id: filmstrip[idx].id, url: url))
+        }
+        guard !jobs.isEmpty else { return }
+
+        // Bounded concurrency (4 workers) ordered outward from `centerIndex` so visible cells
+        // populate immediately without starving the active RAW decode!
+        thumbnailLoadTask = Task.detached(priority: .utility) { [weak self] in
+            await withTaskGroup(of: (Int, UUID, String, CGImage)?.self) { group in
                 let maxConcurrent = 4
-                var nextIdx = 0
-                while nextIdx < items.count {
-                    if nextIdx >= maxConcurrent {
-                        await group.next()
+                var inFlight = 0
+
+                func consumeNext() async {
+                    guard let res = await group.next() else { return }
+                    inFlight -= 1
+                    guard let (idx, id, path, cg) = res else { return }
+                    await MainActor.run { [weak self] in
+                        let thumb = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                        let approxBytes = max(1, cg.width * cg.height * 4)
+                        Self.thumbnailCache.setObject(thumb, forKey: path as NSString, cost: approxBytes)
+                        guard let self, idx < self.filmstrip.count, self.filmstrip[idx].id == id else { return }
+                        self.filmstrip[idx].thumbnail = thumb
                     }
-                    let idx = nextIdx
-                    let item = items[idx]
-                    nextIdx += 1
-                    guard let url = item.source.jpegURL ?? item.source.rawURL else { continue }
+                }
+
+                for job in jobs {
+                    if Task.isCancelled { break }
+                    if inFlight >= maxConcurrent {
+                        await consumeNext()
+                    }
+                    inFlight += 1
                     group.addTask {
-                        let thumb = Self.makeFastThumbnail(url: url, maxPixel: 140)
-                        await MainActor.run { [weak self] in
-                            guard let self, idx < self.filmstrip.count, self.filmstrip[idx].id == item.id else { return }
-                            self.filmstrip[idx].thumbnail = thumb
+                        guard !Task.isCancelled,
+                              let cg = Self.makeFastThumbnailCG(url: job.url, maxPixel: 140) else {
+                            return nil
                         }
+                        return (job.idx, job.id, job.url.path, cg)
                     }
+                }
+                while inFlight > 0 {
+                    await consumeNext()
                 }
             }
         }
     }
 
-    private nonisolated static func makeFastThumbnail(url: URL, maxPixel: Int) -> NSImage? {
+    private nonisolated static func makeFastThumbnailCG(url: URL, maxPixel: Int) -> CGImage? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixel,
             kCGImageSourceCreateThumbnailWithTransform: true,
         ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
-        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
     }
 
     func switchSourceKind(_ kind: PairedPhotoSource.ActiveKind) {
@@ -3017,6 +3257,7 @@ final class DuckDevelopModel {
         isSpacePanning = false
         cachedMaskOverlay = nil
         maskOverlayImage = nil
+        maskOverlayBuffer = nil
         cachedMaskProxy = nil
         maskOverlayTask?.cancel()
         isLoading = true
@@ -3308,6 +3549,7 @@ final class DuckDevelopModel {
             }
         } else if isInteractiveDraftActive {
             isInteractiveDraftActive = false
+            scopeThrottleBox?.resetThrottle()
             editor.setView(maxEdge: 2048)
         }
     }
@@ -3517,6 +3759,7 @@ final class DuckDevelopModel {
         retouchFXTask?.cancel()
         depthFX = DepthEffectsFX()
         cachedDepthEffectsCG = nil
+        cachedDepthEffectsRGBA = nil
         isDepthFocusPickerActive = false
         isDepthRangePreviewActive = false
         depthRangePreviewImage = nil
@@ -3527,11 +3770,13 @@ final class DuckDevelopModel {
         isComparingSkinRetouch = false
         skinRetouchStrokes = []
         cachedRetouchFXCG = nil
+        cachedRetouchFXRGBA = nil
         activeCubeLUT = nil
         activeCubeLUTPath = nil
         cubeLUTIntensity = 1.0
         jpegDenoiseEnabled = false
         cachedJPEGDenoisedCG = nil
+        cachedJPEGDenoisedRGBA = nil
         saveFXSidecar()
         recompositePreviewFX()
         if let st = try? editor.resetAll(key: key) {
@@ -3789,9 +4034,13 @@ final class DuckDevelopModel {
 
     func updateMaskGeometry(index: UInt32, x0: Float, y0: Float, x1: Float, y1: Float, feather: Float, angle: Float = 0, held: Bool) {
         guard let editor, let key = currentKey else { return }
+        isDraggingMaskHandle = held
         if let ext = try? editor.updateMaskGeometry(key: key, index: index, x0: x0, y0: y0, x1: x1, y1: y1, feather: feather, angle: angle, held: held) {
             extended = ext
-            if !held { refreshHistoryAndState(label: "Adjusted Mask") }
+            if !held {
+                refreshMaskOverlayIfNeeded()
+                refreshHistoryAndState(label: "Adjusted Mask")
+            }
         }
     }
 
@@ -3980,6 +4229,7 @@ final class DuckDevelopModel {
 
     func updateColorRangeAmount(maskIndex: UInt32, compIndex: UInt32, amount: Float, held: Bool) {
         guard let editor, let key = currentKey else { return }
+        isDraggingMaskHandle = held
         if let ext = try? editor.updateColorRangeAmount(
             key: key,
             maskIndex: maskIndex,
@@ -3988,7 +4238,10 @@ final class DuckDevelopModel {
             held: held
         ) {
             extended = ext
-            if !held { refreshHistoryAndState(label: "Color Range Refine") }
+            if !held {
+                refreshMaskOverlayIfNeeded()
+                refreshHistoryAndState(label: "Color Range Refine")
+            }
         }
     }
 
@@ -4002,6 +4255,7 @@ final class DuckDevelopModel {
         held: Bool
     ) {
         guard let editor, let key = currentKey else { return }
+        isDraggingMaskHandle = held
         let clamped = DevelopMath.clampLuminanceRange(low: low, high: high)
         if let ext = try? editor.updateLuminanceRange(
             key: key,
@@ -4014,7 +4268,10 @@ final class DuckDevelopModel {
             held: held
         ) {
             extended = ext
-            if !held { refreshHistoryAndState(label: "Luminance Range") }
+            if !held {
+                refreshMaskOverlayIfNeeded()
+                refreshHistoryAndState(label: "Luminance Range")
+            }
         }
     }
 
@@ -4079,57 +4336,83 @@ final class DuckDevelopModel {
               !mask.hidden else {
             maskOverlayTask?.cancel()
             if maskOverlayImage != nil { maskOverlayImage = nil }
+            if maskOverlayBuffer != nil { maskOverlayBuffer = nil }
             return
         }
 
         let rev = maskOverlayRevision
         let style = maskOverlayStyle
+        let needsCPUFallback = (previewBuffer == nil)
+        // Fast 1024px draft mask weights (~9× fewer pixels) while dragging gradient/range handles,
+        // snapping immediately to crisp 3072px on mouse release!
+        let targetMaxEdge: UInt32 = isDraggingMaskHandle ? 1024 : 3072
 
         if let cached = cachedMaskOverlay,
            cached.key == key,
            cached.maskIndex == maskIdx,
-           cached.rev == rev {
-            maskOverlayImage = Self.makeMaskOverlayImage(
+           cached.rev == rev,
+           cached.maxEdge >= targetMaxEdge {
+            maskOverlayBuffer = MaskOverlayBuffer(
+                width: Int(cached.overlay.width),
+                height: Int(cached.overlay.height),
+                alpha: cached.overlay.alpha,
+                styleCode: style.metalStyleCode,
+                revision: allocateTextureRevision()
+            )
+            maskOverlayImage = needsCPUFallback ? Self.makeMaskOverlayImage(
                 alpha: cached.overlay.alpha,
                 width: Int(cached.overlay.width),
                 height: Int(cached.overlay.height),
                 style: style
-            )
+            ) : nil
             return
         }
 
         maskOverlayTask?.cancel()
         maskOverlayTask = Task.detached(priority: .userInitiated) { [weak self] in
-            guard let overlay = try? editor.maskOverlayWeights(key: key, maskIndex: maskIdx, maxEdge: 3072) else {
+            guard let overlay = try? editor.maskOverlayWeights(key: key, maskIndex: maskIdx, maxEdge: targetMaxEdge) else {
                 await MainActor.run { [weak self] in
                     guard let self, self.currentKey == key, self.selectedMaskIndex == maskIdx, self.maskOverlayRevision == rev else { return }
                     self.maskOverlayImage = nil
+                    self.maskOverlayBuffer = nil
                 }
                 return
             }
             if Task.isCancelled { return }
-            let img = Self.makeMaskOverlayImage(
+            let cpuImg: NSImage? = needsCPUFallback ? Self.makeMaskOverlayImage(
                 alpha: overlay.alpha,
                 width: Int(overlay.width),
                 height: Int(overlay.height),
                 style: style
-            )
+            ) : nil
             await MainActor.run { [weak self] in
                 guard let self,
                       self.currentKey == key,
                       self.selectedMaskIndex == maskIdx,
                       self.maskOverlayRevision == rev else { return }
-                self.cachedMaskOverlay = (key: key, maskIndex: maskIdx, rev: rev, overlay: overlay)
+                self.cachedMaskOverlay = (key: key, maskIndex: maskIdx, rev: rev, maxEdge: targetMaxEdge, overlay: overlay)
                 if self.activeTab == .masks && self.showMaskOverlay && !self.isEditingMaskSlider {
-                    if self.maskOverlayStyle == style {
-                        self.maskOverlayImage = img
+                    let curStyle = self.maskOverlayStyle
+                    self.maskOverlayBuffer = MaskOverlayBuffer(
+                        width: Int(overlay.width),
+                        height: Int(overlay.height),
+                        alpha: overlay.alpha,
+                        styleCode: curStyle.metalStyleCode,
+                        revision: self.allocateTextureRevision()
+                    )
+                    if self.previewBuffer == nil {
+                        if curStyle == style, let cpuImg {
+                            self.maskOverlayImage = cpuImg
+                        } else {
+                            self.maskOverlayImage = Self.makeMaskOverlayImage(
+                                alpha: overlay.alpha,
+                                width: Int(overlay.width),
+                                height: Int(overlay.height),
+                                style: curStyle
+                            )
+                        }
                     } else {
-                        self.maskOverlayImage = Self.makeMaskOverlayImage(
-                            alpha: overlay.alpha,
-                            width: Int(overlay.width),
-                            height: Int(overlay.height),
-                            style: self.maskOverlayStyle
-                        )
+                        self.maskOverlayImage = nil
                     }
                 }
             }
@@ -4289,9 +4572,13 @@ final class DuckDevelopModel {
 
     func updateComponentGeometry(maskIndex: UInt32, compIndex: UInt32, x0: Float, y0: Float, x1: Float, y1: Float, feather: Float, angle: Float = 0, held: Bool) {
         guard let editor, let key = currentKey else { return }
+        isDraggingMaskHandle = held
         if let ext = try? editor.updateComponentGeometry(key: key, maskIndex: maskIndex, compIndex: compIndex, x0: x0, y0: y0, x1: x1, y1: y1, feather: feather, angle: angle, held: held) {
             extended = ext
-            if !held { refreshHistoryAndState(label: "Adjusted Mask") }
+            if !held {
+                refreshMaskOverlayIfNeeded()
+                refreshHistoryAndState(label: "Adjusted Mask")
+            }
         }
     }
 
@@ -4714,6 +5001,7 @@ final class DuckDevelopModel {
         baseBitmapByComponent.removeAll()
         cachedMaskOverlay = nil
         maskOverlayImage = nil
+        maskOverlayBuffer = nil
         cachedMaskProxy = nil
         maskOverlayTask?.cancel()
         if let ext = try? editor.clearMasks(key: key) {
@@ -4759,6 +5047,7 @@ final class DuckDevelopModel {
         if !depthFX.isActive {
             depthEffectsTask?.cancel()
             cachedDepthEffectsCG = nil
+            cachedDepthEffectsRGBA = nil
             recompositePreviewFX()
         } else if depthChanged {
             scheduleDepthEffectsRender(held: false)
@@ -5010,13 +5299,14 @@ final class DuckDevelopModel {
         let superRes = exportSuperRes
         let deband = exportDeband
         let repairOps = appliedRepairOps
+        let sourcePhotoURL = pairedSource?.activeURL
         let isRAW = (pairedSource?.active == .raw && pairedSource?.rawURL != nil)
         let runJPEGDenoise = !isRAW && jpegDenoiseEnabled && jpegDenoiseStrength > 0.001
         let jpegDenoiseStr = jpegDenoiseStrength
         let exportDepthFX = depthFX
         let runDepth = exportDepthFX.isActive && AIModelPack.depthAnythingV2.onnxModelURL != nil
         let depthModelURL = AIModelPack.depthAnythingV2.onnxModelURL
-        let exportCachedDepth = cachedDepthMap
+        let exportCachedDepth = cachedDepthMap ?? cachedMaskSpaceDepthMap
         let exportDepthParams = Self.makeRustDepthParams(exportDepthFX)
         let exportSkin = skinRetouchStrokes.map {
             SkinRetouchStrokeFfi(radius: $0.radius, strength: $0.strength, texturePreserve: $0.texturePreserve, pointsXy: $0.pointsXY)
@@ -5041,46 +5331,63 @@ final class DuckDevelopModel {
                 let destDir = dest.deletingLastPathComponent()
                 try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
 
-                // Whenever ANY post-pass is needed (HEIF, Repair, Skin Smooth, AI Denoise, Depth, LUT,
-                // Deband, or Super Resolution), ALWAYS export Pass 1 to a lossless temp TIFF so:
-                // 1) We never double-compress JPEG,
-                // 2) CGImageSource never collides with overwriting `dest`,
-                // 3) `dest` is never created or corrupted until the full pipeline succeeds atomically.
-                let intermediateURL: URL = needsPostPass
-                    ? FileManager.default.temporaryDirectory.appendingPathComponent("dd-export-\(UUID().uuidString).tif")
-                    : dest
-                defer {
-                    if needsPostPass {
-                        try? FileManager.default.removeItem(at: intermediateURL)
+                if !needsPostPass {
+                    // Direct 100% native RAWmakase export reusing `snap.image()` in RAM (zero second RAW demosaic!)
+                    let notice = try snap.exportWithQuality(path: dest.path, quality: quality)
+                    guard FileManager.default.fileExists(atPath: dest.path) else {
+                        throw NSError(domain: "DuckDevelopExport", code: -4, userInfo: [
+                            NSLocalizedDescriptionKey: "Export finished but output file was not found at \(dest.lastPathComponent)."
+                        ])
                     }
+                    await MainActor.run { [weak self] in
+                        self?.isExporting = false
+                        let folder = dest.deletingLastPathComponent().lastPathComponent
+                        self?.statusBanner = "Exported \(dest.lastPathComponent) → \(folder)"
+                        _ = notice
+                    }
+                    return
                 }
-                let notice = try snap.exportWithQuality(path: intermediateURL.path, quality: quality)
 
-                var finalDest = dest
-                var outFormat = format
-                var finalW = 0
-                var finalH = 0
-                var jxlFallbackNote: String? = nil
+                // Post-pass FX / HEIF pipeline:
+                // Render Pass 1 directly in memory (`snap.renderFullRgba8()`) to skip the 150-360 MB
+                // disk TIFF write + read! Only use a lossless temp TIFF if full-sensor RAW AI Denoise
+                // is ALSO active alongside post-stage FX (so RAW AI Denoise runs through ExportRequest).
+                var workRGBA: Data
+                var workW: Int
+                var workH: Int
+                var baseMetadata: [CFString: Any]? = nil
 
-                if needsPostPass {
-                    // Load and immediately release CGImageSource so no file descriptor stays open.
-                    let loaded: (cg: CGImage, metadata: [CFString: Any]?) = try {
-                        guard let srcImg = CGImageSourceCreateWithURL(intermediateURL as CFURL, nil),
-                              let decoded = CGImageSourceCreateImageAtIndex(srcImg, 0, nil) else {
-                            throw NSError(domain: "DuckDevelopExport", code: -1, userInfo: [
-                                NSLocalizedDescriptionKey: "Could not read intermediate image for post-processing."
-                            ])
-                        }
-                        var props = CGImageSourceCopyPropertiesAtIndex(srcImg, 0, nil) as? [CFString: Any]
-                        props?.removeValue(forKey: kCGImagePropertyOrientation)
-                        return (decoded, props)
-                    }()
-                    var cg = loaded.cg
+                if snap.usesAiDenoise() {
+                    let intermediateURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("dd-export-\(UUID().uuidString).tif")
+                    defer { try? FileManager.default.removeItem(at: intermediateURL) }
+                    _ = try snap.exportWithQuality(path: intermediateURL.path, quality: quality)
+                    guard let srcImg = CGImageSourceCreateWithURL(intermediateURL as CFURL, nil),
+                          let decoded = CGImageSourceCreateImageAtIndex(srcImg, 0, nil),
+                          let extracted = OnnxImageHelpers.extractRGBA(from: decoded) else {
+                        throw NSError(domain: "DuckDevelopExport", code: -1, userInfo: [
+                            NSLocalizedDescriptionKey: "Could not read intermediate AI Denoise image for post-processing."
+                        ])
+                    }
+                    var props = CGImageSourceCopyPropertiesAtIndex(srcImg, 0, nil) as? [CFString: Any]
+                    props?.removeValue(forKey: kCGImagePropertyOrientation)
+                    baseMetadata = props
+                    workRGBA = extracted
+                    workW = decoded.width
+                    workH = decoded.height
+                } else {
+                    let rendered = try snap.renderFullRgba8()
+                    workRGBA = rendered.rgba
+                    workW = Int(rendered.width)
+                    workH = Int(rendered.height)
+                    baseMetadata = Self.readSourceImageMetadata(from: sourcePhotoURL, targetWidth: workW, targetHeight: workH)
+                }
 
-                    if !repairOps.isEmpty {
-                        await MainActor.run { [weak self] in
-                            self?.statusBanner = "Applying \(repairOps.count) repair(s) at full resolution..."
-                        }
+                if !repairOps.isEmpty {
+                    await MainActor.run { [weak self] in
+                        self?.statusBanner = "Applying \(repairOps.count) repair(s) at full resolution..."
+                    }
+                    if var cg = OnnxImageHelpers.makeCGImage(rgba: workRGBA, width: workW, height: workH) {
                         for op in repairOps {
                             switch op.mode {
                             case .aiRemove:
@@ -5102,85 +5409,131 @@ final class DuckDevelopModel {
                                 }
                             }
                         }
-                    }
-                    if !exportSkin.isEmpty, let rgba = OnnxImageHelpers.extractRGBA(from: cg) {
-                        await MainActor.run { [weak self] in
-                            self?.statusBanner = "Applying Skin Smooth at full resolution..."
-                        }
-                        let res = try applySkinRetouchStrokes(rgba: rgba, width: UInt32(cg.width), height: UInt32(cg.height), strokes: exportSkin)
-                        if let outCG = OnnxImageHelpers.makeCGImage(rgba: res.rgba, width: Int(res.width), height: Int(res.height)) {
-                            cg = outCG
+                        if let repairedRGBA = OnnxImageHelpers.extractRGBA(from: cg) {
+                            workRGBA = repairedRGBA
+                            workW = cg.width
+                            workH = cg.height
                         }
                     }
-                    if runJPEGDenoise {
-                        await MainActor.run { [weak self] in
-                            self?.statusBanner = "Running NIND AI Denoise at full resolution..."
-                        }
-                        cg = try await JPEGDenoiseService.denoise(image: cg, strength: jpegDenoiseStr)
+                }
+                if !exportSkin.isEmpty {
+                    await MainActor.run { [weak self] in
+                        self?.statusBanner = "Applying Skin Smooth at full resolution..."
                     }
-                    if runDepth, let depthModelURL, let rgba = OnnxImageHelpers.extractRGBA(from: cg) {
-                        await MainActor.run { [weak self] in
-                            self?.statusBanner = "Applying 3D Depth Effects at full resolution..."
-                        }
-                        let depthMap: DepthMapBuffer
-                        if let exportCachedDepth {
-                            depthMap = exportCachedDepth
-                        } else {
-                            depthMap = try estimateDepthMap(
-                                modelPath: depthModelURL.path,
-                                rgba: rgba,
-                                width: UInt32(cg.width),
-                                height: UInt32(cg.height)
-                            )
-                        }
-                        let res = try applyDepthEffects(
-                            rgba: rgba,
-                            depth: depthMap.depth,
-                            width: UInt32(cg.width),
-                            height: UInt32(cg.height),
-                            depthWidth: depthMap.width,
-                            depthHeight: depthMap.height,
-                            params: exportDepthParams
+                    let res = try applySkinRetouchStrokes(
+                        rgba: workRGBA,
+                        width: UInt32(workW),
+                        height: UInt32(workH),
+                        strokes: exportSkin
+                    )
+                    workRGBA = res.rgba
+                    workW = Int(res.width)
+                    workH = Int(res.height)
+                }
+                if runJPEGDenoise {
+                    await MainActor.run { [weak self] in
+                        self?.statusBanner = "Running NIND AI Denoise at full resolution..."
+                    }
+                    workRGBA = try await JPEGDenoiseService.denoiseRGBA(
+                        rgba: workRGBA,
+                        width: workW,
+                        height: workH,
+                        strength: jpegDenoiseStr
+                    )
+                }
+                if runDepth, let depthModelURL {
+                    await MainActor.run { [weak self] in
+                        self?.statusBanner = "Applying 3D Depth Effects at full resolution..."
+                    }
+                    let depthMap: DepthMapBuffer
+                    if let exportCachedDepth {
+                        depthMap = exportCachedDepth
+                    } else {
+                        depthMap = try estimateDepthMap(
+                            modelPath: depthModelURL.path,
+                            rgba: workRGBA,
+                            width: UInt32(workW),
+                            height: UInt32(workH)
                         )
-                        if let depthCG = OnnxImageHelpers.makeCGImage(rgba: res.rgba, width: Int(res.width), height: Int(res.height)) {
-                            cg = depthCG
+                    }
+                    let res = try applyDepthEffects(
+                        rgba: workRGBA,
+                        depth: depthMap.depth,
+                        width: UInt32(workW),
+                        height: UInt32(workH),
+                        depthWidth: depthMap.width,
+                        depthHeight: depthMap.height,
+                        params: exportDepthParams
+                    )
+                    workRGBA = res.rgba
+                    workW = Int(res.width)
+                    workH = Int(res.height)
+                }
+                if let lut, lutStr > 0.001 {
+                    workRGBA = CubeLUTFilter.applyToRGBA(
+                        rgba: workRGBA,
+                        width: workW,
+                        height: workH,
+                        lut: lut,
+                        intensity: lutStr
+                    )
+                }
+                if deband != .off {
+                    await MainActor.run { [weak self] in
+                        self?.statusBanner = "Debanding (\(deband.rawValue))..."
+                    }
+                    workRGBA = DebandFilter.applyToRGBA(
+                        rgba: workRGBA,
+                        width: workW,
+                        height: workH,
+                        level: deband
+                    )
+                }
+                if superRes != .off {
+                    await MainActor.run { [weak self] in
+                        self?.statusBanner = "Upscaling \(superRes.rawValue) with 2× SPAN..."
+                    }
+                    let sr = try await SuperResolutionService.upscaleRGBA(
+                        rgba: workRGBA,
+                        width: workW,
+                        height: workH,
+                        mode: superRes
+                    ) { done, total in
+                        Task { @MainActor [weak self] in
+                            self?.statusBanner = "Upscaling \(superRes.rawValue) with 2× SPAN (pass \(done)/\(total))..."
                         }
                     }
-                    if let lut, lutStr > 0.001 {
-                        cg = CubeLUTFilter.apply(to: cg, lut: lut, intensity: lutStr)
-                    }
-                    if deband != .off {
-                        await MainActor.run { [weak self] in
-                            self?.statusBanner = "Debanding (\(deband.rawValue))..."
-                        }
-                        cg = DebandFilter.apply(to: cg, level: deband)
-                    }
-                    if superRes != .off {
-                        await MainActor.run { [weak self] in
-                            self?.statusBanner = "Upscaling \(superRes.rawValue) with 2× SPAN..."
-                        }
-                        cg = try await SuperResolutionService.upscale(image: cg, mode: superRes) { done, total in
-                            Task { @MainActor [weak self] in
-                                self?.statusBanner = "Upscaling \(superRes.rawValue) with 2× SPAN (pass \(done)/\(total))..."
-                            }
-                        }
-                    }
-                    finalW = cg.width
-                    finalH = cg.height
-                    if format == .jxl {
-                        finalDest = dest.deletingPathExtension().appendingPathExtension("tiff")
-                        outFormat = .tiff
-                        jxlFallbackNote = " (saved as TIFF — macOS ImageIO cannot encode JXL)"
-                    }
-                    try Self.writeCGImage(cg, to: finalDest, format: outFormat, quality: quality, metadata: loaded.metadata)
+                    workRGBA = sr.rgba
+                    workW = sr.width
+                    workH = sr.height
                 }
 
-                guard FileManager.default.fileExists(atPath: finalDest.path) else {
+                let finalMeta = Self.updatedDimensionsMetadata(baseMetadata, width: workW, height: workH)
+                if format == .jxl {
+                    try encodeRgba8Jxl(
+                        rgba: workRGBA,
+                        width: UInt32(workW),
+                        height: UInt32(workH),
+                        path: dest.path,
+                        quality: quality
+                    )
+                } else {
+                    guard let finalCG = OnnxImageHelpers.makeCGImage(rgba: workRGBA, width: workW, height: workH) else {
+                        throw NSError(domain: "DuckDevelopExport", code: -3, userInfo: [
+                            NSLocalizedDescriptionKey: "Failed to construct final export image."
+                        ])
+                    }
+                    try Self.writeCGImage(finalCG, to: dest, format: format, quality: quality, metadata: finalMeta)
+                }
+
+                guard FileManager.default.fileExists(atPath: dest.path) else {
                     throw NSError(domain: "DuckDevelopExport", code: -4, userInfo: [
-                        NSLocalizedDescriptionKey: "Export finished but output file was not found at \(finalDest.lastPathComponent)."
+                        NSLocalizedDescriptionKey: "Export finished but output file was not found at \(dest.lastPathComponent)."
                     ])
                 }
 
+                let finalW = workW
+                let finalH = workH
                 await MainActor.run { [weak self] in
                     self?.isExporting = false
                     var tags: [String] = []
@@ -5188,9 +5541,8 @@ final class DuckDevelopModel {
                     if deband != .off { tags.append("Deband \(deband.rawValue)") }
                     if superRes != .off { tags.append("SR \(superRes.rawValue)") }
                     let suffix = tags.isEmpty ? "" : " (\(tags.joined(separator: ", ")))"
-                    let folder = finalDest.deletingLastPathComponent().lastPathComponent
-                    self?.statusBanner = "Exported \(finalDest.lastPathComponent) → \(folder)\(suffix)\(jxlFallbackNote ?? "")"
-                    _ = notice
+                    let folder = dest.deletingLastPathComponent().lastPathComponent
+                    self?.statusBanner = "Exported \(dest.lastPathComponent) → \(folder)\(suffix)"
                 }
             } catch {
                 await MainActor.run { [weak self] in
@@ -5295,8 +5647,47 @@ final class DuckDevelopModel {
         func failed(revision _: UInt64, message _: String) {}
     }
 
-    /// Shared FX-aware atomic export pipeline used by batch and headless exports.
-    /// Runs on its own dedicated `Editor` instance so it never mutates live preview state.
+    /// Optimal concurrent photo workers for batch & DuckSort headless exports based on unified RAM
+    /// (2 on 8-15 GB Macs, 3 on 16-27 GB Macs, 4 on 28 GB+ Macs) so CPU RAW demosaicing overlaps
+    /// cleanly with Metal GPU rendering and disk encoding without memory pressure.
+    nonisolated static var recommendedBatchExportConcurrency: Int {
+        let gb = Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))
+        if gb >= 28 { return 4 }
+        if gb >= 16 { return 3 }
+        return 2
+    }
+
+    /// Reads EXIF / GPS / TIFF / IPTC header metadata directly from `url` without decoding pixels,
+    /// stripping orientation (already baked by RAWmakase) and updating output dimensions.
+    nonisolated static func readSourceImageMetadata(from url: URL?, targetWidth: Int, targetHeight: Int) -> [CFString: Any]? {
+        guard let url, let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
+            return nil
+        }
+        return updatedDimensionsMetadata(props, width: targetWidth, height: targetHeight)
+    }
+
+    nonisolated static func updatedDimensionsMetadata(_ base: [CFString: Any]?, width: Int, height: Int) -> [CFString: Any]? {
+        guard var props = base else { return nil }
+        props.removeValue(forKey: kCGImagePropertyOrientation)
+        props[kCGImagePropertyPixelWidth] = width
+        props[kCGImagePropertyPixelHeight] = height
+        if var tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+            tiff.removeValue(forKey: kCGImagePropertyTIFFOrientation)
+            props[kCGImagePropertyTIFFDictionary] = tiff
+        }
+        if var exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+            exif[kCGImagePropertyExifPixelXDimension] = width
+            exif[kCGImagePropertyExifPixelYDimension] = height
+            props[kCGImagePropertyExifDictionary] = exif
+        }
+        return props
+    }
+
+    /// Shared FX-aware atomic export pipeline used by batch and DuckSort headless exports.
+    /// Safe to call concurrently across multiple worker tasks on the same `Editor` instance
+    /// because `exportPhotoDirect` and `renderPhotoDirectRgba8` operate directly on `Context` (`Send + Sync`)
+    /// without touching `Editor::open` or queueing wasted 2048px preview renders!
     nonisolated static func exportSingleWithSidecarFX(
         editor: Editor,
         photoURL: URL,
@@ -5327,80 +5718,124 @@ final class DuckDevelopModel {
             || runDepth
             || (lut != nil && lutStr > 0.001)
 
-        let key = editor.ask()
-        _ = try editor.open(key: key, path: photoURL.path, recipePath: recipePath)
-        let snap = try editor.snapshot(key: key)
-
         let fm = FileManager.default
         try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-        let intermediateURL = needsPostPass
-            ? fm.temporaryDirectory.appendingPathComponent("dd-batch-\(UUID().uuidString).tif")
-            : fm.temporaryDirectory.appendingPathComponent("dd-batch-\(UUID().uuidString).\(format.fileExtension)")
-        defer { try? fm.removeItem(at: intermediateURL) }
-
-        _ = try snap.exportWithQuality(path: intermediateURL.path, quality: quality)
-
         if !needsPostPass {
-            if fm.fileExists(atPath: destURL.path) {
-                _ = try fm.replaceItemAt(destURL, withItemAt: intermediateURL)
-            } else {
-                try fm.moveItem(at: intermediateURL, to: destURL)
-            }
+            // Fast, lock-free native RAWmakase export directly to `destURL` (atomic temp-file + replace inside RAWmakase)
+            _ = try editor.exportPhotoDirect(
+                path: photoURL.path,
+                recipePath: recipePath,
+                targetPath: destURL.path,
+                quality: quality
+            )
             return
         }
 
-        let loaded: (cg: CGImage, metadata: [CFString: Any]?) = try {
+        var workRGBA: Data
+        var workW: Int
+        var workH: Int
+        var baseMetadata: [CFString: Any]? = nil
+
+        if editor.recipeUsesAiDenoise(recipePath: recipePath) {
+            let intermediateURL = fm.temporaryDirectory.appendingPathComponent("dd-batch-\(UUID().uuidString).tif")
+            defer { try? fm.removeItem(at: intermediateURL) }
+            _ = try editor.exportPhotoDirect(
+                path: photoURL.path,
+                recipePath: recipePath,
+                targetPath: intermediateURL.path,
+                quality: quality
+            )
             guard let srcImg = CGImageSourceCreateWithURL(intermediateURL as CFURL, nil),
-                  let decoded = CGImageSourceCreateImageAtIndex(srcImg, 0, nil) else {
+                  let decoded = CGImageSourceCreateImageAtIndex(srcImg, 0, nil),
+                  let extracted = OnnxImageHelpers.extractRGBA(from: decoded) else {
                 throw NSError(domain: "DuckDevelopExport", code: -1, userInfo: [
                     NSLocalizedDescriptionKey: "Could not read intermediate TIFF for post-processing."
                 ])
             }
             var props = CGImageSourceCopyPropertiesAtIndex(srcImg, 0, nil) as? [CFString: Any]
             props?.removeValue(forKey: kCGImagePropertyOrientation)
-            return (decoded, props)
-        }()
-        var cg = loaded.cg
+            baseMetadata = props
+            workRGBA = extracted
+            workW = decoded.width
+            workH = decoded.height
+        } else {
+            let rendered = try editor.renderPhotoDirectRgba8(
+                path: photoURL.path,
+                recipePath: recipePath
+            )
+            workRGBA = rendered.rgba
+            workW = Int(rendered.width)
+            workH = Int(rendered.height)
+            baseMetadata = Self.readSourceImageMetadata(from: photoURL, targetWidth: workW, targetHeight: workH)
+        }
 
-        if !skinStrokes.isEmpty, let rgba = OnnxImageHelpers.extractRGBA(from: cg) {
-            let res = try applySkinRetouchStrokes(rgba: rgba, width: UInt32(cg.width), height: UInt32(cg.height), strokes: skinStrokes)
-            if let outCG = OnnxImageHelpers.makeCGImage(rgba: res.rgba, width: Int(res.width), height: Int(res.height)) {
-                cg = outCG
-            }
+        if !skinStrokes.isEmpty {
+            let res = try applySkinRetouchStrokes(
+                rgba: workRGBA,
+                width: UInt32(workW),
+                height: UInt32(workH),
+                strokes: skinStrokes
+            )
+            workRGBA = res.rgba
+            workW = Int(res.width)
+            workH = Int(res.height)
         }
         if runJPEGDenoise {
-            cg = try await JPEGDenoiseService.denoise(image: cg, strength: jpegDenoiseStr)
+            workRGBA = try await JPEGDenoiseService.denoiseRGBA(
+                rgba: workRGBA,
+                width: workW,
+                height: workH,
+                strength: jpegDenoiseStr
+            )
         }
-        if runDepth, let depthModelURL, let rgba = OnnxImageHelpers.extractRGBA(from: cg) {
+        if runDepth, let depthModelURL {
             let depthMap = try estimateDepthMap(
                 modelPath: depthModelURL.path,
-                rgba: rgba,
-                width: UInt32(cg.width),
-                height: UInt32(cg.height)
+                rgba: workRGBA,
+                width: UInt32(workW),
+                height: UInt32(workH)
             )
             let res = try applyDepthEffects(
-                rgba: rgba,
+                rgba: workRGBA,
                 depth: depthMap.depth,
-                width: UInt32(cg.width),
-                height: UInt32(cg.height),
+                width: UInt32(workW),
+                height: UInt32(workH),
                 depthWidth: depthMap.width,
                 depthHeight: depthMap.height,
                 params: Self.makeRustDepthParams(depthFX)
             )
-            if let depthCG = OnnxImageHelpers.makeCGImage(rgba: res.rgba, width: Int(res.width), height: Int(res.height)) {
-                cg = depthCG
-            }
+            workRGBA = res.rgba
+            workW = Int(res.width)
+            workH = Int(res.height)
         }
         if let lut, lutStr > 0.001 {
-            cg = CubeLUTFilter.apply(to: cg, lut: lut, intensity: lutStr)
+            workRGBA = CubeLUTFilter.applyToRGBA(
+                rgba: workRGBA,
+                width: workW,
+                height: workH,
+                lut: lut,
+                intensity: lutStr
+            )
         }
 
-        let finalDest = (format == .jxl)
-            ? destURL.deletingPathExtension().appendingPathExtension("tiff")
-            : destURL
-        let outFormat: ExportFormat = (format == .jxl) ? .tiff : format
-        try Self.writeCGImage(cg, to: finalDest, format: outFormat, quality: quality, metadata: loaded.metadata)
+        if format == .jxl {
+            try encodeRgba8Jxl(
+                rgba: workRGBA,
+                width: UInt32(workW),
+                height: UInt32(workH),
+                path: destURL.path,
+                quality: quality
+            )
+        } else {
+            guard let finalCG = OnnxImageHelpers.makeCGImage(rgba: workRGBA, width: workW, height: workH) else {
+                throw NSError(domain: "DuckDevelopExport", code: -3, userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to construct final batch export image."
+                ])
+            }
+            let finalMeta = Self.updatedDimensionsMetadata(baseMetadata, width: workW, height: workH)
+            try Self.writeCGImage(finalCG, to: destURL, format: format, quality: quality, metadata: finalMeta)
+        }
     }
 
     private nonisolated static func runBatchExport(
@@ -5430,34 +5865,57 @@ final class DuckDevelopModel {
             return (0, sources.count)
         }
 
-        var succeeded = 0
-        var failed = 0
-        for src in sources {
-            guard let photoURL = src.activeURL else {
-                failed += 1
-                continue
+        let maxWorkers = Self.recommendedBatchExportConcurrency
+        let total = sources.count
+
+        return await withTaskGroup(of: Bool.self) { group in
+            var nextIndex = 0
+            var inFlight = 0
+            var succeeded = 0
+            var failed = 0
+
+            func launchNext() {
+                while inFlight < maxWorkers && nextIndex < total {
+                    let src = sources[nextIndex]
+                    nextIndex += 1
+                    inFlight += 1
+                    group.addTask {
+                        guard let photoURL = src.activeURL else { return false }
+                        let sidecar = src.recipeSidecarURL
+                        let recipePath = sidecar.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0.path : nil }
+                        let destURL = outDir.appendingPathComponent("\(src.baseName).\(format.fileExtension)")
+                        let isRAW = (src.active == .raw && src.rawURL != nil)
+                        do {
+                            try await exportSingleWithSidecarFX(
+                                editor: batchEditor,
+                                photoURL: photoURL,
+                                recipePath: recipePath,
+                                isRAW: isRAW,
+                                destURL: destURL,
+                                format: format,
+                                quality: quality
+                            )
+                            return true
+                        } catch {
+                            return false
+                        }
+                    }
+                }
             }
-            let sidecar = src.recipeSidecarURL
-            let recipePath = sidecar.flatMap { fm.fileExists(atPath: $0.path) ? $0.path : nil }
-            let destURL = outDir.appendingPathComponent("\(src.baseName).\(format.fileExtension)")
-            let isRAW = (src.active == .raw && src.rawURL != nil)
-            do {
-                try await exportSingleWithSidecarFX(
-                    editor: batchEditor,
-                    photoURL: photoURL,
-                    recipePath: recipePath,
-                    isRAW: isRAW,
-                    destURL: destURL,
-                    format: format,
-                    quality: quality
-                )
-                succeeded += 1
-                onProgress(succeeded, sources.count)
-            } catch {
-                failed += 1
+
+            launchNext()
+            while let ok = await group.next() {
+                inFlight -= 1
+                if ok {
+                    succeeded += 1
+                    onProgress(succeeded, total)
+                } else {
+                    failed += 1
+                }
+                launchNext()
             }
+            return (succeeded, failed)
         }
-        return (succeeded, failed)
     }
 
     // MARK: - Helpers

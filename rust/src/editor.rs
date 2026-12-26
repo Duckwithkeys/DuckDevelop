@@ -294,7 +294,7 @@ impl Editor {
             .cache(
                 config.cache_dir,
                 CacheLimits {
-                    decoded: 512 * 1024 * 1024,     // 512 MiB (down from 4 GiB default)
+                    decoded: 1536 * 1024 * 1024,    // 1.5 GiB so 45-61 MP full-res RAW decodes fit without thrashing
                     ai_denoise: 1024 * 1024 * 1024, // 1 GiB (down from 10 GiB default)
                 },
                 config.build_id,
@@ -2144,6 +2144,59 @@ impl Editor {
         })?;
         Ok(ai_models::all_statuses())
     }
+
+    /// Checks whether a sidecar `.duckdevelop` recipe enables RAWmakase's full-sensor RAW AI Denoise.
+    pub fn recipe_uses_ai_denoise(&self, recipe_path: Option<String>) -> bool {
+        match recipe_path {
+            Some(ref p) if std::path::Path::new(p).exists() => Recipe::load_from(p)
+                .map(|r| r.uses_ai_denoise())
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// Thread-safe, lock-free headless RAWmakase export directly through `Context` without
+    /// touching `self.editor` or queueing an unused 2048px preview render. Safe to call concurrently
+    /// across multiple batch/DuckSort worker tasks with 100% RAWmakase parity.
+    pub fn export_photo_direct(
+        &self,
+        path: String,
+        recipe_path: Option<String>,
+        target_path: String,
+        quality: u8,
+    ) -> Result<Option<String>> {
+        let (photo, recipe) = self.load_photo_and_recipe(&path, recipe_path.as_deref())?;
+        let mut request = ExportRequest::new(target_path);
+        request.existing = Existing::Replace;
+        request.settings.quality = quality.clamp(1, 100);
+        if recipe.uses_ai_denoise() {
+            request.set_ai_denoise(Some(self.ctx.ai_denoise()));
+        }
+        let exported = photo.export(&recipe, &request, Cancel::NEVER, |_| {})?;
+        let notices: Vec<String> = exported.notices.iter().map(ToString::to_string).collect();
+        Ok((!notices.is_empty()).then(|| notices.join("\n")))
+    }
+
+    /// Thread-safe direct in-memory `View::Full` render for batch/headless photos that require
+    /// post-stage `.duckdevelop-fx` or HEIF encoding — avoids both `Editor::open` preview renders
+    /// and 200+ MB temporary disk TIFF round-trips.
+    pub fn render_photo_direct_rgba8(
+        &self,
+        path: String,
+        recipe_path: Option<String>,
+    ) -> Result<crate::ai_onnx::ProcessedRgbaImage> {
+        let (photo, recipe) = self.load_photo_and_recipe(&path, recipe_path.as_deref())?;
+        let image = photo.decode(rawmakase_core::Decode::Full, Cancel::NEVER)?;
+        let frame = self.ctx.render(&image, &recipe, View::Full, Cancel::NEVER)?;
+        let width = frame.width();
+        let height = frame.height();
+        let rgba = frame.into_rgba8();
+        Ok(crate::ai_onnx::ProcessedRgbaImage {
+            width,
+            height,
+            rgba,
+        })
+    }
 }
 
 #[derive(uniffi::Object)]
@@ -2154,6 +2207,10 @@ pub struct Snapshot {
 
 #[uniffi::export]
 impl Snapshot {
+    pub fn uses_ai_denoise(&self) -> bool {
+        self.snap.recipe().uses_ai_denoise()
+    }
+
     pub fn export(&self, path: String) -> Result<Option<String>> {
         self.export_with_quality(path, 92)
     }
@@ -2165,16 +2222,158 @@ impl Snapshot {
         if self.snap.recipe().uses_ai_denoise() {
             request.set_ai_denoise(Some(self.ctx.ai_denoise()));
         }
-        let exported = self
-            .snap
-            .photo()
-            .export(self.snap.recipe(), &request, Cancel::NEVER, |_| {})?;
+        // Reuse the already-decoded full-resolution `Snapshot.image()` in RAM whenever compatible,
+        // avoiding a redundant second RAW demosaic while keeping 100% byte-for-byte RAWmakase parity!
+        let exported = if self.snap.image().can_export(self.snap.recipe()) {
+            self.snap.photo().export_image(
+                self.snap.image(),
+                self.snap.recipe(),
+                &request,
+                Cancel::NEVER,
+                |_| {},
+            )?
+        } else {
+            self.snap
+                .photo()
+                .export(self.snap.recipe(), &request, Cancel::NEVER, |_| {})?
+        };
         let notices: Vec<String> = exported.notices.iter().map(ToString::to_string).collect();
         Ok((!notices.is_empty()).then(|| notices.join("\n")))
     }
+
+    /// Renders `View::Full` directly in memory on Metal from the already-decoded `Snapshot.image()`,
+    /// eliminating the 150-360 MB temp disk TIFF write + decode round-trip for HEIF and post-stage FX.
+    pub fn render_full_rgba8(&self) -> Result<crate::ai_onnx::ProcessedRgbaImage> {
+        let frame = self.ctx.render(
+            self.snap.image(),
+            self.snap.recipe(),
+            View::Full,
+            Cancel::NEVER,
+        )?;
+        let width = frame.width();
+        let height = frame.height();
+        let rgba = frame.into_rgba8();
+        Ok(crate::ai_onnx::ProcessedRgbaImage {
+            width,
+            height,
+            rgba,
+        })
+    }
+}
+
+/// Encodes an 8-bit sRGB RGBA buffer directly to a `.jxl` file using RAWmakase's `jixel`
+/// encoder (matching `cjxl`'s quality-to-distance curve and atomic sibling temp-file replacement).
+#[uniffi::export]
+pub fn encode_rgba8_jxl(
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    path: String,
+    quality: u8,
+) -> Result<()> {
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| EditorError::Library {
+            kind: Kind::Invalid,
+            message: "JXL dimensions overflow".into(),
+        })?;
+    if w == 0 || h == 0 || rgba.len() < expected {
+        return Err(EditorError::Library {
+            kind: Kind::Invalid,
+            message: "Invalid RGBA buffer for JXL export".into(),
+        });
+    }
+
+    let mut rgb = vec![0u8; w * h * 3];
+    {
+        use rayon::prelude::*;
+        rgb.par_chunks_mut(w * 3).enumerate().for_each(|(y, dst_row)| {
+            let src_row = &rgba[y * w * 4..(y + 1) * w * 4];
+            for x in 0..w {
+                dst_row[x * 3] = src_row[x * 4];
+                dst_row[x * 3 + 1] = src_row[x * 4 + 1];
+                dst_row[x * 3 + 2] = src_row[x * 4 + 2];
+            }
+        });
+    }
+
+    let q = quality.clamp(1, 100);
+    let bytes = if q >= 100 {
+        let meta = jixel::FlMeta::srgb();
+        jixel::encode_fast_lossless(&rgb, w, h, jixel::ColorSpace::Rgb, false, &meta).map_err(
+            |e| EditorError::Library {
+                kind: Kind::Other,
+                message: format!("JPEG XL lossless encoding failed: {e:?}"),
+            },
+        )?
+    } else {
+        let qf = f32::from(q);
+        let distance = if qf >= 30.0 {
+            0.1 + (100.0 - qf) * 0.09
+        } else {
+            53.0 / 3000.0 * qf * qf - 23.0 / 20.0 * qf + 25.0
+        };
+        let cfg = jixel::EncodeConfig::default()
+            .with_distance(distance)
+            .with_color_encoding(jixel::ColorEncoding::srgb())
+            .with_speed(jixel::Speed::Fast);
+        jixel::encode_image(&rgb, w, h, &cfg).map_err(|e| EditorError::Library {
+            kind: Kind::Other,
+            message: format!("JPEG XL encoding failed: {e:?}"),
+        })?
+    };
+
+    let dest = std::path::Path::new(&path);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| EditorError::Library {
+            kind: Kind::Other,
+            message: format!("Failed to create JXL output folder: {e}"),
+        })?;
+    }
+    let tmp = dest.with_extension(format!(
+        "jxl.tmp.{}",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, &bytes).map_err(|e| EditorError::Library {
+        kind: Kind::Other,
+        message: format!("Failed to write JXL temp file: {e}"),
+    })?;
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(EditorError::Library {
+            kind: Kind::Other,
+            message: format!("Failed to finalize JXL file: {e}"),
+        });
+    }
+    Ok(())
 }
 
 impl Editor {
+    fn load_photo_and_recipe(
+        &self,
+        path: &str,
+        recipe_path: Option<&str>,
+    ) -> Result<(Photo, Recipe)> {
+        let loaded_recipe = match recipe_path {
+            Some(p) if std::path::Path::new(p).exists() => {
+                let r = Recipe::load_from(p).map_err(|e| EditorError::Library {
+                    kind: Kind::Invalid,
+                    message: format!("Failed to load sidecar recipe at {p}: {e}"),
+                })?;
+                Some(prune_missing_bitmap_masks(r))
+            }
+            _ => None,
+        };
+        let photo = self.ctx.open(path, Cancel::NEVER)?;
+        let recipe = match loaded_recipe {
+            Some(r) => r,
+            None => photo.starting_recipe(&self.defaults)?.recipe,
+        };
+        Ok((photo, recipe))
+    }
     fn render_mask_input_frame(&self, key: u64) -> Result<(Vec<u8>, u32, u32)> {
         let (image, full_recipe) = self.read(key, |c| {
             let full = extended::decode_full(c.session().recipe())?;

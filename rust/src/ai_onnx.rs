@@ -184,21 +184,17 @@ fn feather_weight(pos: usize, len: usize, margin: usize, is_start: bool, is_end:
 fn run_single_tile(
     session: &mut OrtSession,
     nchw_f32: &[f32],
+    f16_scratch: &mut Vec<f16>,
+    input_is_f16: bool,
     in_h: usize,
     in_w: usize,
     scale: usize,
 ) -> Result<(Vec<f32>, usize, usize), EditorError> {
-    let input_is_f16 = session
-        .inputs()
-        .first()
-        .and_then(|i| i.dtype().tensor_type())
-        .map(|t| t == TensorElementType::Float16)
-        .unwrap_or(false);
-
     let outputs = if input_is_f16 {
-        let data_f16: Vec<f16> = nchw_f32.iter().map(|&v| f16::from_f32(v)).collect();
+        f16_scratch.clear();
+        f16_scratch.extend(nchw_f32.iter().map(|&v| f16::from_f32(v)));
         let shape = [1usize, 3, in_h, in_w];
-        let tensor = TensorRef::from_array_view((shape, data_f16.as_slice()))
+        let tensor = TensorRef::from_array_view((shape, f16_scratch.as_slice()))
             .map_err(|e| err(Kind::Other, format!("Failed to build FP16 input tensor: {e}")))?;
         session
             .run(ort::inputs![tensor])
@@ -317,6 +313,21 @@ pub fn run_onnx_tiled_rgb_model(
     let xs = tile_starts(w, tile_w, ov_w);
     let ys = tile_starts(h, tile_h, ov_h);
 
+    let input_is_f16 = session
+        .inputs()
+        .first()
+        .and_then(|i| i.dtype().tensor_type())
+        .map(|t| t == TensorElementType::Float16)
+        .unwrap_or(false);
+
+    let max_plane = pad_up(tile_h, pad_mult) * pad_up(tile_w, pad_mult);
+    let mut input = vec![0.0f32; 3 * max_plane];
+    let mut f16_scratch: Vec<f16> = if input_is_f16 {
+        Vec::with_capacity(3 * max_plane)
+    } else {
+        Vec::new()
+    };
+
     for (yi, &y0) in ys.iter().enumerate() {
         let tw_y = (h - y0).min(tile_h);
         let pad_h = fixed_h.unwrap_or_else(|| pad_up(tw_y, pad_mult));
@@ -333,9 +344,11 @@ pub fn run_onnx_tiled_rgb_model(
             let is_left = xi == 0;
             let is_right = x0 + tw_x >= w;
 
-            // Pack NCHW [1, 3, pad_h, pad_w] in 0..1 with edge-replicate padding
+            // Pack NCHW [1, 3, pad_h, pad_w] in 0..1 with edge-replicate padding into reused buffer
             let plane = pad_h * pad_w;
-            let mut input = vec![0.0f32; 3 * plane];
+            if input.len() != 3 * plane {
+                input.resize(3 * plane, 0.0);
+            }
             for py in 0..pad_h {
                 let sy = y0 + py.min(tw_y - 1);
                 for px in 0..pad_w {
@@ -348,8 +361,15 @@ pub fn run_onnx_tiled_rgb_model(
                 }
             }
 
-            let (out_nchw, out_tile_h, out_tile_w) =
-                run_single_tile(&mut session, &input, pad_h, pad_w, sc)?;
+            let (out_nchw, out_tile_h, out_tile_w) = run_single_tile(
+                &mut session,
+                &input,
+                &mut f16_scratch,
+                input_is_f16,
+                pad_h,
+                pad_w,
+                sc,
+            )?;
             let out_plane = out_tile_h * out_tile_w;
             if out_nchw.len() < 3 * out_plane {
                 return Err(err(Kind::Other, "ONNX model returned truncated RGB output"));
@@ -380,14 +400,26 @@ pub fn run_onnx_tiled_rgb_model(
     }
 
     let mut out_rgba = vec![255u8; out_rgba_len];
-    for i in 0..out_px {
-        let wsum = weights[i].max(1e-6);
-        let rgb = i * 3;
-        let dst = i * 4;
-        out_rgba[dst] = ((accum[rgb] / wsum).clamp(0.0, 1.0) * 255.0).round() as u8;
-        out_rgba[dst + 1] = ((accum[rgb + 1] / wsum).clamp(0.0, 1.0) * 255.0).round() as u8;
-        out_rgba[dst + 2] = ((accum[rgb + 2] / wsum).clamp(0.0, 1.0) * 255.0).round() as u8;
-        out_rgba[dst + 3] = 255;
+    {
+        use rayon::prelude::*;
+        out_rgba
+            .par_chunks_mut(out_w * 4)
+            .enumerate()
+            .for_each(|(y, out_row)| {
+                let row_px = y * out_w;
+                for x in 0..out_w {
+                    let i = row_px + x;
+                    let wsum = weights[i].max(1e-6);
+                    let rgb = i * 3;
+                    let dst = x * 4;
+                    out_row[dst] = ((accum[rgb] / wsum).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    out_row[dst + 1] =
+                        ((accum[rgb + 1] / wsum).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    out_row[dst + 2] =
+                        ((accum[rgb + 2] / wsum).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    out_row[dst + 3] = 255;
+                }
+            });
     }
 
     Ok(ProcessedRgbaImage {

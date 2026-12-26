@@ -139,13 +139,26 @@ pub fn estimate_depth_map(
         depth_small[i] = (v * 255.0).round() as u8;
     }
 
-    let resized = resize_mask_bilinear(&depth_small, out_w, out_h, w, h);
-    let guide = rgba_to_resized_luma(&rgba, w, h, w, h);
-    let refined = guided_filter_mask(&resized, &guide, w, h, 6, 1e-3);
+    // Cap Guided Filter refinement resolution at 2048px max edge so 45-61 MP full-res exports
+    // don't waste 50M-pixel box filters on a 518x518 depth map (`apply_depth_effects` upsamples smoothly).
+    let max_depth_edge = 2048usize;
+    let (out_dw, out_dh) = if w.max(h) > max_depth_edge {
+        let scale = max_depth_edge as f64 / (w.max(h) as f64);
+        (
+            ((w as f64 * scale).round() as usize).max(1),
+            ((h as f64 * scale).round() as usize).max(1),
+        )
+    } else {
+        (w, h)
+    };
+
+    let resized = resize_mask_bilinear(&depth_small, out_w, out_h, out_dw, out_dh);
+    let guide = rgba_to_resized_luma(&rgba, w, h, out_dw, out_dh);
+    let refined = guided_filter_mask(&resized, &guide, out_dw, out_dh, 6, 1e-3);
 
     Ok(DepthMapBuffer {
-        width,
-        height,
+        width: out_dw as u32,
+        height: out_dh as u32,
         depth: refined,
     })
 }
@@ -281,17 +294,19 @@ fn run_lens_blur(
     let wm1 = (w - 1) as f32;
     let hm1 = (h - 1) as f32;
 
-    for y in 0..h {
+    use rayon::prelude::*;
+    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, out_row)| {
         let row = y * w;
         for x in 0..w {
             let idx = row + x;
             let center_d = depth[idx] as f32 / 255.0;
             let dist_from_focus = (center_d - focal).abs();
             let coc = ((dist_from_focus - band) / (1.0 - band).max(0.05)).clamp(0.0, 1.0);
+            let ro = x * 4;
+            let c4 = idx * 4;
 
             if coc < 0.015 {
-                let o = idx * 4;
-                out[o..o + 4].copy_from_slice(&src[o..o + 4]);
+                out_row[ro..ro + 4].copy_from_slice(&src[c4..c4 + 4]);
                 continue;
             }
 
@@ -302,7 +317,6 @@ fn run_lens_blur(
             let mut w_acc = 0.0f32;
 
             // Include center pixel with small anchor weight
-            let c4 = idx * 4;
             let cr = src[c4] as f32;
             let cg = src[c4 + 1] as f32;
             let cb = src[c4 + 2] as f32;
@@ -344,12 +358,12 @@ fn run_lens_blur(
             }
 
             let inv_w = 1.0 / w_acc.max(1e-5);
-            out[c4] = (r_acc * inv_w).clamp(0.0, 255.0).round() as u8;
-            out[c4 + 1] = (g_acc * inv_w).clamp(0.0, 255.0).round() as u8;
-            out[c4 + 2] = (b_acc * inv_w).clamp(0.0, 255.0).round() as u8;
-            out[c4 + 3] = src[c4 + 3];
+            out_row[ro] = (r_acc * inv_w).clamp(0.0, 255.0).round() as u8;
+            out_row[ro + 1] = (g_acc * inv_w).clamp(0.0, 255.0).round() as u8;
+            out_row[ro + 2] = (b_acc * inv_w).clamp(0.0, 255.0).round() as u8;
+            out_row[ro + 3] = src[c4 + 3];
         }
-    }
+    });
 
     out
 }
@@ -379,7 +393,8 @@ fn apply_3d_relight_in_place(
     let inv_h = 1.0 / (h.max(1) as f32);
     let aspect = (w as f32) / (h.max(1) as f32);
 
-    for y in 0..h {
+    use rayon::prelude::*;
+    rgba[..w * h * 4].par_chunks_mut(w * 4).enumerate().for_each(|(y, row_rgba)| {
         let ym = y.saturating_sub(1);
         let yp = (y + 1).min(h - 1);
         let py = (y as f32 + 0.5) * inv_h;
@@ -411,20 +426,20 @@ fn apply_3d_relight_in_place(
             let atten = (-dist_sq / (2.0 * rad_sq)).exp();
             let light_factor = intensity * atten * (0.35 + 0.65 * ndotl);
 
-            let o = idx * 4;
-            let r = rgba[o] as f32 / 255.0;
-            let g = rgba[o + 1] as f32 / 255.0;
-            let b = rgba[o + 2] as f32 / 255.0;
+            let o = x * 4;
+            let r = row_rgba[o] as f32 / 255.0;
+            let g = row_rgba[o + 1] as f32 / 255.0;
+            let b = row_rgba[o + 2] as f32 / 255.0;
 
             let gain_r = (1.0 + ambient + light_factor * tint_r).max(0.0);
             let gain_g = (1.0 + ambient + light_factor * tint_g).max(0.0);
             let gain_b = (1.0 + ambient + light_factor * tint_b).max(0.0);
 
-            rgba[o] = ((r * gain_r).clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba[o + 1] = ((g * gain_g).clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba[o + 2] = ((b * gain_b).clamp(0.0, 1.0) * 255.0).round() as u8;
+            row_rgba[o] = ((r * gain_r).clamp(0.0, 1.0) * 255.0).round() as u8;
+            row_rgba[o + 1] = ((g * gain_g).clamp(0.0, 1.0) * 255.0).round() as u8;
+            row_rgba[o + 2] = ((b * gain_b).clamp(0.0, 1.0) * 255.0).round() as u8;
         }
-    }
+    });
 }
 
 fn apply_atmospheric_fog_in_place(
@@ -442,7 +457,8 @@ fn apply_atmospheric_fog_in_place(
     let fb = params.fog_tint_b.clamp(0.0, 1.0);
     let inv_h = 1.0 / (h.max(1) as f32);
 
-    for y in 0..h {
+    use rayon::prelude::*;
+    rgba[..w * h * 4].par_chunks_mut(w * 4).enumerate().for_each(|(y, row_rgba)| {
         // y_norm = 0 at top of frame (sky), 1 at bottom of frame (ground)
         let y_norm = (y as f32 + 0.5) * inv_h;
         let height_weight = 1.0 - height_falloff * (1.0 - y_norm);
@@ -456,15 +472,15 @@ fn apply_atmospheric_fog_in_place(
             if fog <= 0.001 {
                 continue;
             }
-            let o = idx * 4;
-            let r = rgba[o] as f32 / 255.0;
-            let g = rgba[o + 1] as f32 / 255.0;
-            let b = rgba[o + 2] as f32 / 255.0;
-            rgba[o] = ((r * (1.0 - fog) + fr * fog).clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba[o + 1] = ((g * (1.0 - fog) + fg * fog).clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba[o + 2] = ((b * (1.0 - fog) + fb * fog).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let o = x * 4;
+            let r = row_rgba[o] as f32 / 255.0;
+            let g = row_rgba[o + 1] as f32 / 255.0;
+            let b = row_rgba[o + 2] as f32 / 255.0;
+            row_rgba[o] = ((r * (1.0 - fog) + fr * fog).clamp(0.0, 1.0) * 255.0).round() as u8;
+            row_rgba[o + 1] = ((g * (1.0 - fog) + fg * fog).clamp(0.0, 1.0) * 255.0).round() as u8;
+            row_rgba[o + 2] = ((b * (1.0 - fog) + fb * fog).clamp(0.0, 1.0) * 255.0).round() as u8;
         }
-    }
+    });
 }
 
 #[cfg(test)]

@@ -365,11 +365,22 @@ actor CoreAISubjectMattingProvider: SubjectMattingProvider {
         let plane = side * side
         var planar = [Float](repeating: 0, count: 3 * plane)
         let inv255: Float = 1.0 / 255.0
-        for i in 0..<plane {
-            let p = i * 4
-            planar[i] = Float(rgba[p]) * inv255
-            planar[plane + i] = Float(rgba[p + 1]) * inv255
-            planar[2 * plane + i] = Float(rgba[p + 2]) * inv255
+        rgba.withUnsafeBufferPointer { rBuf in
+            planar.withUnsafeMutableBufferPointer { pBuf in
+                guard let rBase = rBuf.baseAddress, let pBase = pBuf.baseAddress else { return }
+                nonisolated(unsafe) let src = rBase
+                nonisolated(unsafe) let dst = pBase
+                DispatchQueue.concurrentPerform(iterations: side) { y in
+                    let rowStart = y * side
+                    for x in 0..<side {
+                        let i = rowStart + x
+                        let p = i * 4
+                        dst[i] = Float(src[p]) * inv255
+                        dst[plane + i] = Float(src[p + 1]) * inv255
+                        dst[2 * plane + i] = Float(src[p + 2]) * inv255
+                    }
+                }
+            }
         }
         return planar
     }
@@ -1905,17 +1916,23 @@ actor BigLaMaCoreAIProvider {
         var rgba = Data(count: plane * 4)
         planar.withUnsafeBufferPointer { sBuf in
             rgba.withUnsafeMutableBytes { dRaw in
-                guard let s = sBuf.baseAddress else { return }
-                let d = dRaw.bindMemory(to: UInt8.self)
-                for i in 0..<plane {
-                    let r = s[i]
-                    let g = s[plane + i]
-                    let b = s[2 * plane + i]
-                    let o = i * 4
-                    d[o] = UInt8((min(1.0, max(0.0, r.isFinite ? r : 0)) * 255.0).rounded())
-                    d[o + 1] = UInt8((min(1.0, max(0.0, g.isFinite ? g : 0)) * 255.0).rounded())
-                    d[o + 2] = UInt8((min(1.0, max(0.0, b.isFinite ? b : 0)) * 255.0).rounded())
-                    d[o + 3] = 255
+                guard let sBase = sBuf.baseAddress,
+                      let dBase = dRaw.bindMemory(to: UInt8.self).baseAddress else { return }
+                nonisolated(unsafe) let s = sBase
+                nonisolated(unsafe) let d = dBase
+                DispatchQueue.concurrentPerform(iterations: side) { y in
+                    let rowStart = y * side
+                    for x in 0..<side {
+                        let i = rowStart + x
+                        let r = s[i]
+                        let g = s[plane + i]
+                        let b = s[2 * plane + i]
+                        let o = i * 4
+                        d[o] = UInt8((min(1.0, max(0.0, r.isFinite ? r : 0)) * 255.0).rounded())
+                        d[o + 1] = UInt8((min(1.0, max(0.0, g.isFinite ? g : 0)) * 255.0).rounded())
+                        d[o + 2] = UInt8((min(1.0, max(0.0, b.isFinite ? b : 0)) * 255.0).rounded())
+                        d[o + 3] = 255
+                    }
                 }
             }
         }

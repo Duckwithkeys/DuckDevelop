@@ -2,7 +2,7 @@
 
 A **Develop-only**, native **macOS SwiftUI + Liquid Glass** RAW photo editor built as a companion to [**DuckSort**](https://github.com/Duckwithkeys/DuckSort), powered by [**RAWmakase**](https://github.com/pch/rawmakase)'s Rust + Metal + ONNX engine (`vendor/rawmakase`) via UniFFI.
 
-> **v0.2.5 — macOS 27 Native Hair Matting, Core AI SAM 2.1, Big-LaMa Cleanup & `@Observable` Speed Boost!** Actively evolving — contributions, bug reports, and ideas are very welcome.
+> **v0.2.6 — Multi-Core Rayon & Metal Shader Pipeline, Parallel Lock-Free Exports & $O(N)$ Large-Shoot Filmstrip!** Actively evolving — contributions, bug reports, and ideas are very welcome.
 >
 > **100% open source (MIT)** — huge thanks to the [RAWmakase](https://github.com/pch/rawmakase) team and contributors for the fast, cross-platform Rust/Metal developing engine that powers DuckDevelop.
 
@@ -10,7 +10,7 @@ A **Develop-only**, native **macOS SwiftUI + Liquid Glass** RAW photo editor bui
 
 ## Release Notes
 
-See [CHANGELOG.md](CHANGELOG.md) for the full version history (currently **v0.2.5**).
+See [CHANGELOG.md](CHANGELOG.md) for the full version history (currently **v0.2.6**).
 
 ---
 
@@ -67,7 +67,7 @@ Most photo editors try to do everything in one heavy catalog app. DuckDevelop de
 
 ## Download
 
-Grab the latest macOS release from [GitHub Releases](https://github.com/Duckwithkeys/DuckDevelop/releases) (**`DuckDevelop-v0.2.5.dmg`** — currently **v0.2.5**).
+Grab the latest macOS release from [GitHub Releases](https://github.com/Duckwithkeys/DuckDevelop/releases) (**`DuckDevelop-v0.2.6.dmg`** — currently **v0.2.6**).
 
 - Companion app: [**DuckSort**](https://github.com/Duckwithkeys/DuckSort/releases)
 
@@ -108,7 +108,7 @@ Verified working versions:
 
 | Component | Verified Version | Notes |
 | --- | --- | --- |
-| **DuckDevelop** | `0.1.4` | Reads & writes native RAWmakase `Recipe` JSON |
+| **DuckDevelop** | `0.2.6` | Reads & writes native RAWmakase `Recipe` JSON |
 | **RAWmakase** | `0.14.0` (commit `f3baa37fb`) | Base `schema: 11` (newest supported: `19`) |
 | **DuckSort** | `2.1.3` | Companion culling, XMP tagging & routed export |
 

@@ -504,6 +504,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cvvdp-lite"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaeb961ccb8f98e81997f0460b1b00bff87c6a031c37dfd50243b3cb42b53a47"
+
+[[package]]
 name = "data-url"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -544,6 +550,7 @@ name = "duckdevelop-ffi"
 version = "0.1.0"
 dependencies = [
  "half",
+ "jixel",
  "ort",
  "rawmakase-cancel",
  "rawmakase-core",
@@ -559,6 +566,7 @@ dependencies = [
  "rawmakase-pano",
  "rawmakase-protocol",
  "rawmakase-selection",
+ "rayon",
  "uniffi",
 ]
 
@@ -857,7 +865,9 @@ version = "0.5.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a4ddb768b49088581cf9ed75c123754391b1df5d0edd1fac43f38e53459205d6"
 dependencies = [
+ "cvvdp-lite",
  "msssim-lite",
+ "ssimu2-lite",
 ]
 
 [[package]]
@@ -2292,6 +2302,12 @@ name = "smawk"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8e2fb0f499abb4d162f2bedad68f5ef91a1682b5a03596ddb67efd37768d100"
+
+[[package]]
+name = "ssimu2-lite"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7395c9864b69d51d56fb925b15cd20e86b8cf317e361ea9917a1db2cbf8e477c"
 
 [[package]]
 name = "stable_deref_trait"

@@ -36,6 +36,8 @@ rawmakase-install = { path = "../vendor/rawmakase/crates/rawmakase-install" }
 rawmakase-protocol = { path = "../vendor/rawmakase/crates/rawmakase-protocol" }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "coreml", "half"] }
 half = "2.7"
+jixel = "0.5.14"
+rayon = "1.12"
 uniffi = "0.33"
 
 [profile.dev]
@@ -43,3 +45,4 @@ opt-level = 3
 
 [profile.release]
 lto = "thin"
+codegen-units = 1

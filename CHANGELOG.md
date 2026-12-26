@@ -2,6 +2,13 @@
 
 All notable changes to **DuckDevelop** are documented in this file.
 
+## [0.2.6] — 2026-12-25
+
+- **Multi-Core `rayon` & Apple Silicon NEON Engine (`-C target-cpu=apple-m1`, `codegen-units = 1`)** — parallelized Depth Studio (24-sample Vogel Lens Blur, 3D Relight, Atmospheric Fog), 3-channel frequency-separated Skin Retouch, large-plane transposed `box_filter_f32` Guided Filter, ONNX tile normalization/scratch buffers, and bracketed HDR RAW loading across all Apple Silicon performance cores.
+- **Direct RGBA → Metal Post-Stage FX & GPU `r8Unorm` Mask Overlays** — kept Depth Studio, Skin Retouch, `.cube` 3D LUTs, and JPEG AI Denoise on direct RGBA buffers into `MetalPreviewView` without `CGImage`/`NSImage` churn, moved Ruby / Green / White / B&W mask overlay compositing into the `duck_fs` Metal fragment shader via a 1-byte/px `r8Unorm` texture with non-blocking async slider drawable commits, and skipped background scope calculations (`0 ms`) whenever the Scopes HUD is hidden.
+- **Parallel Lock-Free Batch & DuckSort Headless Exports** — reused in-RAM decoded sensor buffers (`1.5 GiB` decode cache) to eliminate redundant RAW demosaicing on export, added lock-free `exportPhotoDirect` / `renderPhotoDirectRgba8` bypassing wasted 2048px preview renders, chained `.duckdevelop-fx` (`.cube` LUTs, Depth, Retouch, Repair, `512px`-tiled Super-Resolution, Deband) in a single in-memory RGBA buffer with zero temp-TIFF disk round-trips, added native Rust `jixel` `.jxl` encoding, and scaled Batch & DuckSort `--export-job` runs across `2–4` concurrent workers with multi-Person source deduplication.
+- **Instant $O(N)$ Large-Shoot Filmstrip & Fast-Draft Mask Handles** — replaced $O(N^2)$ folder pairing with single-pass `CatalogDirectoryIndexer` + precompiled `FastXMPMetadataParser` background hydration, added center-out thumbnail loading backed by a bounded `NSCache` (`±180` window), parallelized Core AI planar RGB tensor prep & Big-LaMa output assembly, and added `1024px` interactive mask-handle draft rendering that snaps to `3072px` on release.
+
 ## [0.2.5] — 2026-12-24
 
 - **macOS 27 Native Hair-Preserving AI Subject Matting** — added `Pro High-Res Hair (2048² MLX)` (`BiRefNet_HR-matting-fp16`) for 32 GB+ Macs, `Standard Hair & Subject (1024² Core AI)` (`cutout-birefnet-float16.aimodel`, ~3.5 GB peak GPU) for 8–24 GB Macs, and instant zero-download Apple Vision fallback behind a clean `SubjectMattingProvider` protocol with SHA-256 on-demand downloads, automatic memory step-down, and idle memory unloading.

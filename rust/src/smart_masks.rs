@@ -48,55 +48,80 @@ fn err(kind: Kind, msg: impl Into<String>) -> EditorError {
 
 // MARK: - Fast Separable Box Filter, Guided Filter & Morphology
 
-/// O(N) separable sliding-window box filter over a 2D `f32` plane.
+/// O(N) separable sliding-window box filter over a 2D `f32` plane (parallelized with Rayon on large planes).
 pub fn box_filter_f32(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
     if radius == 0 || w == 0 || h == 0 || src.len() < w * h {
         return src.to_vec();
     }
-    let mut tmp = vec![0.0f32; w * h];
-    let mut dst = vec![0.0f32; w * h];
+    let n = w * h;
+    let mut tmp = vec![0.0f32; n];
+    let mut dst = vec![0.0f32; n];
 
-    // Horizontal pass (accumulate in f64 to avoid precision drift on wide images)
-    for y in 0..h {
-        let row = y * w;
+    let horiz_row = |src_row: &[f32], dst_row: &mut [f32], width: usize, r: usize| {
         let mut sum = 0.0f64;
         let mut count = 0usize;
-        for x in 0..=radius.min(w - 1) {
-            sum += src[row + x] as f64;
+        for x in 0..=r.min(width - 1) {
+            sum += src_row[x] as f64;
             count += 1;
+        }
+        for x in 0..width {
+            dst_row[x] = (sum / count.max(1) as f64) as f32;
+            let next_add = x + r + 1;
+            if next_add < width {
+                sum += src_row[next_add] as f64;
+                count += 1;
+            }
+            if x >= r {
+                sum -= src_row[x - r] as f64;
+                count -= 1;
+            }
+        }
+    };
+
+    if n >= 8192 {
+        use rayon::prelude::*;
+        // Parallel horizontal pass
+        tmp.par_chunks_mut(w).enumerate().for_each(|(y, tmp_row)| {
+            horiz_row(&src[y * w..(y + 1) * w], tmp_row, w, radius);
+        });
+        // Cache-friendly transpose [h x w] -> [w x h], parallel horizontal pass across columns, transpose back
+        let mut tmp_t = vec![0.0f32; n];
+        tmp_t.par_chunks_mut(h).enumerate().for_each(|(x, col_buf)| {
+            for y in 0..h {
+                col_buf[y] = tmp[y * w + x];
+            }
+        });
+        let mut dst_t = vec![0.0f32; n];
+        dst_t.par_chunks_mut(h).enumerate().for_each(|(x, out_col)| {
+            horiz_row(&tmp_t[x * h..(x + 1) * h], out_col, h, radius);
+        });
+        dst.par_chunks_mut(w).enumerate().for_each(|(y, dst_row)| {
+            for x in 0..w {
+                dst_row[x] = dst_t[x * h + y];
+            }
+        });
+    } else {
+        for y in 0..h {
+            horiz_row(&src[y * w..(y + 1) * w], &mut tmp[y * w..(y + 1) * w], w, radius);
         }
         for x in 0..w {
-            tmp[row + x] = (sum / count.max(1) as f64) as f32;
-            let next_add = x + radius + 1;
-            if next_add < w {
-                sum += src[row + next_add] as f64;
+            let mut sum = 0.0f64;
+            let mut count = 0usize;
+            for y in 0..=radius.min(h - 1) {
+                sum += tmp[y * w + x] as f64;
                 count += 1;
             }
-            if x >= radius {
-                sum -= src[row + x - radius] as f64;
-                count -= 1;
-            }
-        }
-    }
-
-    // Vertical pass
-    for x in 0..w {
-        let mut sum = 0.0f64;
-        let mut count = 0usize;
-        for y in 0..=radius.min(h - 1) {
-            sum += tmp[y * w + x] as f64;
-            count += 1;
-        }
-        for y in 0..h {
-            dst[y * w + x] = (sum / count.max(1) as f64) as f32;
-            let next_add = y + radius + 1;
-            if next_add < h {
-                sum += tmp[next_add * w + x] as f64;
-                count += 1;
-            }
-            if y >= radius {
-                sum -= tmp[(y - radius) * w + x] as f64;
-                count -= 1;
+            for y in 0..h {
+                dst[y * w + x] = (sum / count.max(1) as f64) as f32;
+                let next_add = y + radius + 1;
+                if next_add < h {
+                    sum += tmp[next_add * w + x] as f64;
+                    count += 1;
+                }
+                if y >= radius {
+                    sum -= tmp[(y - radius) * w + x] as f64;
+                    count -= 1;
+                }
             }
         }
     }
