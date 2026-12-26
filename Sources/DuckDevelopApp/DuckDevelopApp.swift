@@ -21,7 +21,7 @@ struct DuckDevelopApp: App {
     var body: some Scene {
         WindowGroup {
             DuckDevelopView(model: model)
-                .frame(minWidth: 1120, minHeight: 700)
+                .frame(minWidth: 1260, minHeight: 740)
                 .preferredColorScheme(.dark)
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)
@@ -38,7 +38,7 @@ struct DuckDevelopApp: App {
                 .keyboardShortcut(",", modifiers: .command)
             }
             CommandGroup(replacing: .newItem) {
-                Button("Open Photos or Folder…") {
+                Button("Open Photo…") {
                     model.openPhotoPanel()
                 }
                 .keyboardShortcut("o", modifiers: .command)

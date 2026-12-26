@@ -161,7 +161,7 @@ struct DuckDevelopView: View {
         }
         .transaction { $0.animation = nil }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .frame(minWidth: 1120, minHeight: 700)
+        .frame(minWidth: 1260, minHeight: 740)
         .navigationTitle("")
         .toolbar {
             nativeLiquidGlassToolbar
@@ -1089,109 +1089,38 @@ struct DuckDevelopView: View {
     }
 
     private var emptyWelcomeView: some View {
-        VStack(spacing: 18) {
-            VStack(spacing: 12) {
-                Image(systemName: "camera.aperture")
-                    .font(.system(size: 46, weight: .light))
-                    .foregroundStyle(.secondary)
-                Text("DuckDevelop")
-                    .font(.system(size: 23, weight: .semibold))
-                Text("Drop RAWs (.RAF, .DNG, .ARW, .CR3), JPEGs, or an entire shoot folder anywhere on this window to begin.")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 420)
+        VStack(spacing: 14) {
+            Image(systemName: "camera.aperture")
+                .font(.system(size: 46, weight: .light))
+                .foregroundStyle(.secondary)
+            Text("DuckDevelop")
+                .font(.system(size: 23, weight: .semibold))
+            Text("Drop a RAW or JPEG photo, or an entire shoot folder anywhere on this window to begin.")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
 
-                HStack(spacing: 10) {
-                    Button {
-                        model.openFolderPanel()
-                    } label: {
-                        HStack(spacing: 7) {
-                            Label("Open Folder…", systemImage: "folder.fill")
-                                .font(.system(size: 13, weight: .semibold))
-                            Text("⇧⌘O")
-                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                .opacity(0.78)
-                        }
+            HStack(spacing: 10) {
+                Button {
+                    model.openPhotoPanel()
+                } label: {
+                    Label("Open Photo…", systemImage: "photo")
+                        .font(.system(size: 13, weight: .semibold))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
-                    }
-                    .buttonStyle(.borderedProminent)
+                }
+                .buttonStyle(.borderedProminent)
 
-                    Button {
-                        model.openPhotoPanel()
-                    } label: {
-                        HStack(spacing: 7) {
-                            Label("Open Photos…", systemImage: "photo.on.rectangle")
-                                .font(.system(size: 13, weight: .semibold))
-                            Text("⌘O")
-                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
+                Button {
+                    model.openFolderPanel()
+                } label: {
+                    Label("Open Folder…", systemImage: "folder.fill")
+                        .font(.system(size: 13, weight: .semibold))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
-                    }
-                    .buttonStyle(.bordered)
                 }
-            }
-
-            if !model.recentEntries.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("RECENT SHOOTS")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Clear") {
-                            model.clearRecentEntries()
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 4)
-
-                    VStack(spacing: 4) {
-                        ForEach(model.recentEntries) { entry in
-                            Button {
-                                model.openRecent(entry)
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: entry.isFolder ? "folder.fill" : "photo")
-                                        .font(.system(size: 13, weight: .medium))
-                                        .foregroundStyle(Color.accentColor)
-                                        .frame(width: 24, height: 24)
-                                        .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(entry.displayName)
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .lineLimit(1)
-                                        Text(URL(fileURLWithPath: entry.path).deletingLastPathComponent().path)
-                                            .font(.system(size: 10.5))
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                    }
-                                    Spacer(minLength: 12)
-                                    Text(entry.photoCount == 1 ? "1 photo" : "\(entry.photoCount) photos")
-                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(.tertiary)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .padding(14)
-                .frame(width: 430)
-                .duckGlassPanel(cornerRadius: 16)
+                .buttonStyle(.bordered)
             }
         }
     }

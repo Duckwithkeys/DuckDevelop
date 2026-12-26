@@ -3170,10 +3170,10 @@ final class DuckDevelopModel {
     func openPhotoPanel() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
-        panel.canChooseDirectories = true
+        panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = [.image, .rawImage, .folder]
-        panel.message = "Choose photos or a folder to develop"
+        panel.allowedContentTypes = [.image, .rawImage]
+        panel.message = "Choose one or more photos to develop"
         if panel.runModal() == .OK, !panel.urls.isEmpty {
             openPhotos(urls: panel.urls)
         }

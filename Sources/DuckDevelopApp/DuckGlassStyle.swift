@@ -59,6 +59,15 @@ struct DarkroomWindowConfigurator: NSViewRepresentable {
         if window.isMovableByWindowBackground {
             window.isMovableByWindowBackground = false
         }
+        let minContent = NSSize(width: 1260, height: 740)
+        window.contentMinSize = minContent
+        let currentContent = window.contentLayoutRect.size
+        if currentContent.width < minContent.width || currentContent.height < minContent.height {
+            window.setContentSize(NSSize(
+                width: max(currentContent.width, minContent.width),
+                height: max(currentContent.height, minContent.height)
+            ))
+        }
         window.backgroundColor = DuckTheme.windowBackgroundNS
         onAttach?(window)
     }
