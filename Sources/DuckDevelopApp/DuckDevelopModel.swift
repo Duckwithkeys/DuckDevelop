@@ -1554,7 +1554,20 @@ final class DuckDevelopModel {
     }
     var isAutoToneApplied = false
     private var autoToneAppliedKeys: Set<String> = []
-    private var preAutoToneValues: [String: Float] = [:]
+    private var preAutoToneValuesByKey: [String: [String: Float]] = [:]
+
+    private var preAutoToneValues: [String: Float] {
+        get { currentAutoToneKey.flatMap { preAutoToneValuesByKey[$0] } ?? [:] }
+        set {
+            if let k = currentAutoToneKey {
+                if newValue.isEmpty {
+                    preAutoToneValuesByKey.removeValue(forKey: k)
+                } else {
+                    preAutoToneValuesByKey[k] = newValue
+                }
+            }
+        }
+    }
 
     private var currentAutoToneKey: String? {
         pairedSource?.recipeSidecarURL?.path ?? pairedSource?.activeURL?.path
@@ -3328,6 +3341,7 @@ final class DuckDevelopModel {
         showExportSheet = false
         isAutoToneApplied = false
         autoToneAppliedKeys.removeAll()
+        preAutoToneValuesByKey.removeAll()
     }
 
     func selectFilmstripIndex(_ idx: Int) {
@@ -6579,9 +6593,15 @@ final class DuckDevelopModel {
             pendingResetSidecarDeletion = false
         }
         // Any real edit after Auto Tone clears the Auto Tone active state (keeping the user's edits)
-        let isNonEditHistory = title == "Auto Tone"
+        let isMetadataOnly: Bool = {
+            if case .metadata = domain { return true }
+            return false
+        }()
+        let isNonEditHistory = isMetadataOnly
+            || title == "Auto Tone"
             || title == "Auto Tone Off"
-            || title == "Opened"
+            || title.hasPrefix("Opened ")
+            || title.hasPrefix("Switched to ")
             || title.hasPrefix("Rated ")
             || title == "Cleared Star Rating"
             || title.hasPrefix("Flag: ")
