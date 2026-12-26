@@ -2939,10 +2939,24 @@ final class DuckDevelopModel {
             }
         }
         switch id {
+        case "tone":
+            if isHDR {
+                setHDR(false)
+            }
+            clearAutoToneBadge()
         case "curve":
             if let c = try? editor.curveReset(key: key) {
                 curveState = c
             }
+        case "refine":
+            _ = try? editor.setCurveSaturation(key: key, value: 1.0, held: false)
+            for i in 0..<4 {
+                _ = try? editor.setParametric(key: key, index: UInt8(i), value: 0.0, held: false)
+            }
+            extended = try? editor.extendedState(key: key)
+        case "levels":
+            _ = try? editor.setLevels(key: key, blackPoint: 0.0, whitePoint: 1.0, held: false)
+            extended = try? editor.extendedState(key: key)
         case "mixer":
             if let ext = extended {
                 for ch in ext.hsl {
@@ -2956,6 +2970,9 @@ final class DuckDevelopModel {
                 for ch in 0..<8 {
                     _ = try? editor.setGrayMix(key: key, channel: UInt8(ch), value: 0, held: false)
                 }
+                for pc in ext.pointColors.reversed() {
+                    _ = try? editor.deletePointColor(key: key, index: pc.index)
+                }
                 extended = try? editor.extendedState(key: key)
             }
         case "grading":
@@ -2966,6 +2983,9 @@ final class DuckDevelopModel {
             extended = try? editor.extendedState(key: key)
         case "ai_denoise":
             setAIDenoise(false)
+            if jpegDenoiseEnabled {
+                toggleJPEGDenoise(false)
+            }
         case "lens":
             _ = try? editor.setLensFlag(key: key, flag: "builtin", on: false)
             _ = try? editor.setLensFlag(key: key, flag: "profile", on: false)
@@ -2977,14 +2997,23 @@ final class DuckDevelopModel {
             extended = try? editor.extendedState(key: key)
         case "defringe":
             _ = try? editor.setLensSlider(key: key, name: "defringe_purple", value: 0.0, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "defringe_purple_low", value: 0.3, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "defringe_purple_high", value: 0.7, held: false)
             _ = try? editor.setLensSlider(key: key, name: "defringe_green", value: 0.0, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "defringe_green_low", value: 0.4, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "defringe_green_high", value: 0.6, held: false)
             extended = try? editor.extendedState(key: key)
         case "vignetting":
             _ = try? editor.setLensSlider(key: key, name: "vignetting", value: 1.0, held: false)
             _ = try? editor.setLensSlider(key: key, name: "lens_vignette", value: 0.0, held: false)
             _ = try? editor.setLensSlider(key: key, name: "lens_vignette_midpoint", value: 0.5, held: false)
             extended = try? editor.extendedState(key: key)
+        case "lut":
+            if activeCubeLUT != nil || activeCubeLUTPath != nil {
+                clearCubeLUT()
+            }
         case "effects":
+            _ = try? editor.setVignetteStyle(key: key, style: 1)
             _ = try? editor.setEffectExtra(key: key, name: "vignette_roundness", value: 0.0, held: false)
             _ = try? editor.setEffectExtra(key: key, name: "vignette_highlights", value: 0.0, held: false)
             extended = try? editor.extendedState(key: key)
@@ -2996,6 +3025,13 @@ final class DuckDevelopModel {
     private func restoreExtended(forPanel id: String, from snap: ExtendedState) {
         guard let editor, let key = currentKey else { return }
         switch id {
+        case "refine":
+            _ = try? editor.setCurveSaturation(key: key, value: snap.refineCurveSat, held: false)
+            for (i, v) in snap.parametric.enumerated() {
+                _ = try? editor.setParametric(key: key, index: UInt8(i), value: v, held: false)
+            }
+        case "levels":
+            _ = try? editor.setLevels(key: key, blackPoint: snap.blackPoint, whitePoint: snap.whitePoint, held: false)
         case "mixer":
             for ch in snap.hsl {
                 _ = try? editor.setHsl(key: key, channel: ch.index, component: 0, value: ch.hue, held: false)
@@ -3020,12 +3056,17 @@ final class DuckDevelopModel {
             _ = try? editor.setLensSlider(key: key, name: "manual_distortion", value: snap.lens.manualDistortion, held: false)
         case "defringe":
             _ = try? editor.setLensSlider(key: key, name: "defringe_purple", value: snap.lens.defringePurple, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "defringe_purple_low", value: snap.defringePurpleLow, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "defringe_purple_high", value: snap.defringePurpleHigh, held: false)
             _ = try? editor.setLensSlider(key: key, name: "defringe_green", value: snap.lens.defringeGreen, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "defringe_green_low", value: snap.defringeGreenLow, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "defringe_green_high", value: snap.defringeGreenHigh, held: false)
         case "vignetting":
             _ = try? editor.setLensSlider(key: key, name: "vignetting", value: snap.lens.vignetting, held: false)
             _ = try? editor.setLensSlider(key: key, name: "lens_vignette", value: snap.lens.lensVignette, held: false)
             _ = try? editor.setLensSlider(key: key, name: "lens_vignette_midpoint", value: snap.lens.lensVignetteMidpoint, held: false)
         case "effects":
+            _ = try? editor.setVignetteStyle(key: key, style: snap.vignetteStyle)
             _ = try? editor.setEffectExtra(key: key, name: "vignette_roundness", value: snap.vignetteRoundness, held: false)
             _ = try? editor.setEffectExtra(key: key, name: "vignette_highlights", value: snap.vignetteHighlights, held: false)
         default:
