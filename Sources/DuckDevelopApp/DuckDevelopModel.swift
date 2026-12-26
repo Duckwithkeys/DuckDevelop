@@ -523,8 +523,12 @@ final class DuckDevelopModel {
     }
 
     func saveFXSidecar() {
-        guard let url = pairedSource?.activeURL else { return }
-        try? currentFXSidecar.save(for: url)
+        // Remove .duckdevelop-fx for activeURL and any paired companion URL so zero stale FX sidecars remain
+        if let src = pairedSource {
+            for u in Set([src.activeURL, src.rawURL, src.jpegURL].compactMap { $0 }) {
+                try? currentFXSidecar.save(for: u)
+            }
+        }
         refreshCurrentFilmstripSidecarBadge()
     }
 
@@ -539,9 +543,10 @@ final class DuckDevelopModel {
         if let sidecar = source.recipeSidecarURL, fm.fileExists(atPath: sidecar.path) {
             return true
         }
-        if let active = source.activeURL,
-           fm.fileExists(atPath: DevelopFXSidecar.sidecarURL(for: active).path) {
-            return true
+        for u in [source.activeURL, source.rawURL, source.jpegURL].compactMap({ $0 }) {
+            if fm.fileExists(atPath: DevelopFXSidecar.sidecarURL(for: u).path) {
+                return true
+            }
         }
         return false
     }
@@ -2471,6 +2476,7 @@ final class DuckDevelopModel {
     nonisolated(unsafe) private var duckSortObserver: NSObjectProtocol?
     private var autoSaveTask: Task<Void, Never>?
     private var pendingResetSidecarDeletion = false
+    var isCurrentPhotoResetToClean = false
     private var viewportRegionTask: Task<Void, Never>?
     private var repairReplayTask: Task<Void, Never>?
     private var isInRegionView = false
@@ -3413,9 +3419,11 @@ final class DuckDevelopModel {
         beforeImage = nil
         customBeforeRecipeJSON = nil
         autoSaveTask?.cancel()
-        if currentKey != nil, pairedSource != nil, (history?.unsaved == true || pendingResetSidecarDeletion) {
+        if currentKey != nil, pairedSource != nil, ((history?.unsaved == true && !isCurrentPhotoResetToClean) || pendingResetSidecarDeletion) {
             saveRecipe(silent: true)
         }
+        pendingResetSidecarDeletion = false
+        isCurrentPhotoResetToClean = false
         currentKey = nil
         pairedSource = nil
         filmstrip = []
@@ -3467,9 +3475,11 @@ final class DuckDevelopModel {
     func selectFilmstripIndex(_ idx: Int) {
         guard idx >= 0, idx < filmstrip.count, idx != currentFilmstripIndex else { return }
         let prevIdx = currentFilmstripIndex
-        if history?.unsaved == true {
-            saveRecipe()
+        if (history?.unsaved == true && !isCurrentPhotoResetToClean) || pendingResetSidecarDeletion {
+            saveRecipe(silent: true)
         }
+        pendingResetSidecarDeletion = false
+        isCurrentPhotoResetToClean = false
         currentFilmstripIndex = idx
         loadFilmstripItem(at: idx)
 
@@ -3486,13 +3496,23 @@ final class DuckDevelopModel {
         }
     }
 
+    func isFilmstripItemEdited(at idx: Int) -> Bool {
+        guard filmstrip.indices.contains(idx) else { return false }
+        let item = filmstrip[idx]
+        let isCurrent = (idx == currentFilmstripIndex)
+        if isCurrent && isCurrentPhotoResetToClean && !hasActivePostStageFX {
+            return item.hasEditSidecar
+        }
+        return item.hasEditSidecar || (isCurrent && ((history?.unsaved ?? false) || hasActivePostStageFX))
+    }
+
     func filmstripItemMatchesFilter(at idx: Int) -> Bool {
         guard filmstrip.indices.contains(idx) else { return false }
         let item = filmstrip[idx]
         let isCurrent = (idx == currentFilmstripIndex)
         let r = isCurrent ? rating : item.rating
         let f = isCurrent ? flag : item.flag
-        let edited = item.hasEditSidecar || (isCurrent && ((history?.unsaved ?? false) || hasActivePostStageFX))
+        let edited = isFilmstripItemEdited(at: idx)
         switch filmstripFilter {
         case .all:
             return true
@@ -4559,15 +4579,28 @@ final class DuckDevelopModel {
         cachedJPEGDenoisedRGBA = nil
         saveFXSidecar()
         recompositePreviewFX()
+        disabledPanels.removeAll()
+        panelControlSnapshots.removeAll()
+        panelExtSnapshots.removeAll()
+        panelBypassSnapshots.removeAll()
         if let st = try? editor.resetAll(key: key) {
             wbExplicitlyEdited = false
             apply(state: st)
             if let t = controls["temperature"]?.value { asShotWBValues["temperature"] = t }
             if let ti = controls["tint"]?.value { asShotWBValues["tint"] = ti }
             refreshExtended()
-            isAutoToneApplied = false
-            if let k = currentAutoToneKey { autoToneAppliedKeys.remove(k) }
+            clearAutoToneBadge()
             pendingResetSidecarDeletion = true
+            isCurrentPhotoResetToClean = true
+            // Remove .duckdevelop and .duckdevelop-fx on disk immediately and sync DuckSort badge
+            if let dest = pairedSource?.recipeSidecarURL,
+               FileManager.default.fileExists(atPath: dest.path) {
+                try? FileManager.default.removeItem(at: dest)
+                notifyDuckSortEdited(sidecarURL: dest, removed: true)
+            } else if let dest = pairedSource?.recipeSidecarURL {
+                notifyDuckSortEdited(sidecarURL: dest, removed: true)
+            }
+            refreshCurrentFilmstripSidecarBadge()
             editor.setView(maxEdge: 2048)
             recordHistory("Reset All Edits")
         }
@@ -5949,12 +5982,13 @@ final class DuckDevelopModel {
             }
             history = editor.history()
             saveFXSidecar()
+            refreshCurrentFilmstripSidecarBadge()
             if !silent {
                 statusBanner = "Reverted to original"
             }
             return
         }
-        if silent && history?.unsaved != true {
+        if silent && (history?.unsaved != true || isCurrentPhotoResetToClean) {
             return
         }
         do {
@@ -6726,6 +6760,14 @@ final class DuckDevelopModel {
     private func recordHistory(_ title: String, domain: HistoryDomain = .engine(steps: 1)) {
         if title != "Reset All Edits" && title != "Undo" && title != "Redo" {
             pendingResetSidecarDeletion = false
+            if case .metadata = domain {
+                // Rating/flag/source switches don't mark a reset photo as edited
+            } else {
+                isCurrentPhotoResetToClean = false
+            }
+        } else if title == "Undo" || title == "Redo" {
+            pendingResetSidecarDeletion = false
+            isCurrentPhotoResetToClean = false
         }
         // Any real edit after Auto Tone clears the Auto Tone active state (keeping the user's edits)
         let isMetadataOnly: Bool = {

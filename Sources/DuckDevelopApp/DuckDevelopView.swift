@@ -1339,8 +1339,7 @@ struct DuckDevelopView: View {
                                     ? (activeSrc.active == .raw)
                                     : (activeSrc.rawURL != nil)
                                 let formatLabel = showingRaw ? "RAW" : activeSrc.renderedLabel
-                                let hasEdit = item.hasEditSidecar
-                                    || (isCurrent && ((model.history?.unsaved ?? false) || model.hasActivePostStageFX))
+                                let hasEdit = model.isFilmstripItemEdited(at: idx)
 
                                 Button {
                                     model.selectFilmstripIndex(idx)
