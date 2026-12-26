@@ -32,19 +32,8 @@ struct EditsPanelView: View {
     @State private var draggingGradingLumaRegion: UInt8? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            profileAndPresetHeader
-
-            if let ext = model.extended, model.activeProfile != nil {
-                FloatSliderRow(
-                    label: "Profile Amount",
-                    value: ext.profileAmount,
-                    range: 0...2,
-                    defaultValue: 1,
-                    format: { "\(Int($0 * 100))%" },
-                    onChange: { v, held in model.setEffectExtra("profile_amount", value: v, held: held) }
-                )
-            }
+        VStack(alignment: .leading, spacing: 10) {
+            profileAndLookCard
 
             // 1. White Balance
             panel("wb", title: "White Balance") {
@@ -53,25 +42,6 @@ struct EditsPanelView: View {
 
             // 2. Tone
             panel("tone", title: "Tone") {
-                HStack(spacing: 6) {
-                    Button {
-                        model.applyAutoTone()
-                    } label: {
-                        Label("Auto Tone", systemImage: "wand.and.stars")
-                            .font(.system(size: 11, weight: .medium))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Toggle("HDR", isOn: Binding(
-                        get: { model.isHDR },
-                        set: { model.setHDR($0) }
-                    ))
-                    .toggleStyle(.button)
-                    .controlSize(.small)
-                    .font(.system(size: 11, weight: .medium))
-                }
                 controlRow("exposure")
                 controlRow("contrast")
                 controlRow("highlights")
@@ -446,107 +416,136 @@ struct EditsPanelView: View {
         "vignetting", "transform", "lut", "effects", "calibration"
     ]
 
-    // MARK: - Profile & Presets
+    // MARK: - Unified Profile, Presets & View Mode Card (No Loose Floating Pills or Orphan Sliders!)
 
-    private var profileAndPresetHeader: some View {
-        HStack(spacing: 6) {
-            Menu {
-                ForEach(model.profiles, id: \.name) { p in
-                    Button(p.name) { model.selectProfile(name: p.name) }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "camera.filters")
-                        .font(.system(size: 10))
-                    Text(model.activeProfile ?? "Profile")
-                        .font(.system(size: 11, weight: .medium))
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
-            }
-            .buttonStyle(.plain)
-
-            Menu {
-                let grouped = Dictionary(grouping: model.presets) { preset in
-                    let g = preset.group.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return g.isEmpty ? "General" : g
-                }
-                let sortedGroups = grouped.keys.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-                ForEach(sortedGroups, id: \.self) { groupName in
-                    let items = (grouped[groupName] ?? []).sorted {
-                        $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-                    }
-                    Menu(groupName) {
-                        ForEach(items, id: \.id) { preset in
-                            Button(preset.name) { model.applyPreset(id: preset.id) }
+    private var profileAndLookCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Menu {
+                    ForEach(model.profiles, id: \.name) { p in
+                        Button {
+                            model.selectProfile(name: p.name)
+                        } label: {
+                            if model.activeProfile == p.name {
+                                Label(p.name, systemImage: "checkmark")
+                            } else {
+                                Text(p.name)
+                            }
                         }
                     }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "camera.filters")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                        Text(model.activeProfile ?? "Color Profile")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5.5)
+                    .background(DuckTheme.subtleControlFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 10.5))
-                    Text("Presets")
-                        .font(.system(size: 11, weight: .medium))
-                        .fixedSize()
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
-            }
-            .buttonStyle(.plain)
+                .buttonStyle(.plain)
 
-            // Solo Mode toggle (expanding one section auto-collapses others)
-            Button {
-                soloMode.toggle()
-                if soloMode, let keep = Self.allPanelIDs.first(where: { expanded.contains($0) }) {
-                    expanded = [keep]
+                Menu {
+                    let grouped = Dictionary(grouping: model.presets) { preset in
+                        let g = preset.group.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return g.isEmpty ? "General" : g
+                    }
+                    let sortedGroups = grouped.keys.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+                    ForEach(sortedGroups, id: \.self) { groupName in
+                        let items = (grouped[groupName] ?? []).sorted {
+                            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+                        }
+                        Menu(groupName) {
+                            ForEach(items, id: \.id) { preset in
+                                Button(preset.name) { model.applyPreset(id: preset.id) }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                        Text("Presets")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .fixedSize()
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5.5)
+                    .background(DuckTheme.subtleControlFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
-            } label: {
-                Image(systemName: "rectangle.compress.vertical")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(soloMode ? Color.accentColor : .secondary)
-                    .frame(width: 26, height: 25)
-                    .background(
-                        soloMode ? Color.accentColor.opacity(0.20) : Color.white.opacity(0.08),
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    )
-            }
-            .buttonStyle(.plain)
-            .help(soloMode ? "Solo Mode On — expanding a section collapses others" : "Enable Solo Mode (one section open at a time)")
-            .accessibilityLabel("Solo Mode")
-            .accessibilityAddTraits(soloMode ? .isSelected : [])
+                .buttonStyle(.plain)
 
-            // Modified-only section filter
-            Button {
-                showModifiedOnly.toggle()
-            } label: {
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(DuckTheme.editedBadgeFill)
-                        .frame(width: 6, height: 6)
+                Button {
+                    model.setHDR(!model.isHDR)
+                } label: {
+                    Text("HDR")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(model.isHDR ? .black : .secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            model.isHDR ? Color.white : DuckTheme.subtleControlFill,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
                 }
-                .frame(width: 26, height: 25)
-                .background(
-                    showModifiedOnly ? DuckTheme.editedBadgeFill.opacity(0.24) : Color.white.opacity(0.08),
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(showModifiedOnly ? DuckTheme.editedBadgeFill.opacity(0.6) : Color.clear, lineWidth: 1)
+                .buttonStyle(.plain)
+                .help("Toggle Extended Dynamic Range (HDR)")
+
+                Menu {
+                    Toggle("Solo Mode (One Section Open)", isOn: $soloMode)
+                        .onChange(of: soloMode) { _, on in
+                            if on, let keep = Self.allPanelIDs.first(where: { expanded.contains($0) }) {
+                                expanded = [keep]
+                            }
+                        }
+                    Toggle("Show Edited Sections Only", isOn: $showModifiedOnly)
+                    Divider()
+                    Button("Expand Core (WB, Tone, Presence)") {
+                        showModifiedOnly = false
+                        expanded = ["wb", "tone", "presence"]
+                    }
+                    Button("Collapse All Sections") {
+                        showModifiedOnly = false
+                        expanded.removeAll()
+                    }
+                } label: {
+                    Image(systemName: showModifiedOnly ? "line.3.horizontal.decrease.circle.fill" : "slider.horizontal.2.square")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle((soloMode || showModifiedOnly) ? DuckTheme.editedBadgeFill : .secondary)
+                        .frame(width: 26, height: 26)
+                        .background(DuckTheme.subtleControlFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Panel Layout Options (Solo Mode & Edited Filter)")
+            }
+
+            if let ext = model.extended, model.activeProfile != nil, abs(ext.profileAmount - 1.0) > 0.001 || expanded.contains("wb") {
+                FloatSliderRow(
+                    label: "Profile Intensity",
+                    value: ext.profileAmount,
+                    range: 0...2,
+                    defaultValue: 1,
+                    format: { "\(Int($0 * 100))%" },
+                    onChange: { v, held in model.setEffectExtra("profile_amount", value: v, held: held) }
                 )
             }
-            .buttonStyle(.plain)
-            .help(showModifiedOnly ? "Showing Modified Sections Only — click to show all" : "Filter to Modified Sections Only")
-            .accessibilityLabel("Show Modified Sections Only")
-            .accessibilityAddTraits(showModifiedOnly ? .isSelected : [])
         }
+        .padding(11)
+        .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
+        )
     }
 
     // MARK: - White Balance (Gradient Tracks + Auto + Eyedropper)
@@ -1270,18 +1269,22 @@ private struct EditsSectionCard<Content: View>: View {
     @State private var isHeaderHovered = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 4) {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 2) {
                 Button(action: onToggleOpen) {
                     HStack(spacing: 6) {
+                        Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 10)
                         Text(title)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(isEnabled ? (isModified ? .primary : .secondary) : .tertiary)
-                            .textCase(.uppercase)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(isEnabled ? .primary : .tertiary)
+                            .strikethrough(!isEnabled, color: .secondary)
                         if isModified {
                             Circle()
-                                .fill(DuckTheme.editedBadgeFill)
-                                .frame(width: 6, height: 6)
+                                .fill(isEnabled ? DuckTheme.editedBadgeFill : Color.secondary)
+                                .frame(width: 5.5, height: 5.5)
                                 .accessibilityLabel("Modified")
                         }
                         Spacer(minLength: 4)
@@ -1291,21 +1294,27 @@ private struct EditsSectionCard<Content: View>: View {
                 }
                 .buttonStyle(.plain)
 
-                Toggle("", isOn: Binding(
-                    get: { isEnabled },
-                    set: { onToggleEnabled($0) }
-                ))
-                .toggleStyle(.switch)
-                .labelsHidden()
-                .controlSize(.mini)
-                .help(isEnabled ? "Bypass \(title)" : "Enable \(title)")
-                .accessibilityLabel("Enable \(title)")
+                // Quiet darkroom Eye bypass + Reset icons (NO loud blue iOS switches!)
+                if !isEnabled || isHeaderHovered {
+                    Button {
+                        onToggleEnabled(!isEnabled)
+                    } label: {
+                        Image(systemName: isEnabled ? "eye" : "eye.slash.fill")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(isEnabled ? .secondary : DuckTheme.editedBadgeFill)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(isEnabled ? "Bypass \(title)" : "Enable \(title)")
+                    .accessibilityLabel(isEnabled ? "Bypass \(title)" : "Enable \(title)")
+                }
 
                 if isModified || isHeaderHovered {
                     Button(action: onReset) {
                         Image(systemName: "arrow.counterclockwise")
                             .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(isModified ? .secondary : .tertiary)
+                            .foregroundStyle(.secondary)
                             .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
@@ -1313,30 +1322,21 @@ private struct EditsSectionCard<Content: View>: View {
                     .help("Reset \(title)")
                     .accessibilityLabel("Reset \(title)")
                 }
-
-                Button(action: onToggleOpen) {
-                    Image(systemName: isOpen ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isOpen ? "Collapse \(title)" : "Expand \(title)")
             }
             .onHover { isHeaderHovered = $0 }
 
             if isOpen {
                 content()
-                    .opacity(isEnabled ? 1.0 : 0.45)
+                    .opacity(isEnabled ? 1.0 : 0.42)
                     .disabled(!isEnabled)
             }
         }
-        .padding(14)
-        .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(isModified ? DuckTheme.editedBadgeFill.opacity(0.22) : .white.opacity(0.07), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
         )
     }
 }

@@ -2082,15 +2082,19 @@ struct HistoryPanelView: View {
 }
 
 private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-    VStack(alignment: .leading, spacing: 7) {
+    VStack(alignment: .leading, spacing: 8) {
         Text(title)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.secondary)
-            .textCase(.uppercase)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(.primary)
         content()
     }
-    .padding(10)
-    .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+    .padding(.horizontal, 12)
+    .padding(.vertical, 10)
+    .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+    .overlay(
+        RoundedRectangle(cornerRadius: 11, style: .continuous)
+            .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
+    )
 }
 
 private extension Float {

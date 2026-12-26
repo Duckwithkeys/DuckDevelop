@@ -15,7 +15,7 @@ struct ScopeHUDView: View {
     var exifSummary: String = ""
     @Binding var showShadowClipping: Bool
     @Binding var showHighlightClipping: Bool
-    @AppStorage("duckdevelop.scopeDisplayMode") private var displayMode: Int = 0 // 0 = Histogram, 1 = RGB Waveform
+    @AppStorage("duckdevelop.scopeDisplayModeV2") private var displayMode: Int = 0 // 0 = Histogram (default), 1 = Waveform
 
     private var hasShadowClip: Bool {
         (scope?.shadowClipFraction ?? 0) > 0.0005
@@ -26,179 +26,188 @@ struct ScopeHUDView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
-                // Clickable Shadow Clipping indicator (top-left darkroom triangle)
-                Button {
-                    showShadowClipping.toggle()
-                } label: {
-                    Image(systemName: showShadowClipping || hasShadowClip ? "arrowtriangle.down.left.fill" : "arrowtriangle.down.left")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundStyle(
-                            showShadowClipping
-                                ? Color(red: 0.18, green: 0.62, blue: 1.0)
-                                : (hasShadowClip ? Color.cyan.opacity(0.9) : Color.secondary.opacity(0.55))
-                        )
-                        .frame(width: 24, height: 22)
-                        .background(
-                            showShadowClipping ? Color.blue.opacity(0.24) : Color.white.opacity(0.05),
-                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        )
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack {
+                if displayMode == 1 {
+                    waveformCanvas
+                } else {
+                    histogramCanvas
                 }
-                .buttonStyle(.plain)
-                .help("Toggle Shadow Clipping Overlay (J) — highlights pure black crushed pixels in blue")
-                .accessibilityLabel("Shadow Clipping Warning")
-                .accessibilityValue(showShadowClipping ? "On" : (hasShadowClip ? "Clipping detected" : "Off"))
 
-                Spacer(minLength: 4)
+                // Minimal in-frame mode pill + corner darkroom clipping triangles (no ugly gray square buttons!)
+                VStack {
+                    HStack(alignment: .top) {
+                        clippingCornerButton(
+                            isShadow: true,
+                            isActive: showShadowClipping,
+                            isClipping: hasShadowClip
+                        ) {
+                            showShadowClipping.toggle()
+                        }
 
-                // Histogram vs RGB Waveform Switcher
-                HStack(spacing: 2) {
-                    scopeModeButton("HISTOGRAM", tag: 0, icon: "chart.bar.xaxis")
-                    scopeModeButton("WAVEFORM", tag: 1, icon: "waveform.path.ecg")
+                        Spacer()
+
+                        HStack(spacing: 2) {
+                            scopeModeTab("Histogram", tag: 0)
+                            scopeModeTab("Waveform", tag: 1)
+                        }
+                        .padding(2)
+                        .background(Color.black.opacity(0.50), in: Capsule())
+
+                        Spacer()
+
+                        clippingCornerButton(
+                            isShadow: false,
+                            isActive: showHighlightClipping,
+                            isClipping: hasHighlightClip
+                        ) {
+                            showHighlightClipping.toggle()
+                        }
+                    }
+                    Spacer()
                 }
-                .padding(2)
-                .background(Color.white.opacity(0.06), in: Capsule())
-
-                Spacer(minLength: 4)
-
-                // Clickable Highlight Clipping indicator (top-right darkroom triangle)
-                Button {
-                    showHighlightClipping.toggle()
-                } label: {
-                    Image(systemName: showHighlightClipping || hasHighlightClip ? "arrowtriangle.up.right.fill" : "arrowtriangle.up.right")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundStyle(
-                            showHighlightClipping
-                                ? Color(red: 1.0, green: 0.22, blue: 0.24)
-                                : (hasHighlightClip ? Color.red.opacity(0.9) : Color.secondary.opacity(0.55))
-                        )
-                        .frame(width: 24, height: 22)
-                        .background(
-                            showHighlightClipping ? Color.red.opacity(0.24) : Color.white.opacity(0.05),
-                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        )
-                }
-                .buttonStyle(.plain)
-                .help("Toggle Highlight Clipping Overlay (J) — highlights blown white pixels in red")
-                .accessibilityLabel("Highlight Clipping Warning")
-                .accessibilityValue(showHighlightClipping ? "On" : (hasHighlightClip ? "Clipping detected" : "Off"))
+                .padding(6)
             }
-
-            if displayMode == 1 {
-                waveformCanvas
-            } else {
-                histogramCanvas
-            }
+            .frame(height: 92)
+            .background(Color.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.07), lineWidth: 0.75)
+            )
 
             if !exifSummary.isEmpty {
-                HStack(spacing: 5) {
-                    Image(systemName: "camera.aperture")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
-                    Text(exifSummary)
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .padding(.top, 2)
+                Text(exifSummary)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 2)
             }
         }
-        .padding(11)
-        .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(9)
+        .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.white.opacity(0.09), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
         )
     }
 
-    private func scopeModeButton(_ title: String, tag: Int, icon: String) -> some View {
+    private func clippingCornerButton(
+        isShadow: Bool,
+        isActive: Bool,
+        isClipping: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let activeColor = isShadow
+            ? Color(red: 0.16, green: 0.62, blue: 1.0)
+            : Color(red: 1.0, green: 0.24, blue: 0.24)
+        return Button(action: action) {
+            Circle()
+                .fill(isActive ? activeColor : (isClipping ? activeColor.opacity(0.75) : Color.white.opacity(0.18)))
+                .frame(width: 7, height: 7)
+                .overlay(
+                    Circle()
+                        .strokeBorder(isActive ? Color.white : Color.clear, lineWidth: 1.2)
+                )
+                .frame(width: 20, height: 20)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(
+            isShadow
+                ? "Toggle Shadow Clipping Overlay (J) — highlights pure black crushed pixels in blue"
+                : "Toggle Highlight Clipping Overlay (J) — highlights blown white pixels in red"
+        )
+        .accessibilityLabel(isShadow ? "Shadow Clipping Warning" : "Highlight Clipping Warning")
+        .accessibilityValue(isActive ? "On" : (isClipping ? "Clipping detected" : "Off"))
+    }
+
+    private func scopeModeTab(_ title: String, tag: Int) -> some View {
         let active = (displayMode == tag)
         return Button {
             displayMode = tag
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.system(size: 9.5, weight: .semibold))
-                Text(title)
-                    .font(.system(size: 10, weight: .semibold))
-            }
-            .foregroundStyle(active ? .primary : .secondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(active ? Color.white.opacity(0.14) : Color.clear, in: Capsule())
-            .contentShape(Capsule())
+            Text(title)
+                .font(.system(size: 10, weight: active ? .semibold : .medium))
+                .foregroundStyle(active ? .white : .white.opacity(0.55))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(active ? Color.white.opacity(0.16) : Color.clear, in: Capsule())
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(title.capitalized)
+        .accessibilityLabel(title)
         .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     private var histogramCanvas: some View {
         Canvas { ctx, size in
-            // Subtle quarter-tone vertical grid rules
             for q in 1...3 {
                 let x = size.width * CGFloat(q) / 4.0
                 var rule = Path()
                 rule.move(to: CGPoint(x: x, y: 0))
                 rule.addLine(to: CGPoint(x: x, y: size.height))
-                ctx.stroke(rule, with: .color(.white.opacity(0.06)), lineWidth: 0.75)
+                ctx.stroke(rule, with: .color(.white.opacity(0.05)), lineWidth: 0.75)
             }
             guard let s = scope else { return }
-            func draw(_ bins: [Float], color: Color) {
+            let topInset: CGFloat = 18
+            let usableH = max(12, size.height - topInset)
+            func draw(_ bins: [Float], color: Color, fillAlpha: Double, lineAlpha: Double) {
                 guard bins.count > 1 else { return }
                 var p = Path()
                 p.move(to: CGPoint(x: 0, y: size.height))
                 let step = size.width / CGFloat(bins.count - 1)
                 for (i, v) in bins.enumerated() {
-                    p.addLine(to: CGPoint(x: CGFloat(i) * step, y: size.height - CGFloat(v) * size.height * 0.92))
+                    p.addLine(to: CGPoint(x: CGFloat(i) * step, y: size.height - CGFloat(v) * usableH))
                 }
                 p.addLine(to: CGPoint(x: size.width, y: size.height))
                 p.closeSubpath()
-                ctx.fill(p, with: .color(color.opacity(0.24)))
-                ctx.stroke(p, with: .color(color.opacity(0.85)), lineWidth: 0.9)
+                ctx.fill(p, with: .color(color.opacity(fillAlpha)))
+                ctx.stroke(p, with: .color(color.opacity(lineAlpha)), lineWidth: 1.0)
             }
-            draw(s.redHist, color: .red)
-            draw(s.greenHist, color: .green)
-            draw(s.blueHist, color: .blue)
-            draw(s.lumaHist, color: .white.opacity(0.5))
+            draw(s.redHist, color: Color(red: 1.0, green: 0.32, blue: 0.32), fillAlpha: 0.18, lineAlpha: 0.72)
+            draw(s.greenHist, color: Color(red: 0.30, green: 0.92, blue: 0.48), fillAlpha: 0.16, lineAlpha: 0.68)
+            draw(s.blueHist, color: Color(red: 0.34, green: 0.60, blue: 1.0), fillAlpha: 0.18, lineAlpha: 0.75)
+            draw(s.lumaHist, color: .white, fillAlpha: 0.12, lineAlpha: 0.62)
         }
-        .frame(height: 88)
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         .accessibilityLabel("RGB and Luminance Histogram")
     }
 
     private var waveformCanvas: some View {
         Canvas { ctx, size in
+            let topInset: CGFloat = 18
+            let usableH = max(12, size.height - topInset - 4)
             for q in 1...3 {
-                let y = size.height * CGFloat(q) / 4.0
+                let y = topInset + usableH * CGFloat(q) / 4.0
                 var rule = Path()
                 rule.move(to: CGPoint(x: 0, y: y))
                 rule.addLine(to: CGPoint(x: size.width, y: y))
-                ctx.stroke(rule, with: .color(.white.opacity(0.07)), lineWidth: 0.75)
+                ctx.stroke(rule, with: .color(.white.opacity(0.05)), lineWidth: 0.75)
             }
             guard let s = scope, s.waveCols > 0, s.waveRows > 0 else { return }
             let cellW = size.width / CGFloat(s.waveCols)
-            let cellH = size.height / CGFloat(s.waveRows)
+            let cellH = usableH / CGFloat(s.waveRows)
+            // Soft phosphor curve (gamma 1.85) so background trace fades gently into black like a real colorist scope
             ctx.blendMode = .plusLighter
             for r in 0..<s.waveRows {
-                let y = size.height - CGFloat(r + 1) * cellH
+                let y = size.height - 2 - CGFloat(r + 1) * cellH
                 let rowOff = r * s.waveCols
                 for c in 0..<s.waveCols {
                     let idx = rowOff + c
-                    let rv = Double(s.waveR[idx])
-                    let gv = Double(s.waveG[idx])
-                    let bv = Double(s.waveB[idx])
-                    guard rv > 0.04 || gv > 0.04 || bv > 0.04 else { continue }
-                    let rect = CGRect(x: CGFloat(c) * cellW, y: y, width: max(1.2, cellW + 0.35), height: max(1.2, cellH + 0.35))
+                    let rv = pow(Double(s.waveR[idx]), 1.85)
+                    let gv = pow(Double(s.waveG[idx]), 1.85)
+                    let bv = pow(Double(s.waveB[idx]), 1.85)
+                    guard rv > 0.035 || gv > 0.035 || bv > 0.035 else { continue }
+                    let rect = CGRect(x: CGFloat(c) * cellW, y: y, width: max(1.0, cellW), height: max(1.0, cellH))
                     ctx.fill(
                         Path(rect),
-                        with: .color(Color(red: min(1, rv * 1.15), green: min(1, gv * 1.15), blue: min(1, bv * 1.15)).opacity(0.82))
+                        with: .color(Color(red: rv * 0.78, green: gv * 0.78, blue: bv * 0.82))
                     )
                 }
             }
         }
-        .frame(height: 88)
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         .accessibilityLabel("RGB Waveform Scope")
     }
 }

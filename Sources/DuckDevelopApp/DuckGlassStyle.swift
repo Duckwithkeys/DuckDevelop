@@ -9,10 +9,59 @@
 import SwiftUI
 
 enum DuckTheme {
-    static let canvasBackground = Color(red: 0.145, green: 0.145, blue: 0.152)
-    static let editedBadgeFill = Color(red: 1.0, green: 0.72, blue: 0.22)     // #FFB838 — use black glyph (12.17:1)
-    static let rawBadgeFill = Color(red: 0.0, green: 0.376, blue: 0.875)      // #0060DF — use white text (~5.6:1)
-    static let renderedBadgeFill = Color(red: 0.106, green: 0.490, blue: 0.216) // #1B7D37 — use white text (~5.2:1)
+    /// True color-neutral darkroom surfaces (eliminates multi-gray seams and color-vision bias)
+    static let windowBackgroundNS = NSColor(srgbRed: 0.094, green: 0.094, blue: 0.102, alpha: 1.0) // #18181A
+    static let canvasBackground = Color(red: 0.094, green: 0.094, blue: 0.102)                     // #18181A
+    static let inspectorBackground = Color(red: 0.122, green: 0.122, blue: 0.133)                  // #1F1F22
+    static let cardFill = Color.white.opacity(0.038)
+    static let cardStroke = Color.white.opacity(0.065)
+    static let subtleControlFill = Color.white.opacity(0.07)
+    static let sliderTrackFill = Color.white.opacity(0.13)
+    static let sliderActiveFill = Color.white.opacity(0.68)
+    static let sliderHoverFill = Color.white.opacity(0.90)
+
+    static let editedBadgeFill = Color(red: 1.0, green: 0.72, blue: 0.22)     // #FFB838 — black glyph (12.17:1)
+    static let rawBadgeFill = Color(red: 0.0, green: 0.376, blue: 0.875)      // #0060DF — white text (~5.6:1)
+    static let renderedBadgeFill = Color(red: 0.106, green: 0.490, blue: 0.216) // #1B7D37 — white text (~5.2:1)
+}
+
+/// Configures the hosting NSWindow to match DuckSort's seamless unified chrome
+/// (`titlebarAppearsTransparent = true`, `.fullSizeContentView`, and matching darkroom background)
+/// so there is zero hard horizontal seam between the toolbar, canvas, and inspector.
+struct DarkroomWindowConfigurator: NSViewRepresentable {
+    var onAttach: ((NSWindow) -> Void)? = nil
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            configure(view.window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            configure(nsView.window)
+        }
+    }
+
+    private func configure(_ window: NSWindow?) {
+        guard let window else { return }
+        if !window.titlebarAppearsTransparent {
+            window.titlebarAppearsTransparent = true
+        }
+        if window.titleVisibility != .hidden {
+            window.titleVisibility = .hidden
+        }
+        if !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert(.fullSizeContentView)
+        }
+        if window.isMovableByWindowBackground {
+            window.isMovableByWindowBackground = false
+        }
+        window.backgroundColor = DuckTheme.windowBackgroundNS
+        onAttach?(window)
+    }
 }
 
 private struct DuckGlassCapsuleModifier: ViewModifier {
