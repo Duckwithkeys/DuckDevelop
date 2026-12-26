@@ -85,4 +85,66 @@ extension View {
     func duckGlassPanel(cornerRadius: CGFloat = 18) -> some View {
         modifier(DuckGlassPanelModifier(cornerRadius: cornerRadius))
     }
+
+    func duckCanvasCursor(_ cursor: NSCursor?) -> some View {
+        background(DuckCursorTrackerView(cursor: cursor))
+    }
+}
+
+/// Unified floating Liquid Glass HUD banner for all interactive canvas tools
+/// (Eyedroppers, Targeted Adjustment Tools, SAM Object Select, Guided Perspective, Depth Range, and AI Progress).
+struct CanvasToolHUD<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        HStack(spacing: 10) {
+            content()
+        }
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .duckGlassCapsule()
+        .shadow(color: .black.opacity(0.26), radius: 10, y: 3)
+        .padding(.top, 14)
+    }
+}
+
+/// Lightweight AppKit tracking-rect cursor adapter so canvas tools display native
+/// `.openHand`, `.closedHand`, or `.crosshair` cursors without leaking `NSCursor.push()` state.
+private struct DuckCursorTrackerView: NSViewRepresentable {
+    let cursor: NSCursor?
+
+    func makeNSView(context: Context) -> CursorHostNSView {
+        let v = CursorHostNSView()
+        v.activeCursor = cursor
+        return v
+    }
+
+    func updateNSView(_ nsView: CursorHostNSView, context: Context) {
+        if nsView.activeCursor !== cursor {
+            nsView.activeCursor = cursor
+            nsView.window?.invalidateCursorRects(for: nsView)
+        }
+    }
+
+    final class CursorHostNSView: NSView {
+        var activeCursor: NSCursor?
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
+
+        override func resetCursorRects() {
+            super.resetCursorRects()
+            if let activeCursor {
+                addCursorRect(bounds, cursor: activeCursor)
+            }
+        }
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            window?.invalidateCursorRects(for: self)
+        }
+    }
 }

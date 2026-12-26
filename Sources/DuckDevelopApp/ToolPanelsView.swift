@@ -372,11 +372,11 @@ struct MaskingPanelView: View {
                 }
                 let resolved = hairMatting.resolveTier(for: model.subjectMattingTier)
                 Text("Active: \(resolved.tier.displayLabel)")
-                    .font(.system(size: 9.5))
+                    .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                 if let notice = model.subjectMattingFallbackNotice ?? resolved.fallbackNotice {
                     Text(notice)
-                        .font(.system(size: 9.5))
+                        .font(.system(size: 10.5))
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -768,7 +768,7 @@ struct MaskingPanelView: View {
                         .lineLimit(1)
                     if m.invert || m.hidden || m.components.count > 1 {
                         Text(maskSubtitle(for: m))
-                            .font(.system(size: 9.5))
+                            .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -782,9 +782,12 @@ struct MaskingPanelView: View {
                     Image(systemName: m.hidden ? "eye.slash" : "eye")
                         .font(.system(size: 11))
                         .foregroundStyle(m.hidden ? Color.secondary : Color.primary.opacity(0.85))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(m.hidden ? "Show Mask" : "Hide Mask")
+                .accessibilityLabel(m.hidden ? "Show Mask" : "Hide Mask")
 
                 Button {
                     model.updateMaskMeta(index: m.index, hidden: m.hidden, invert: !m.invert, amount: m.amount, held: false)
@@ -792,19 +795,25 @@ struct MaskingPanelView: View {
                     Image(systemName: "circle.lefthalf.filled")
                         .font(.system(size: 11))
                         .foregroundStyle(m.invert ? Color.accentColor : .secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("Invert Mask")
+                .accessibilityLabel("Invert Mask")
 
                 Button {
                     model.removeMask(index: m.index)
                 } label: {
                     Image(systemName: "trash")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("Delete Mask")
+                .accessibilityLabel("Delete Mask")
             }
             .contentShape(Rectangle())
             .onTapGesture {
@@ -830,25 +839,27 @@ struct MaskingPanelView: View {
                                 model.setComponentInvert(maskIndex: m.index, compIndex: comp.index, invert: !comp.invert)
                             } label: {
                                 Image(systemName: "circle.lefthalf.filled")
-                                    .font(.system(size: 10))
+                                    .font(.system(size: 10.5))
                                     .foregroundStyle(comp.invert ? Color.accentColor : .secondary)
-                                    .frame(width: 18, height: 18)
+                                    .frame(width: 24, height: 24)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .help("Invert Component")
+                            .accessibilityLabel("Invert Component")
                             if m.components.count > 1 {
                                 Button {
                                     model.removeMaskComponent(maskIndex: m.index, compIndex: comp.index)
                                 } label: {
                                     Image(systemName: "xmark")
-                                        .font(.system(size: 9.5))
+                                        .font(.system(size: 10))
                                         .foregroundStyle(.secondary)
-                                        .frame(width: 18, height: 18)
+                                        .frame(width: 24, height: 24)
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .help("Remove Component")
+                                .accessibilityLabel("Remove Component")
                             }
                         }
                         .padding(.horizontal, 6)
@@ -1880,8 +1891,7 @@ struct RepairPanelView: View {
                             }
                             .toggleStyle(.button)
                             .controlSize(.mini)
-                            .help("Toggle before/after skin retouch comparison")
-                                .help("Press and hold to view before Skin Smooth")
+                            .help("Toggle before/after Skin Smooth comparison")
 
                             Spacer()
 
@@ -2011,7 +2021,7 @@ struct HistoryPanelView: View {
                         .font(.system(size: 11.5, weight: .semibold))
                     Spacer()
                     Text("Click any step to jump")
-                        .font(.system(size: 9.5))
+                        .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                 }
 
@@ -2038,7 +2048,7 @@ struct HistoryPanelView: View {
                                         .lineLimit(1)
                                     Spacer()
                                     Text(entry.timestamp, style: .time)
-                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundStyle(.secondary)
                                 }
                                 .padding(.horizontal, 7)
