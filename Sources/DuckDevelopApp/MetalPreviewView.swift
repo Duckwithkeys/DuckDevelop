@@ -37,6 +37,8 @@ private struct CanvasUniforms {
     var viewportSize: SIMD2<Float> // (width, height) in points
     var hasRegion: Float           // 1.0 if regionTexture is active, else 0.0
     var maskStyle: Float = 0       // 0 = none, 1 = ruby, 2 = green, 3 = white, 4 = bw
+    var clippingMode: Float = 0    // 0 = off, 1 = shadows, 2 = highlights, 3 = both
+    var _pad0: Float = 0
 }
 
 struct MetalPreviewView: NSViewRepresentable {
@@ -47,6 +49,7 @@ struct MetalPreviewView: NSViewRepresentable {
     let regionNormRect: CGRect?
     let nearestNeighbor: Bool
     var maskOverlay: MaskOverlayBuffer? = nil
+    var clippingMode: Int32 = 0
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -138,6 +141,11 @@ struct MetalPreviewView: NSViewRepresentable {
             needsDraw = true
         }
 
+        if coord.clippingModeCode != clippingMode {
+            coord.clippingModeCode = clippingMode
+            needsDraw = true
+        }
+
         // Ensure drawableSize matches viewportSize before drawing so the very first frame
         // is never rendered at a tiny/stale size in the corner.
         let scale = nsView.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
@@ -186,6 +194,7 @@ struct MetalPreviewView: NSViewRepresentable {
         var lastRegionRevision: UInt64 = .max
         var lastMaskRevision: UInt64 = .max
         var maskStyleCode: Int32 = 0
+        var clippingModeCode: Int32 = 0
         var syncWithTransaction = true
         var nearestNeighbor = false
         var viewportSize: CGSize = .zero
@@ -227,6 +236,8 @@ struct MetalPreviewView: NSViewRepresentable {
                 float2 viewportSize;
                 float  hasRegion;
                 float  maskStyle;
+                float  clippingMode;
+                float  _pad0;
             };
 
             struct VSOut {
@@ -279,6 +290,18 @@ struct MetalPreviewView: NSViewRepresentable {
                     }
                 } else {
                     baseColor = baseTex.sample(samp, photoUV);
+                }
+
+                if (u.clippingMode > 0.5 && u.maskStyle < 0.5) {
+                    float peak = max(baseColor.r, max(baseColor.g, baseColor.b));
+                    float trough = min(baseColor.r, min(baseColor.g, baseColor.b));
+                    bool showShadows = (u.clippingMode > 0.5 && u.clippingMode < 1.5) || (u.clippingMode > 2.5);
+                    bool showHighlights = (u.clippingMode > 1.5);
+                    if (showHighlights && peak >= (253.0 / 255.0)) {
+                        baseColor = float4(1.0, 0.12, 0.14, 1.0);
+                    } else if (showShadows && peak <= (2.0 / 255.0) && trough <= (1.0 / 255.0)) {
+                        baseColor = float4(0.08, 0.52, 1.0, 1.0);
+                    }
                 }
 
                 if (u.maskStyle > 0.5) {
@@ -468,7 +491,8 @@ struct MetalPreviewView: NSViewRepresentable {
                     Float(max(1, effectiveViewport.height))
                 ),
                 hasRegion: useRegion ? 1.0 : 0.0,
-                maskStyle: useMask ? Float(maskStyleCode) : 0.0
+                maskStyle: useMask ? Float(maskStyleCode) : 0.0,
+                clippingMode: Float(clippingModeCode)
             )
 
             enc.setRenderPipelineState(pipeline)

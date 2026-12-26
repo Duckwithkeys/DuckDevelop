@@ -48,6 +48,76 @@ enum PhotoFlag: Int, CaseIterable, Sendable {
     case rejected = -1
 }
 
+enum FilmstripFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "All Photos"
+    case picked = "Picked"
+    case threeStarsPlus = "Rated 3★+"
+    case edited = "Edited"
+
+    var id: String { rawValue }
+
+    var shortBadge: String? {
+        switch self {
+        case .all: return nil
+        case .picked: return "Picked"
+        case .threeStarsPlus: return "3★+"
+        case .edited: return "Edited"
+        }
+    }
+}
+
+struct RecentPhotoEntry: Codable, Identifiable, Equatable, Sendable {
+    var id: String { path }
+    let path: String
+    let displayName: String
+    let isFolder: Bool
+    let photoCount: Int
+    let timestamp: Date
+}
+
+struct CopiedDevelopEdits {
+    let sourceName: String
+    let profileName: String?
+    let profileAmount: Float
+    let isHDR: Bool
+    let isAIDenoise: Bool
+    let controlValues: [String: Float]
+    let curvePoints: [CurvePoint]
+    let refineCurveSat: Float
+    let parametric: [Float]
+    let blackPoint: Float
+    let whitePoint: Float
+    let monochrome: Bool
+    let grayMix: [Float]
+    let hsl: [HslChannel]
+    let grading: [GradingWheel]
+    let gradingBlending: Float
+    let gradingBalance: Float
+    let lensBuiltin: Bool
+    let lensProfile: Bool
+    let lensCA: Bool
+    let lensDistortion: Float
+    let lensManualDistortion: Float
+    let defringePurple: Float
+    let defringePurpleLow: Float
+    let defringePurpleHigh: Float
+    let defringeGreen: Float
+    let defringeGreenLow: Float
+    let defringeGreenHigh: Float
+    let lensVignetting: Float
+    let lensManualVignette: Float
+    let lensVignetteMidpoint: Float
+    let vignetteStyle: UInt8
+    let vignetteRoundness: Float
+    let vignetteHighlights: Float
+    let lutPath: String?
+    let lutIntensity: Float
+    let jpegDenoiseEnabled: Bool
+    let jpegDenoiseStrength: Float
+    /// Sanitized RAWmakase `"recipe"` JSON dictionary (with geometry/crop/masks removed) for unopened filmstrip paste
+    let sanitizedRecipeDict: [String: Any]?
+}
+
 enum MaskOverlayStyle: String, CaseIterable, Identifiable, Sendable {
     case ruby = "Ruby Red"
     case green = "Green"
@@ -1427,6 +1497,39 @@ final class DuckDevelopModel {
     var draftCrop: (l: Float, t: Float, r: Float, b: Float)?
     private var preCropSnapshot: (l: Float, t: Float, r: Float, b: Float)?
     var showInspector = true
+    var showFilmstrip = true
+    var filmstripFilter: FilmstripFilter = .all
+    var showShadowClipping = false
+    var showHighlightClipping = false
+    var exifSummaryLine: String = ""
+    var recentEntries: [RecentPhotoEntry] = []
+    private(set) var copiedAdjustments: CopiedDevelopEdits?
+    private var asShotWBValues: [String: Float] = [:]
+    private var wbExplicitlyEdited = false
+
+    var hasCopiedAdjustments: Bool {
+        copiedAdjustments != nil
+    }
+
+    var activeClippingModeCode: Int32 {
+        switch (showShadowClipping, showHighlightClipping) {
+        case (false, false): return 0
+        case (true, false):  return 1
+        case (false, true):  return 2
+        case (true, true):   return 3
+        }
+    }
+
+    func toggleClippingWarnings() {
+        if showShadowClipping || showHighlightClipping {
+            showShadowClipping = false
+            showHighlightClipping = false
+        } else {
+            showShadowClipping = true
+            showHighlightClipping = true
+        }
+    }
+
     var showScopeHUD = true {
         didSet {
             scopeThrottleBox?.setVisible(showScopeHUD)
@@ -1451,7 +1554,20 @@ final class DuckDevelopModel {
     }
     var isAutoToneApplied = false
     private var autoToneAppliedKeys: Set<String> = []
-    private var preAutoToneValues: [String: Float] = [:]
+    private var preAutoToneValuesByKey: [String: [String: Float]] = [:]
+
+    private var preAutoToneValues: [String: Float] {
+        get { currentAutoToneKey.flatMap { preAutoToneValuesByKey[$0] } ?? [:] }
+        set {
+            if let k = currentAutoToneKey {
+                if newValue.isEmpty {
+                    preAutoToneValuesByKey.removeValue(forKey: k)
+                } else {
+                    preAutoToneValuesByKey[k] = newValue
+                }
+            }
+        }
+    }
 
     private var currentAutoToneKey: String? {
         pairedSource?.recipeSidecarURL?.path ?? pairedSource?.activeURL?.path
@@ -2386,6 +2502,10 @@ final class DuckDevelopModel {
     }
 
     init() {
+        if let savedScope = UserDefaults.standard.object(forKey: "duckdevelop.defaultShowScopeHUD") as? Bool {
+            showScopeHUD = savedScope
+        }
+        loadRecentEntries()
         setupEngine()
         loadInitialCLIArguments()
         registerDuckSortCommandListener()
@@ -2707,6 +2827,89 @@ final class DuckDevelopModel {
         !disabledPanels.contains(id)
     }
 
+    func isPanelModified(_ id: String) -> Bool {
+        if disabledPanels.contains(id) { return true }
+        switch id {
+        case "wb":
+            if wbExplicitlyEdited { return true }
+            if pairedSource?.active == .jpeg {
+                let it = controls["incremental_temperature"]?.value ?? 0
+                let ii = controls["incremental_tint"]?.value ?? 0
+                return abs(it) > 1e-3 || abs(ii) > 1e-3
+            }
+            for cid in ["temperature", "tint"] {
+                if let cur = controls[cid]?.value, let base = asShotWBValues[cid] {
+                    let tol: Float = cid == "temperature" ? 2.0 : 0.25
+                    if abs(cur - base) > tol { return true }
+                }
+            }
+            return false
+        case "tone":
+            if isHDR { return true }
+            return Self.controlIDs(forPanel: "tone").contains { abs(controls[$0]?.value ?? 0) > 1e-3 }
+        case "presence", "calibration":
+            return Self.controlIDs(forPanel: id).contains { abs(controls[$0]?.value ?? 0) > 1e-3 }
+        case "curve":
+            guard let pts = curveState?.points else { return false }
+            if pts.count != 2 { return true }
+            return abs(pts[0].x) > 1e-3 || abs(pts[0].y) > 1e-3
+                || abs(pts[1].x - 1.0) > 1e-3 || abs(pts[1].y - 1.0) > 1e-3
+        case "refine":
+            guard let ext = extended else { return false }
+            return abs(ext.refineCurveSat - 1.0) > 1e-3
+                || ext.parametric.contains(where: { abs($0) > 1e-3 })
+        case "levels":
+            let bp = extended?.blackPoint ?? 0
+            let wp = extended?.whitePoint ?? 1
+            let mid = controls["midtone"]?.value ?? 0
+            return abs(bp) > 1e-3 || abs(wp - 1.0) > 1e-3 || abs(mid) > 1e-3
+        case "mixer":
+            guard let ext = extended else { return false }
+            if ext.monochrome || !ext.pointColors.isEmpty { return true }
+            return ext.hsl.contains {
+                abs($0.hue) > 1e-3 || abs($0.saturation) > 1e-3 || abs($0.luminance) > 1e-3
+            }
+        case "grading":
+            guard let ext = extended else { return false }
+            return ext.grading.contains {
+                abs($0.saturation) > 1e-3 || abs($0.luminance) > 1e-3
+            }
+        case "detail":
+            return (controls["sharpening_amount"]?.value ?? 0) > 1e-3
+        case "noise":
+            return (controls["luminance_noise"]?.value ?? 0) > 1e-3
+                || (controls["color_noise"]?.value ?? 0) > 1e-3
+        case "ai_denoise":
+            return isAIDenoise || jpegDenoiseEnabled
+        case "lens":
+            guard let ext = extended else { return false }
+            return ext.lens.builtin || ext.lens.profile || ext.lens.ca
+        case "distortion":
+            guard let ext = extended else { return false }
+            return abs(ext.lens.distortion - 1.0) > 1e-3 || abs(ext.lens.manualDistortion) > 1e-3
+        case "defringe":
+            guard let ext = extended else { return false }
+            return ext.lens.defringePurple > 1e-3 || ext.lens.defringeGreen > 1e-3
+        case "vignetting":
+            guard let ext = extended else { return false }
+            return abs(ext.lens.vignetting - 1.0) > 1e-3 || abs(ext.lens.lensVignette) > 1e-3
+        case "transform":
+            for cid in Self.controlIDs(forPanel: "transform") {
+                guard let c = controls[cid] else { continue }
+                let neutral: Float = (c.min > 0) ? (c.max > 10 ? 100.0 : 1.0) : 0.0
+                if abs(c.value - neutral) > 1e-3 { return true }
+            }
+            return false
+        case "lut":
+            return activeCubeLUT != nil
+        case "effects":
+            return abs(controls["vignette_amount"]?.value ?? 0) > 1e-3
+                || (controls["grain_amount"]?.value ?? 0) > 1e-3
+        default:
+            return false
+        }
+    }
+
     func setPanelEnabled(_ id: String, enabled: Bool) {
         if enabled {
             guard disabledPanels.remove(id) != nil else { return }
@@ -2733,6 +2936,7 @@ final class DuckDevelopModel {
     }
 
     func resetPanel(_ id: String) {
+        if id == "wb" { wbExplicitlyEdited = false }
         disabledPanels.remove(id)
         panelControlSnapshots.removeValue(forKey: id)
         panelExtSnapshots.removeValue(forKey: id)
@@ -2748,10 +2952,24 @@ final class DuckDevelopModel {
             }
         }
         switch id {
+        case "tone":
+            if isHDR {
+                setHDR(false)
+            }
+            clearAutoToneBadge()
         case "curve":
             if let c = try? editor.curveReset(key: key) {
                 curveState = c
             }
+        case "refine":
+            _ = try? editor.setCurveSaturation(key: key, value: 1.0, held: false)
+            for i in 0..<4 {
+                _ = try? editor.setParametric(key: key, index: UInt8(i), value: 0.0, held: false)
+            }
+            extended = try? editor.extendedState(key: key)
+        case "levels":
+            _ = try? editor.setLevels(key: key, blackPoint: 0.0, whitePoint: 1.0, held: false)
+            extended = try? editor.extendedState(key: key)
         case "mixer":
             if let ext = extended {
                 for ch in ext.hsl {
@@ -2765,6 +2983,9 @@ final class DuckDevelopModel {
                 for ch in 0..<8 {
                     _ = try? editor.setGrayMix(key: key, channel: UInt8(ch), value: 0, held: false)
                 }
+                for pc in ext.pointColors.reversed() {
+                    _ = try? editor.deletePointColor(key: key, index: pc.index)
+                }
                 extended = try? editor.extendedState(key: key)
             }
         case "grading":
@@ -2775,6 +2996,9 @@ final class DuckDevelopModel {
             extended = try? editor.extendedState(key: key)
         case "ai_denoise":
             setAIDenoise(false)
+            if jpegDenoiseEnabled {
+                toggleJPEGDenoise(false)
+            }
         case "lens":
             _ = try? editor.setLensFlag(key: key, flag: "builtin", on: false)
             _ = try? editor.setLensFlag(key: key, flag: "profile", on: false)
@@ -2786,14 +3010,23 @@ final class DuckDevelopModel {
             extended = try? editor.extendedState(key: key)
         case "defringe":
             _ = try? editor.setLensSlider(key: key, name: "defringe_purple", value: 0.0, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "defringe_purple_low", value: 0.3, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "defringe_purple_high", value: 0.7, held: false)
             _ = try? editor.setLensSlider(key: key, name: "defringe_green", value: 0.0, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "defringe_green_low", value: 0.4, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "defringe_green_high", value: 0.6, held: false)
             extended = try? editor.extendedState(key: key)
         case "vignetting":
             _ = try? editor.setLensSlider(key: key, name: "vignetting", value: 1.0, held: false)
             _ = try? editor.setLensSlider(key: key, name: "lens_vignette", value: 0.0, held: false)
             _ = try? editor.setLensSlider(key: key, name: "lens_vignette_midpoint", value: 0.5, held: false)
             extended = try? editor.extendedState(key: key)
+        case "lut":
+            if activeCubeLUT != nil || activeCubeLUTPath != nil {
+                clearCubeLUT()
+            }
         case "effects":
+            _ = try? editor.setVignetteStyle(key: key, style: 1)
             _ = try? editor.setEffectExtra(key: key, name: "vignette_roundness", value: 0.0, held: false)
             _ = try? editor.setEffectExtra(key: key, name: "vignette_highlights", value: 0.0, held: false)
             extended = try? editor.extendedState(key: key)
@@ -2805,6 +3038,13 @@ final class DuckDevelopModel {
     private func restoreExtended(forPanel id: String, from snap: ExtendedState) {
         guard let editor, let key = currentKey else { return }
         switch id {
+        case "refine":
+            _ = try? editor.setCurveSaturation(key: key, value: snap.refineCurveSat, held: false)
+            for (i, v) in snap.parametric.enumerated() {
+                _ = try? editor.setParametric(key: key, index: UInt8(i), value: v, held: false)
+            }
+        case "levels":
+            _ = try? editor.setLevels(key: key, blackPoint: snap.blackPoint, whitePoint: snap.whitePoint, held: false)
         case "mixer":
             for ch in snap.hsl {
                 _ = try? editor.setHsl(key: key, channel: ch.index, component: 0, value: ch.hue, held: false)
@@ -2829,12 +3069,17 @@ final class DuckDevelopModel {
             _ = try? editor.setLensSlider(key: key, name: "manual_distortion", value: snap.lens.manualDistortion, held: false)
         case "defringe":
             _ = try? editor.setLensSlider(key: key, name: "defringe_purple", value: snap.lens.defringePurple, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "defringe_purple_low", value: snap.defringePurpleLow, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "defringe_purple_high", value: snap.defringePurpleHigh, held: false)
             _ = try? editor.setLensSlider(key: key, name: "defringe_green", value: snap.lens.defringeGreen, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "defringe_green_low", value: snap.defringeGreenLow, held: false)
+            _ = try? editor.setEffectExtra(key: key, name: "defringe_green_high", value: snap.defringeGreenHigh, held: false)
         case "vignetting":
             _ = try? editor.setLensSlider(key: key, name: "vignetting", value: snap.lens.vignetting, held: false)
             _ = try? editor.setLensSlider(key: key, name: "lens_vignette", value: snap.lens.lensVignette, held: false)
             _ = try? editor.setLensSlider(key: key, name: "lens_vignette_midpoint", value: snap.lens.lensVignetteMidpoint, held: false)
         case "effects":
+            _ = try? editor.setVignetteStyle(key: key, style: snap.vignetteStyle)
             _ = try? editor.setEffectExtra(key: key, name: "vignette_roundness", value: snap.vignetteRoundness, held: false)
             _ = try? editor.setEffectExtra(key: key, name: "vignette_highlights", value: snap.vignetteHighlights, held: false)
         default:
@@ -2941,7 +3186,7 @@ final class DuckDevelopModel {
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         panel.allowedContentTypes = [.image, .rawImage, .folder]
-        panel.message = "Choose photos or a folder to develop"
+        panel.message = "Choose a photo, multiple photos, or a folder to develop"
         if panel.runModal() == .OK, !panel.urls.isEmpty {
             openPhotos(urls: panel.urls)
         }
@@ -3010,7 +3255,9 @@ final class DuckDevelopModel {
         }
 
         filmstrip = items
+        filmstripFilter = .all
         currentFilmstripIndex = 0
+        recordRecentOpened(inputURLs: urls, resolvedCount: items.count)
         loadFilmstripItem(at: 0)
         loadFilmstripThumbnails(around: 0)
 
@@ -3094,6 +3341,7 @@ final class DuckDevelopModel {
         showExportSheet = false
         isAutoToneApplied = false
         autoToneAppliedKeys.removeAll()
+        preAutoToneValuesByKey.removeAll()
     }
 
     func selectFilmstripIndex(_ idx: Int) {
@@ -3118,14 +3366,345 @@ final class DuckDevelopModel {
         }
     }
 
+    func filmstripItemMatchesFilter(at idx: Int) -> Bool {
+        guard filmstrip.indices.contains(idx) else { return false }
+        let item = filmstrip[idx]
+        let isCurrent = (idx == currentFilmstripIndex)
+        let r = isCurrent ? rating : item.rating
+        let f = isCurrent ? flag : item.flag
+        let edited = item.hasEditSidecar || (isCurrent && ((history?.unsaved ?? false) || hasActivePostStageFX))
+        switch filmstripFilter {
+        case .all:
+            return true
+        case .picked:
+            return f == .picked
+        case .threeStarsPlus:
+            return r >= 3
+        case .edited:
+            return edited
+        }
+    }
+
+    var filteredFilmstripIndices: [Int] {
+        if filmstripFilter == .all {
+            return Array(filmstrip.indices)
+        }
+        return filmstrip.indices.filter { filmstripItemMatchesFilter(at: $0) }
+    }
+
     func selectNextPhoto() {
         guard !filmstrip.isEmpty else { return }
-        selectFilmstripIndex(min(filmstrip.count - 1, currentFilmstripIndex + 1))
+        let visible = filteredFilmstripIndices
+        if let next = visible.first(where: { $0 > currentFilmstripIndex }) {
+            selectFilmstripIndex(next)
+        } else if filmstripFilter == .all {
+            selectFilmstripIndex(min(filmstrip.count - 1, currentFilmstripIndex + 1))
+        }
     }
 
     func selectPreviousPhoto() {
         guard !filmstrip.isEmpty else { return }
-        selectFilmstripIndex(max(0, currentFilmstripIndex - 1))
+        let visible = filteredFilmstripIndices
+        if let prev = visible.last(where: { $0 < currentFilmstripIndex }) {
+            selectFilmstripIndex(prev)
+        } else if filmstripFilter == .all {
+            selectFilmstripIndex(max(0, currentFilmstripIndex - 1))
+        }
+    }
+
+    func adjustActiveBrushSize(grow: Bool) {
+        let factor: Float = grow ? (1.0 / 0.85) : 0.85
+        if activeTab == .masks {
+            maskBrushRadius = min(0.20, max(0.008, maskBrushRadius * factor))
+        } else if activeTab == .repair {
+            if isSkinRetouchActive {
+                skinBrushRadius = min(0.18, max(0.008, skinBrushRadius * factor))
+            } else {
+                let cgFactor = CGFloat(factor)
+                repairBrushRadius = min(0.10, max(0.001, repairBrushRadius * cgFactor))
+            }
+        }
+    }
+
+    // MARK: - Recent Shoots & Copy / Paste Adjustments
+
+    private static let recentEntriesKey = "duckdevelop.recentEntries.v1"
+
+    private func loadRecentEntries() {
+        guard let data = UserDefaults.standard.data(forKey: Self.recentEntriesKey),
+              let decoded = try? JSONDecoder().decode([RecentPhotoEntry].self, from: data) else {
+            recentEntries = []
+            return
+        }
+        let fm = FileManager.default
+        recentEntries = decoded.filter { fm.fileExists(atPath: $0.path) }
+    }
+
+    private func recordRecentOpened(inputURLs: [URL], resolvedCount: Int) {
+        guard let primary = inputURLs.first else { return }
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        let targetURL: URL
+        let folderFlag: Bool
+        if inputURLs.count > 1 {
+            targetURL = primary.deletingLastPathComponent()
+            folderFlag = true
+        } else if fm.fileExists(atPath: primary.path, isDirectory: &isDir), isDir.boolValue {
+            targetURL = primary
+            folderFlag = true
+        } else {
+            targetURL = primary
+            folderFlag = false
+        }
+        let stdPath = targetURL.standardizedFileURL.path
+        let entry = RecentPhotoEntry(
+            path: stdPath,
+            displayName: targetURL.lastPathComponent,
+            isFolder: folderFlag,
+            photoCount: resolvedCount,
+            timestamp: Date()
+        )
+        var next = recentEntries.filter { $0.path != stdPath && fm.fileExists(atPath: $0.path) }
+        next.insert(entry, at: 0)
+        if next.count > 6 { next = Array(next.prefix(6)) }
+        recentEntries = next
+        if let encoded = try? JSONEncoder().encode(next) {
+            UserDefaults.standard.set(encoded, forKey: Self.recentEntriesKey)
+        }
+    }
+
+    func openRecent(_ entry: RecentPhotoEntry) {
+        let url = URL(fileURLWithPath: entry.path)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            recentEntries.removeAll { $0.path == entry.path }
+            statusBanner = "Item is no longer available on disk."
+            return
+        }
+        openPhotos(urls: [url])
+    }
+
+    func clearRecentEntries() {
+        recentEntries = []
+        UserDefaults.standard.removeObject(forKey: Self.recentEntriesKey)
+    }
+
+    private static let geometryControlIDs: Set<String> = [
+        "transform_vertical", "transform_horizontal", "transform_rotate",
+        "transform_aspect", "transform_scale", "transform_offset_x", "transform_offset_y"
+    ]
+
+    private static let geometryRecipeJSONKeys: Set<String> = [
+        "crop", "crop_left", "crop_top", "crop_right", "crop_bottom",
+        "straighten", "rotation", "orientation", "flip_h", "flip_v",
+        "flip_horizontal", "flip_vertical", "masks", "spots", "redeye", "red_eye",
+        "transform_vertical", "transform_horizontal", "transform_rotate",
+        "transform_aspect", "transform_scale", "transform_offset_x", "transform_offset_y"
+    ]
+
+    func copyAdjustments() {
+        guard let src = pairedSource, let ext = extended else { return }
+        var vals: [String: Float] = [:]
+        for (cid, ctrl) in controls where !Self.geometryControlIDs.contains(cid) {
+            vals[cid] = ctrl.value
+        }
+
+        var sanitizedRecipe: [String: Any]? = nil
+        if let editor, let key = currentKey {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("dd-copy-\(UUID().uuidString).duckdevelop")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            if (try? editor.saveEdit(key: key, path: tmp.path)) != nil,
+               let data = try? Data(contentsOf: tmp),
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               var recipe = root["recipe"] as? [String: Any] {
+                for gk in Self.geometryRecipeJSONKeys {
+                    recipe.removeValue(forKey: gk)
+                }
+                var cleanedRoot = root
+                cleanedRoot["recipe"] = recipe
+                sanitizedRecipe = cleanedRoot
+            }
+        }
+
+        copiedAdjustments = CopiedDevelopEdits(
+            sourceName: src.baseName,
+            profileName: activeProfile,
+            profileAmount: ext.profileAmount,
+            isHDR: isHDR,
+            isAIDenoise: isAIDenoise,
+            controlValues: vals,
+            curvePoints: curveState?.points ?? [CurvePoint(x: 0, y: 0), CurvePoint(x: 1, y: 1)],
+            refineCurveSat: ext.refineCurveSat,
+            parametric: ext.parametric,
+            blackPoint: ext.blackPoint,
+            whitePoint: ext.whitePoint,
+            monochrome: ext.monochrome,
+            grayMix: ext.grayMix,
+            hsl: ext.hsl,
+            grading: ext.grading,
+            gradingBlending: ext.gradingBlending,
+            gradingBalance: ext.gradingBalance,
+            lensBuiltin: ext.lens.builtin,
+            lensProfile: ext.lens.profile,
+            lensCA: ext.lens.ca,
+            lensDistortion: ext.lens.distortion,
+            lensManualDistortion: ext.lens.manualDistortion,
+            defringePurple: ext.lens.defringePurple,
+            defringePurpleLow: ext.defringePurpleLow,
+            defringePurpleHigh: ext.defringePurpleHigh,
+            defringeGreen: ext.lens.defringeGreen,
+            defringeGreenLow: ext.defringeGreenLow,
+            defringeGreenHigh: ext.defringeGreenHigh,
+            lensVignetting: ext.lens.vignetting,
+            lensManualVignette: ext.lens.lensVignette,
+            lensVignetteMidpoint: ext.lens.lensVignetteMidpoint,
+            vignetteStyle: ext.vignetteStyle,
+            vignetteRoundness: ext.vignetteRoundness,
+            vignetteHighlights: ext.vignetteHighlights,
+            lutPath: activeCubeLUTPath,
+            lutIntensity: cubeLUTIntensity,
+            jpegDenoiseEnabled: jpegDenoiseEnabled,
+            jpegDenoiseStrength: jpegDenoiseStrength,
+            sanitizedRecipeDict: sanitizedRecipe
+        )
+        statusBanner = "Copied adjustments from \(src.baseName)"
+    }
+
+    func pasteAdjustments() {
+        guard let copied = copiedAdjustments, let editor, let key = currentKey else { return }
+        disabledPanels.removeAll()
+        panelControlSnapshots.removeAll()
+        panelExtSnapshots.removeAll()
+
+        if let prof = copied.profileName, profiles.contains(where: { $0.name == prof }) {
+            _ = try? editor.setProfile(key: key, profileName: prof)
+        }
+        _ = try? editor.setEffectExtra(key: key, name: "profile_amount", value: copied.profileAmount, held: true)
+        _ = try? editor.setHdr(key: key, enabled: copied.isHDR)
+        if copied.isAIDenoise != isAIDenoise {
+            _ = try? editor.setAiDenoise(key: key, enabled: copied.isAIDenoise)
+        }
+
+        for (cid, val) in copied.controlValues where controls[cid] != nil {
+            _ = try? editor.setParameter(key: key, name: cid, value: val, held: true)
+        }
+
+        // Apply Tone Curve
+        var latestCurve = try? editor.curveReset(key: key)
+        if copied.curvePoints.count >= 2 {
+            let first = copied.curvePoints[0]
+            let last = copied.curvePoints[copied.curvePoints.count - 1]
+            latestCurve = (try? editor.curveMove(key: key, index: 0, x: first.x, y: first.y, held: true)) ?? latestCurve
+            latestCurve = (try? editor.curveMove(key: key, index: 1, x: last.x, y: last.y, held: true)) ?? latestCurve
+            for interior in copied.curvePoints.dropFirst().dropLast() {
+                if let ins = try? editor.curveInsert(key: key, x: interior.x, y: interior.y) {
+                    latestCurve = ins.curve
+                }
+            }
+        }
+
+        _ = try? editor.setCurveSaturation(key: key, value: copied.refineCurveSat, held: true)
+        for (i, pv) in copied.parametric.prefix(4).enumerated() {
+            _ = try? editor.setParametric(key: key, index: UInt8(i), value: pv, held: true)
+        }
+        _ = try? editor.setLevels(key: key, blackPoint: copied.blackPoint, whitePoint: copied.whitePoint, held: true)
+
+        _ = try? editor.setMonochrome(key: key, on: copied.monochrome)
+        for (i, gv) in copied.grayMix.prefix(8).enumerated() {
+            _ = try? editor.setGrayMix(key: key, channel: UInt8(i), value: gv, held: true)
+        }
+        for ch in copied.hsl {
+            _ = try? editor.setHsl(key: key, channel: ch.index, component: 0, value: ch.hue, held: true)
+            _ = try? editor.setHsl(key: key, channel: ch.index, component: 1, value: ch.saturation, held: true)
+            _ = try? editor.setHsl(key: key, channel: ch.index, component: 2, value: ch.luminance, held: true)
+        }
+        for w in copied.grading {
+            _ = try? editor.setGradingWheel(key: key, region: w.index, hue: w.hue, saturation: w.saturation, luminance: w.luminance, held: true)
+        }
+        _ = try? editor.setGradingBlendBalance(key: key, blending: copied.gradingBlending, balance: copied.gradingBalance, held: true)
+
+        _ = try? editor.setLensFlag(key: key, flag: "builtin", on: copied.lensBuiltin)
+        _ = try? editor.setLensFlag(key: key, flag: "profile", on: copied.lensProfile)
+        _ = try? editor.setLensFlag(key: key, flag: "ca", on: copied.lensCA)
+        _ = try? editor.setLensSlider(key: key, name: "distortion", value: copied.lensDistortion, held: true)
+        _ = try? editor.setLensSlider(key: key, name: "manual_distortion", value: copied.lensManualDistortion, held: true)
+        _ = try? editor.setLensSlider(key: key, name: "defringe_purple", value: copied.defringePurple, held: true)
+        _ = try? editor.setEffectExtra(key: key, name: "defringe_purple_low", value: copied.defringePurpleLow, held: true)
+        _ = try? editor.setEffectExtra(key: key, name: "defringe_purple_high", value: copied.defringePurpleHigh, held: true)
+        _ = try? editor.setLensSlider(key: key, name: "defringe_green", value: copied.defringeGreen, held: true)
+        _ = try? editor.setEffectExtra(key: key, name: "defringe_green_low", value: copied.defringeGreenLow, held: true)
+        _ = try? editor.setEffectExtra(key: key, name: "defringe_green_high", value: copied.defringeGreenHigh, held: true)
+        _ = try? editor.setLensSlider(key: key, name: "vignetting", value: copied.lensVignetting, held: true)
+        _ = try? editor.setLensSlider(key: key, name: "lens_vignette", value: copied.lensManualVignette, held: true)
+        _ = try? editor.setLensSlider(key: key, name: "lens_vignette_midpoint", value: copied.lensVignetteMidpoint, held: true)
+        _ = try? editor.setVignetteStyle(key: key, style: copied.vignetteStyle)
+        _ = try? editor.setEffectExtra(key: key, name: "vignette_roundness", value: copied.vignetteRoundness, held: true)
+
+        // Commit final parameter with `held: false` so engine triggers full render + undo history snapshot
+        if let st = try? editor.setEffectExtra(key: key, name: "vignette_highlights", value: copied.vignetteHighlights, held: false) {
+            extended = st
+        }
+        apply(state: editor.state())
+        if let latestCurve {
+            curveState = latestCurve
+        }
+        wbExplicitlyEdited = true
+
+        // Apply Post-Stage FX (.cube LUT + JPEG Denoise)
+        if let lutPath = copied.lutPath, let parsed = try? CubeLUTParser.parse(url: URL(fileURLWithPath: lutPath)) {
+            activeCubeLUT = parsed
+            activeCubeLUTPath = lutPath
+            cubeLUTIntensity = copied.lutIntensity
+        } else if copied.lutPath == nil {
+            activeCubeLUT = nil
+            activeCubeLUTPath = nil
+            cubeLUTIntensity = 1.0
+        }
+        jpegDenoiseEnabled = copied.jpegDenoiseEnabled
+        jpegDenoiseStrength = copied.jpegDenoiseStrength
+        recompositePreviewFX()
+
+        refreshHistoryAndState(label: "Paste Adjustments")
+        saveRecipe(silent: true)
+        statusBanner = "Pasted adjustments from \(copied.sourceName)"
+    }
+
+    func pasteAdjustments(toFilmstripIndex idx: Int) {
+        guard filmstrip.indices.contains(idx), let copied = copiedAdjustments else { return }
+        if idx == currentFilmstripIndex {
+            pasteAdjustments()
+            return
+        }
+        let targetSource = filmstrip[idx].source
+        if let sidecarURL = targetSource.recipeSidecarURL,
+           let templateRoot = copied.sanitizedRecipeDict,
+           let copiedRecipe = templateRoot["recipe"] as? [String: Any] {
+            var destRoot: [String: Any]
+            if let existingData = try? Data(contentsOf: sidecarURL),
+               let existingObj = try? JSONSerialization.jsonObject(with: existingData) as? [String: Any],
+               var existingRecipe = existingObj["recipe"] as? [String: Any] {
+                for (k, v) in copiedRecipe {
+                    existingRecipe[k] = v
+                }
+                destRoot = existingObj
+                destRoot["recipe"] = existingRecipe
+            } else {
+                destRoot = templateRoot
+            }
+            if let outData = try? JSONSerialization.data(withJSONObject: destRoot, options: [.prettyPrinted, .sortedKeys]) {
+                try? outData.write(to: sidecarURL, options: .atomic)
+                notifyDuckSortEdited(sidecarURL: sidecarURL, removed: false)
+            }
+        }
+        if let primaryURL = targetSource.activeURL ?? targetSource.rawURL ?? targetSource.jpegURL {
+            var fx = DevelopFXSidecar.load(for: primaryURL) ?? DevelopFXSidecar()
+            fx.lutPath = copied.lutPath
+            fx.lutIntensity = copied.lutIntensity
+            fx.jpegDenoiseEnabled = copied.jpegDenoiseEnabled
+            fx.jpegDenoiseStrength = copied.jpegDenoiseStrength
+            try? fx.save(for: primaryURL)
+        }
+        filmstrip[idx].hasEditSidecar = true
+        statusBanner = "Pasted adjustments to \(targetSource.baseName)"
     }
 
     private func loadFilmstripItem(at idx: Int) {
@@ -3260,6 +3839,9 @@ final class DuckDevelopModel {
         maskOverlayBuffer = nil
         cachedMaskProxy = nil
         maskOverlayTask?.cancel()
+        exifSummaryLine = ""
+        wbExplicitlyEdited = false
+        asShotWBValues = [:]
         isLoading = true
         statusBanner = nil
         let key = editor.ask()
@@ -3267,8 +3849,16 @@ final class DuckDevelopModel {
         shownRevision = 0
         let sidecar = pairedSource?.recipeSidecarURL
         let recipePath = sidecar.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0.path : nil }
+        let hadSavedWB: Bool = {
+            guard let rp = recipePath,
+                  let data = try? Data(contentsOf: URL(fileURLWithPath: rp)),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rec = root["recipe"] as? [String: Any] else { return false }
+            return !(rec["white_balance"] is NSNull) && rec["white_balance"] != nil
+        }()
 
         Task.detached(priority: .userInitiated) {
+            let exifLine = Self.extractHeaderEXIFSummary(from: activeURL)
             do {
                 let opened: Opened
                 var proxyNotice: String? = nil
@@ -3292,6 +3882,16 @@ final class DuckDevelopModel {
                     guard let self, self.currentKey == key else { return }
                     self.apply(state: opened.state)
                     self.extended = ext
+                    var baselineWB: [String: Float] = [:]
+                    if let t = self.controls["temperature"]?.value { baselineWB["temperature"] = t }
+                    if let ti = self.controls["tint"]?.value { baselineWB["tint"] = ti }
+                    self.asShotWBValues = baselineWB
+                    self.wbExplicitlyEdited = hadSavedWB
+                    if !exifLine.isEmpty {
+                        self.exifSummaryLine = exifLine
+                    } else if let cam = self.photoInfo?.camera.trimmingCharacters(in: .whitespacesAndNewlines), !cam.isEmpty {
+                        self.exifSummaryLine = cam
+                    }
                     self.revalidateMaskSelection()
                     if let notice {
                         self.statusBanner = notice
@@ -3324,6 +3924,49 @@ final class DuckDevelopModel {
                 }
             }
         }
+    }
+
+    private nonisolated static func extractHeaderEXIFSummary(from url: URL) -> String {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
+            return ""
+        }
+        let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        var parts: [String] = []
+
+        if let model = (tiff?[kCGImagePropertyTIFFModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !model.isEmpty {
+            parts.append(model)
+        }
+        if let focal = (exif?[kCGImagePropertyExifFocalLenIn35mmFilm] as? Double)
+            ?? (exif?[kCGImagePropertyExifFocalLength] as? Double),
+           focal > 0 {
+            let formatted = focal.truncatingRemainder(dividingBy: 1) == 0
+                ? String(format: "%.0fmm", focal)
+                : String(format: "%.1fmm", focal)
+            parts.append(formatted)
+        }
+        if let fnum = exif?[kCGImagePropertyExifFNumber] as? Double, fnum > 0 {
+            let formatted = (fnum * 10).truncatingRemainder(dividingBy: 10) == 0
+                ? String(format: "f/%.0f", fnum)
+                : String(format: "f/%.1f", fnum)
+            parts.append(formatted)
+        }
+        if let expTime = exif?[kCGImagePropertyExifExposureTime] as? Double, expTime > 0 {
+            if expTime >= 1.0 {
+                parts.append(String(format: "%.1fs", expTime))
+            } else {
+                let denom = Int((1.0 / expTime).rounded())
+                parts.append("1/\(max(1, denom))s")
+            }
+        }
+        if let isos = exif?[kCGImagePropertyExifISOSpeedRatings] as? [Int], let iso = isos.first, iso > 0 {
+            parts.append("ISO \(iso)")
+        } else if let isoNum = (exif?[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber])?.first?.intValue, isoNum > 0 {
+            parts.append("ISO \(isoNum)")
+        }
+        return parts.joined(separator: " • ")
     }
 
     /// Generates (and caches in tmp) a high-resolution subsampled proxy for >150 MP raster photos
@@ -3664,6 +4307,7 @@ final class DuckDevelopModel {
     func applyAutoWB() {
         guard let editor, let key = currentKey else { return }
         if let st = try? editor.autoWhiteBalance(key: key) {
+            wbExplicitlyEdited = true
             apply(state: st)
             recordHistory("Auto White Balance")
         }
@@ -3673,6 +4317,13 @@ final class DuckDevelopModel {
         guard let editor, let key = currentKey else { return }
         if let st = try? editor.applyWbPreset(key: key, preset: name) {
             apply(state: st)
+            if name == "As Shot" {
+                wbExplicitlyEdited = false
+                if let t = controls["temperature"]?.value { asShotWBValues["temperature"] = t }
+                if let ti = controls["tint"]?.value { asShotWBValues["tint"] = ti }
+            } else {
+                wbExplicitlyEdited = true
+            }
             recordHistory("WB: \(name)")
         }
     }
@@ -3780,7 +4431,10 @@ final class DuckDevelopModel {
         saveFXSidecar()
         recompositePreviewFX()
         if let st = try? editor.resetAll(key: key) {
+            wbExplicitlyEdited = false
             apply(state: st)
+            if let t = controls["temperature"]?.value { asShotWBValues["temperature"] = t }
+            if let ti = controls["tint"]?.value { asShotWBValues["tint"] = ti }
             refreshExtended()
             isAutoToneApplied = false
             if let k = currentAutoToneKey { autoToneAppliedKeys.remove(k) }
@@ -3877,9 +4531,15 @@ final class DuckDevelopModel {
         isColorRangePickerActive = false
         isSpacePanning = false
         if oldTab == .crop, let box = draftCrop, let editor, let key = currentKey {
+            let start = preCropSnapshot
             draftCrop = nil
             preCropSnapshot = nil
-            if let ext = try? editor.setCrop(key: key, left: box.l, top: box.t, right: box.r, bottom: box.b, held: false) {
+            let cropChanged = start.map {
+                abs(box.l - $0.l) > 1e-4 || abs(box.t - $0.t) > 1e-4
+                || abs(box.r - $0.r) > 1e-4 || abs(box.b - $0.b) > 1e-4
+            } ?? true
+            if cropChanged,
+               let ext = try? editor.setCrop(key: key, left: box.l, top: box.t, right: box.r, bottom: box.b, held: false) {
                 extended = ext
                 recordHistory("Crop")
             }
@@ -5939,9 +6599,16 @@ final class DuckDevelopModel {
             pendingResetSidecarDeletion = false
         }
         // Any real edit after Auto Tone clears the Auto Tone active state (keeping the user's edits)
-        let isNonEditHistory = title == "Auto Tone"
+        let isMetadataOnly: Bool = {
+            if case .metadata = domain { return true }
+            return false
+        }()
+        let isNonEditHistory = isMetadataOnly
+            || title == "Auto Tone"
             || title == "Auto Tone Off"
-            || title == "Opened"
+            || title == "Crop"
+            || title.hasPrefix("Opened ")
+            || title.hasPrefix("Switched to ")
             || title.hasPrefix("Rated ")
             || title == "Cleared Star Rating"
             || title.hasPrefix("Flag: ")

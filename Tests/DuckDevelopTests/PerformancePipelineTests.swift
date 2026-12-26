@@ -415,6 +415,143 @@ struct PerformancePipelineTests {
         #expect(bw[leftIdx] == 0 && bw[rightIdx] == 255)
     }
 
+    @Test("MetalPreviewView clippingMode fragment shader highlights crushed shadows in blue and blown highlights in red")
+    func metalClippingWarningShaderRendersShadowAndHighlightWarnings() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else {
+            return
+        }
+
+        let shaderSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        struct CanvasUniforms {
+            float4 imageRect;
+            float4 regionRect;
+            float2 viewportSize;
+            float  hasRegion;
+            float  maskStyle;
+            float  clippingMode;
+            float  _pad0;
+        };
+
+        struct VSOut {
+            float4 pos [[position]];
+            float2 uv;
+        };
+
+        vertex VSOut duck_vs(uint vid [[vertex_id]]) {
+            float2 positions[4] = { float2(-1, -1), float2(1, -1), float2(-1, 1), float2(1, 1) };
+            float2 uvs[4] = { float2(0, 1), float2(1, 1), float2(0, 0), float2(1, 0) };
+            VSOut out;
+            out.pos = float4(positions[vid], 0.0, 1.0);
+            out.uv = uvs[vid];
+            return out;
+        }
+
+        fragment float4 duck_fs(VSOut in [[stage_in]],
+                                constant CanvasUniforms &u [[buffer(0)]],
+                                texture2d<float> baseTex [[texture(0)]],
+                                sampler samp [[sampler(0)]]) {
+            float2 pt = in.uv * u.viewportSize;
+            float2 photoUV = (pt - u.imageRect.xy) / max(u.imageRect.zw, float2(1.0));
+            float4 baseColor = baseTex.sample(samp, photoUV);
+            if (u.clippingMode > 0.5 && u.maskStyle < 0.5) {
+                float peak = max(baseColor.r, max(baseColor.g, baseColor.b));
+                float trough = min(baseColor.r, min(baseColor.g, baseColor.b));
+                bool showShadows = (u.clippingMode > 0.5 && u.clippingMode < 1.5) || (u.clippingMode > 2.5);
+                bool showHighlights = (u.clippingMode > 1.5);
+                if (showHighlights && peak >= (253.0 / 255.0)) {
+                    baseColor = float4(1.0, 0.12, 0.14, 1.0);
+                } else if (showShadows && peak <= (2.0 / 255.0) && trough <= (1.0 / 255.0)) {
+                    baseColor = float4(0.08, 0.52, 1.0, 1.0);
+                }
+            }
+            return baseColor;
+        }
+        """
+
+        let lib = try device.makeLibrary(source: shaderSource, options: nil)
+        let vs = try #require(lib.makeFunction(name: "duck_vs"))
+        let fs = try #require(lib.makeFunction(name: "duck_fs"))
+        let pipeDesc = MTLRenderPipelineDescriptor()
+        pipeDesc.vertexFunction = vs
+        pipeDesc.fragmentFunction = fs
+        pipeDesc.colorAttachments[0].pixelFormat = .rgba8Unorm
+        let pipeline = try device.makeRenderPipelineState(descriptor: pipeDesc)
+
+        let sampDesc = MTLSamplerDescriptor()
+        sampDesc.minFilter = .nearest
+        sampDesc.magFilter = .nearest
+        let sampler = try #require(device.makeSamplerState(descriptor: sampDesc))
+
+        // 3x1 texture: x=0 pure black (0,0,0), x=1 mid gray (128,128,128), x=2 blown white (255,255,255)
+        let texDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 3, height: 1, mipmapped: false)
+        texDesc.usage = [.shaderRead]
+        let baseTex = try #require(device.makeTexture(descriptor: texDesc))
+        let pixels: [UInt8] = [
+            0, 0, 0, 255,
+            128, 128, 128, 255,
+            255, 255, 255, 255,
+        ]
+        baseTex.replace(region: MTLRegionMake2D(0, 0, 3, 1), mipmapLevel: 0, withBytes: pixels, bytesPerRow: 12)
+
+        let outDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 3, height: 1, mipmapped: false)
+        outDesc.usage = [.renderTarget, .shaderRead]
+        outDesc.storageMode = .shared
+        let outTex = try #require(device.makeTexture(descriptor: outDesc))
+
+        struct ClipUniforms {
+            var imageRect: SIMD4<Float>
+            var regionRect: SIMD4<Float>
+            var viewportSize: SIMD2<Float>
+            var hasRegion: Float
+            var maskStyle: Float
+            var clippingMode: Float
+            var _pad0: Float
+        }
+
+        func render(mode: Float) throws -> [UInt8] {
+            let rpd = MTLRenderPassDescriptor()
+            rpd.colorAttachments[0].texture = outTex
+            rpd.colorAttachments[0].loadAction = .clear
+            rpd.colorAttachments[0].storeAction = .store
+            let cmd = try #require(queue.makeCommandBuffer())
+            let enc = try #require(cmd.makeRenderCommandEncoder(descriptor: rpd))
+            var u = ClipUniforms(
+                imageRect: SIMD4<Float>(0, 0, 3, 1),
+                regionRect: .zero,
+                viewportSize: SIMD2<Float>(3, 1),
+                hasRegion: 0,
+                maskStyle: 0,
+                clippingMode: mode,
+                _pad0: 0
+            )
+            enc.setRenderPipelineState(pipeline)
+            enc.setFragmentBytes(&u, length: MemoryLayout<ClipUniforms>.stride, index: 0)
+            enc.setFragmentTexture(baseTex, index: 0)
+            enc.setFragmentSamplerState(sampler, index: 0)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            enc.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            var readback = [UInt8](repeating: 0, count: 12)
+            outTex.getBytes(&readback, bytesPerRow: 12, from: MTLRegionMake2D(0, 0, 3, 1), mipmapLevel: 0)
+            return readback
+        }
+
+        // Mode 3 (both): x=0 becomes blue (B > 220, R < 50), x=1 stays gray (128), x=2 becomes red (R > 220, B < 60)
+        let both = try render(mode: 3.0)
+        #expect(both[2] > 220 && both[0] < 50, "Shadow clip pixel should render electric blue")
+        #expect(both[4] == 128 && both[5] == 128 && both[6] == 128, "Midtone pixel must stay untouched")
+        #expect(both[8] > 220 && both[10] < 60, "Highlight clip pixel should render signal red")
+
+        // Mode 0 (off): all pixels match input
+        let off = try render(mode: 0.0)
+        #expect(off[0] == 0 && off[4] == 128 && off[8] == 255)
+    }
+
     private final class NoOpSink: FrameSink, @unchecked Sendable {
         func frame(frame _: Frame) {}
         func failed(revision _: UInt64, message _: String) {}

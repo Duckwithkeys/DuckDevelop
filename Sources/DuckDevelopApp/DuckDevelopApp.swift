@@ -21,7 +21,7 @@ struct DuckDevelopApp: App {
     var body: some Scene {
         WindowGroup {
             DuckDevelopView(model: model)
-                .frame(minWidth: 1120, minHeight: 700)
+                .frame(minWidth: 1260, minHeight: 740)
                 .preferredColorScheme(.dark)
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)
@@ -78,6 +78,20 @@ struct DuckDevelopApp: App {
                     .keyboardShortcut("z", modifiers: [.command, .shift])
                     .disabled(model.pairedSource == nil)
             }
+            CommandGroup(after: .pasteboard) {
+                Divider()
+                Button("Copy Adjustments") {
+                    model.copyAdjustments()
+                }
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .disabled(model.pairedSource == nil)
+
+                Button("Paste Adjustments") {
+                    model.pasteAdjustments()
+                }
+                .keyboardShortcut("v", modifiers: [.command, .shift])
+                .disabled(model.pairedSource == nil || !model.hasCopiedAdjustments)
+            }
             CommandGroup(after: .toolbar) {
                 Button("Zoom In") {
                     model.zoomScale = min(16.0, model.zoomScale * 1.35)
@@ -108,16 +122,43 @@ struct DuckDevelopApp: App {
                 .keyboardShortcut("i", modifiers: [.command, .option])
                 .disabled(model.pairedSource == nil)
 
+                Button(model.showFilmstrip ? "Hide Filmstrip" : "Show Filmstrip") {
+                    model.showFilmstrip.toggle()
+                }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+                .disabled(model.filmstrip.count <= 1)
+
                 Button("Cycle Before / After") {
                     model.cycleBeforeAfter()
                 }
+                .disabled(model.pairedSource == nil)
+
+                Button(
+                    (model.showShadowClipping || model.showHighlightClipping)
+                        ? "Hide Clipping Warnings"
+                        : "Show Clipping Warnings"
+                ) {
+                    model.toggleClippingWarnings()
+                }
+                .keyboardShortcut("j", modifiers: [.command, .option])
                 .disabled(model.pairedSource == nil)
 
                 Toggle("Show Scope HUD", isOn: Binding(
                     get: { model.showScopeHUD },
                     set: { model.showScopeHUD = $0 }
                 ))
+                .disabled(model.pairedSource == nil)
+
+                Divider()
+
+                ForEach(Array(DevelopInspectorTab.allCases.enumerated()), id: \.element.id) { idx, tab in
+                    Button("\(tab.rawValue) Tab") {
+                        model.showInspector = true
+                        model.activeTab = tab
+                    }
+                    .keyboardShortcut(KeyEquivalent(Character("\(idx + 1)")), modifiers: .command)
                     .disabled(model.pairedSource == nil)
+                }
             }
             CommandMenu("Photo") {
                 Button("Previous Photo") {

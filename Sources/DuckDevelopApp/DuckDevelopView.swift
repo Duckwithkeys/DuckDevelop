@@ -13,11 +13,14 @@
 import DuckDevelopBinding
 import DuckDevelopCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct DuckDevelopView: View {
     @Bindable var model: DuckDevelopModel
 
     @State private var panStartOffset: CGSize?
+    @State private var isActivelyPanning = false
+    @State private var isDropTargeted = false
     @State private var scrollMonitor: Any?
     @State private var keyMonitor: Any?
     @State private var keyUpMonitor: Any?
@@ -26,98 +29,171 @@ struct DuckDevelopView: View {
     @State private var hostWindowBox = WeakWindowBox()
     @State private var hoveredStar: Int? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var panelAnimation: Animation? {
         reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.88)
     }
 
     var body: some View {
-        // Main Content: Photo Canvas + Optional Right Inspector Sidebar
-        // underneath macOS 27's unified Liquid Glass toolbar with one seamless solid top bar color all the way across.
-        HStack(spacing: 0) {
-            ZStack {
-                DuckTheme.canvasBackground
+        ZStack {
+            // Single continuous color-neutral darkroom surface from traffic lights to bottom edge (zero top-bar seam!)
+            DuckTheme.canvasBackground
+                .ignoresSafeArea()
 
-                photoCanvas
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-                    .contextMenu {
-                        if let url = model.pairedSource?.activeURL {
-                            Button {
-                                model.revealInDuckSort(url: url)
-                            } label: {
-                                Label("Reveal in DuckSort", systemImage: "square.grid.2x2")
+            HStack(spacing: 0) {
+                GeometryReader { canvasGeo in
+                    ZStack {
+                        photoCanvas
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .clipped()
+                            .contextMenu {
+                                if let url = model.pairedSource?.activeURL {
+                                    Button {
+                                        model.copyAdjustments()
+                                    } label: {
+                                        Label("Copy Adjustments", systemImage: "doc.on.doc")
+                                    }
+                                    Button {
+                                        model.pasteAdjustments()
+                                    } label: {
+                                        Label("Paste Adjustments", systemImage: "doc.on.clipboard")
+                                    }
+                                    .disabled(!model.hasCopiedAdjustments)
+                                    Divider()
+                                    Button {
+                                        model.revealInDuckSort(url: url)
+                                    } label: {
+                                        Label("Reveal in DuckSort", systemImage: "square.grid.2x2")
+                                    }
+                                    Button {
+                                        model.revealInFinder(url: url)
+                                    } label: {
+                                        Label("Reveal in Finder", systemImage: "folder")
+                                    }
+                                }
                             }
-                            Button {
-                                model.revealInFinder(url: url)
-                            } label: {
-                                Label("Reveal in Finder", systemImage: "folder")
+
+                        // Floating Liquid Glass Filmstrip (restored 58×58 RAW/JPEG tile bar centered inside canvas pane)
+                        if model.filmstrip.count > 1 {
+                            VStack {
+                                Spacer()
+                                if model.showFilmstrip {
+                                    filmstripBar
+                                        .padding(.horizontal, 14)
+                                        .padding(.bottom, 12)
+                                } else {
+                                    Button {
+                                        withAnimation(panelAnimation) {
+                                            model.showFilmstrip = true
+                                        }
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "photo.stack")
+                                                .font(.system(size: 11, weight: .semibold))
+                                            Text("\(model.currentFilmstripIndex + 1) / \(model.filmstrip.count)")
+                                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                            Image(systemName: "chevron.up")
+                                                .font(.system(size: 9.5, weight: .bold))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .duckGlassCapsule(interactive: true)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Show Filmstrip (F)")
+                                    .accessibilityLabel("Show Filmstrip")
+                                    .padding(.bottom, 10)
+                                }
+                            }
+                        }
+
+                        // Transient Status Toast
+                        if let msg = model.statusBanner {
+                            VStack {
+                                HStack(spacing: 8) {
+                                    Text(msg)
+                                        .font(.callout.weight(.medium))
+                                        .lineLimit(2)
+                                    Button {
+                                        model.statusBanner = nil
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 22, height: 22)
+                                            .contentShape(Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Dismiss status message")
+                                }
+                                .padding(.leading, 14)
+                                .padding(.trailing, 6)
+                                .padding(.vertical, 4)
+                                .duckGlassCapsule()
+                                .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+                                .padding(.top, 12)
+                                Spacer()
                             }
                         }
                     }
-
-                // Floating Liquid Glass Filmstrip (centered inside canvas pane)
-                if model.filmstrip.count > 1 {
-                    VStack {
-                        Spacer()
-                        filmstripBar
-                            .padding(.horizontal, 14)
-                            .padding(.bottom, 12)
-                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // Transient Status Toast
-                if let msg = model.statusBanner {
-                    VStack {
-                        HStack(spacing: 8) {
-                            Text(msg)
-                                .font(.callout.weight(.medium))
-                                .lineLimit(2)
-                            Button {
-                                model.statusBanner = nil
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 22, height: 22)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Dismiss status message")
-                        }
-                        .padding(.leading, 14)
-                        .padding(.trailing, 6)
-                        .padding(.vertical, 4)
-                        .duckGlassCapsule()
-                        .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
-                        .padding(.top, 14)
-                        Spacer()
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if model.showInspector && model.pairedSource != nil {
-                HStack(spacing: 0) {
-                    Rectangle()
-                        .fill(Color(nsColor: .separatorColor))
-                        .frame(width: 1)
-
+                if model.showInspector && model.pairedSource != nil {
                     inspectorPanel
-                        .frame(width: 340)
+                        .frame(width: 336)
                         .frame(maxHeight: .infinity)
+                        .padding(.trailing, 10)
+                        .padding(.bottom, 10)
+                        .padding(.top, 4)
                 }
             }
         }
+        .background(
+            DarkroomWindowConfigurator { win in
+                hostWindowBox.window = win
+            }
+        )
+        .onChange(of: model.activeTab) { oldTab, newTab in
+            model.handleTabTransition(from: oldTab, to: newTab)
+        }
         .transaction { $0.animation = nil }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .frame(minWidth: 1120, minHeight: 700)
+        .frame(minWidth: 1260, minHeight: 740)
         .navigationTitle("")
         .toolbar {
             nativeLiquidGlassToolbar
         }
-        .toolbarBackground(Color(nsColor: .windowBackgroundColor), for: .windowToolbar)
-        .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
+        .toolbarBackground(
+            reduceTransparency ? Visibility.visible : Visibility.hidden,
+            for: .windowToolbar
+        )
+        .overlay {
+            if isDropTargeted {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [10, 6]))
+                        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .padding(10)
+                    HStack(spacing: 10) {
+                        Image(systemName: "photo.badge.plus")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                        Text("Drop RAWs, JPEGs, or Folder to Develop")
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
+                    .duckGlassCapsule()
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDroppedFileProviders(providers)
+        }
         .onExitCommand {
             _ = cancelActiveOverlayOrTool()
         }
@@ -147,7 +223,7 @@ struct DuckDevelopView: View {
                     guard model.pairedSource != nil else { return event }
                     guard let win = event.window, isWorkspaceEventWindow(win) else { return event }
                     // Ignore pinch gestures over the right inspector sidebar
-                    let inspectorWidth: CGFloat = model.showInspector ? 341 : 0
+                    let inspectorWidth: CGFloat = model.showInspector ? 348 : 0
                     if event.locationInWindow.x >= win.contentLayoutRect.width - inspectorWidth {
                         return event
                     }
@@ -162,12 +238,12 @@ struct DuckDevelopView: View {
                 guard model.pairedSource != nil else { return event }
                 guard let win = event.window, isWorkspaceEventWindow(win) else { return event }
                 // Let the right inspector panel scroll normally!
-                let inspectorWidth: CGFloat = model.showInspector ? 341 : 0
+                let inspectorWidth: CGFloat = model.showInspector ? 348 : 0
                 if event.locationInWindow.x >= win.contentLayoutRect.width - inspectorWidth {
                     return event
                 }
                 // Let the bottom filmstrip scroll normally when open
-                if model.filmstrip.count > 1 && event.locationInWindow.y <= 96 {
+                if model.filmstrip.count > 1 && model.showFilmstrip && event.locationInWindow.y <= 96 {
                     return event
                 }
                 // Normal mouse wheel (non-precise deltas) zooms smoothly around the cursor
@@ -214,11 +290,8 @@ struct DuckDevelopView: View {
                             return nil
                         }
                         return event
-                    case 49: // Space — hold to pan on Masks tab when zoomed in
-                        if model.pairedSource != nil
-                            && model.showInspector
-                            && model.activeTab == .masks
-                            && model.zoomScale > 1.01 {
+                    case 49: // Space — universal hold-to-pan across ALL tabs when zoomed in
+                        if model.pairedSource != nil && model.zoomScale > 1.01 {
                             if !model.isSpacePanning {
                                 model.isSpacePanning = true
                             }
@@ -231,15 +304,29 @@ struct DuckDevelopView: View {
                             return nil
                         }
                         return event
-                    case 33: // [ — Shrink Mask Brush Radius
-                        if model.pairedSource != nil && model.activeTab == .masks {
-                            model.maskBrushRadius = max(0.008, model.maskBrushRadius * 0.85)
+                    case 33: // [ — Shrink Active Brush Radius (Masks, Cleanup, Clone, Skin Smooth)
+                        if model.pairedSource != nil && (model.activeTab == .masks || model.activeTab == .repair) {
+                            model.adjustActiveBrushSize(grow: false)
                             return nil
                         }
                         return event
-                    case 30: // ] — Grow Mask Brush Radius
-                        if model.pairedSource != nil && model.activeTab == .masks {
-                            model.maskBrushRadius = min(0.2, model.maskBrushRadius / 0.85)
+                    case 30: // ] — Grow Active Brush Radius (Masks, Cleanup, Clone, Skin Smooth)
+                        if model.pairedSource != nil && (model.activeTab == .masks || model.activeTab == .repair) {
+                            model.adjustActiveBrushSize(grow: true)
+                            return nil
+                        }
+                        return event
+                    case 38: // J — Toggle Shadow & Highlight Clipping Warnings
+                        if model.pairedSource != nil {
+                            model.toggleClippingWarnings()
+                            return nil
+                        }
+                        return event
+                    case 3: // F — Show / Hide Filmstrip
+                        if model.filmstrip.count > 1 {
+                            withAnimation(panelAnimation) {
+                                model.showFilmstrip.toggle()
+                            }
                             return nil
                         }
                         return event
@@ -385,11 +472,11 @@ struct DuckDevelopView: View {
         return false
     }
 
-    // MARK: - Native macOS 26/27 Liquid Glass Toolbar (Exact DuckSort Architecture)
+    // MARK: - Calm 3-Zone macOS 27 Unified Toolbar (Inspector Tabs Now Live On The Inspector Itself!)
 
     @ToolbarContentBuilder
     private var nativeLiquidGlassToolbar: some ToolbarContent {
-        // Leading Group: Open, DuckSort, Done, Before/After
+        // Zone 1 (Leading): Open, DuckSort, Done
         ToolbarItemGroup(placement: .navigation) {
             Button { model.openPhotoPanel() } label: {
                 Label("Open Photos or Folder", systemImage: "folder.badge.plus")
@@ -406,27 +493,11 @@ struct DuckDevelopView: View {
                     Label("Done", systemImage: "checkmark.circle")
                 }
                 .help("Save edits, close all photos, and return to start")
-
-                Menu {
-                    Button("Toggle Before / After (\\)") { model.cycleBeforeAfter() }
-                    Divider()
-                    Button("Copy After → Before") { model.beforeAfterTransfer(mode: 1) }
-                    Button("Copy Before → After") { model.beforeAfterTransfer(mode: 0) }
-                    Button("Swap Before & After") { model.beforeAfterTransfer(mode: 2) }
-                    Divider()
-                    Button("Reset Before to Original") { model.resetBeforeToOriginal() }
-                } label: {
-                    Label("Before / After", systemImage: model.beforeAfterMode == .split ? "square.split.2x1.fill" : "square.split.2x1")
-                        .foregroundStyle(model.beforeAfterMode != .off ? Color.accentColor : .primary)
-                } primaryAction: {
-                    model.cycleBeforeAfter()
-                }
-                .help("Before / After (\\) — \(model.beforeAfterMode.rawValue)")
             }
         }
 
         if let src = model.pairedSource {
-            // Filename + Dimensions (balanced padding so text sits comfortably inside the Liquid Glass capsule)
+            // Filename + Dimensions in its own balanced Liquid Glass pill
             ToolbarItem(placement: .navigation) {
                 VStack(alignment: .leading, spacing: 0) {
                     Text(src.baseName)
@@ -435,7 +506,7 @@ struct DuckDevelopView: View {
                         .fixedSize()
                     if let info = model.photoInfo, info.width > 0, info.height > 0 {
                         Text("\(info.width) × \(info.height)")
-                            .font(.system(size: 9, design: .monospaced))
+                            .font(.system(size: 9.5, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .fixedSize()
                     }
@@ -443,7 +514,7 @@ struct DuckDevelopView: View {
                 .padding(.horizontal, 12)
             }
 
-            // Real native draggable Liquid Glass RAW | JPEG Picker (exact DuckSort pattern)
+            // Dedicated native draggable Liquid Glass RAW | JPEG Picker pill (exact DuckSort pattern)
             ToolbarItem(placement: .navigation) {
                 Group {
                     if src.hasBoth {
@@ -467,70 +538,6 @@ struct DuckDevelopView: View {
                 }
             }
 
-            // Zoom Slider in native Liquid Glass pill
-            ToolbarItem(placement: .navigation) {
-                HStack(spacing: 4) {
-                    Image(systemName: "minus")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                    NonMovableZoomSlider(
-                        value: Binding(
-                            get: { log2(Double(model.zoomScale)) },
-                            set: { nextLog in
-                                let oldZoom = max(0.01, model.zoomScale)
-                                let next = CGFloat(pow(2.0, nextLog))
-                                let ratio = next / oldZoom
-                                let scaledPan = CGSize(
-                                    width: model.panOffset.width * ratio,
-                                    height: model.panOffset.height * ratio
-                                )
-                                model.zoomScale = next
-                                if let win = NSApp.keyWindow ?? NSApp.windows.first {
-                                    model.panOffset = clampedPanOffset(scaledPan, zoom: next, window: win)
-                                } else if next <= 1.0 {
-                                    model.panOffset = .zero
-                                }
-                            }
-                        ),
-                        range: -1...4
-                    )
-                    .frame(width: 68, height: 22)
-                    .accessibilityLabel("Zoom")
-                    .accessibilityValue("\(Int((model.zoomScale * 100).rounded())) percent")
-                    Image(systemName: "plus")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                    Button {
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
-                            model.zoomScale = 1.0
-                            model.panOffset = .zero
-                        }
-                    } label: {
-                        Text(abs(model.zoomScale - 1.0) <= 0.02 ? "Fit" : "\(Int((model.zoomScale * 100).rounded()))%")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .fixedSize()
-                            .frame(minWidth: 28, alignment: .leading)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Zoom to Fit")
-                }
-                .padding(.leading, 12)
-                .padding(.trailing, 8)
-            }
-
-            // Separate Zoom and Flags & Stars into two clean, uncrowded Liquid Glass pills
-            ToolbarSpacer(.fixed, placement: .navigation)
-
-            // Flags & Stars in native Liquid Glass pill (on the left side with photo controls)
-            ToolbarItem(placement: .navigation) {
-                flagsAndStarsBar
-                    .padding(.horizontal, 6)
-            }
-
-            // Push right-side editing tools all the way to the right edge
             ToolbarSpacer(.flexible, placement: .primaryAction)
 
             trailingToolbarItems
@@ -539,45 +546,95 @@ struct DuckDevelopView: View {
 
     @ToolbarContentBuilder
     private var trailingToolbarItems: some ToolbarContent {
-        // Standalone Auto Enhance Liquid Glass toggle button (separated from the tab switcher)
+        // Zone 3 (Canvas View & Rating): Before/After + Zoom in one calm viewer pill, Rating pill, Export & Inspector
         ToolbarItem(placement: .primaryAction) {
-            Button {
-                model.toggleAutoTone()
-                if model.isAutoToneApplied && !model.showInspector {
-                    withAnimation(panelAnimation) {
-                        model.showInspector = true
-                        model.enterTab(.edits)
-                    }
+            HStack(spacing: 8) {
+                Menu {
+                    Button("Toggle Before / After (\\)") { model.cycleBeforeAfter() }
+                    Divider()
+                    Button("Copy After → Before") { model.beforeAfterTransfer(mode: 1) }
+                    Button("Copy Before → After") { model.beforeAfterTransfer(mode: 0) }
+                    Button("Swap Before & After") { model.beforeAfterTransfer(mode: 2) }
+                    Divider()
+                    Button("Reset Before to Original") { model.resetBeforeToOriginal() }
+                } label: {
+                    Image(systemName: model.beforeAfterMode == .split ? "square.split.2x1.fill" : "square.split.2x1")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(model.beforeAfterMode != .off ? Color.accentColor : .primary)
+                } primaryAction: {
+                    model.cycleBeforeAfter()
                 }
-            } label: {
-                Label("Auto Enhance", systemImage: "wand.and.stars")
-                    .foregroundStyle(model.isAutoToneApplied ? DuckTheme.editedBadgeFill : .primary)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Before / After (\\) — \(model.beforeAfterMode.rawValue)")
+
+                Divider().frame(height: 14).opacity(0.35)
+
+                Image(systemName: "minus")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                NonMovableZoomSlider(
+                    value: Binding(
+                        get: { log2(Double(model.zoomScale)) },
+                        set: { nextLog in
+                            let oldZoom = max(0.01, model.zoomScale)
+                            let next = CGFloat(pow(2.0, nextLog))
+                            let ratio = next / oldZoom
+                            let scaledPan = CGSize(
+                                width: model.panOffset.width * ratio,
+                                height: model.panOffset.height * ratio
+                            )
+                            model.zoomScale = next
+                            if let win = NSApp.keyWindow ?? NSApp.windows.first {
+                                model.panOffset = clampedPanOffset(scaledPan, zoom: next, window: win)
+                            } else if next <= 1.0 {
+                                model.panOffset = .zero
+                            }
+                        }
+                    ),
+                    range: -1...4
+                )
+                .frame(width: 64, height: 22)
+                .accessibilityLabel("Zoom")
+                .accessibilityValue("\(Int((model.zoomScale * 100).rounded())) percent")
+                Image(systemName: "plus")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                        model.zoomScale = 1.0
+                        model.panOffset = .zero
+                    }
+                } label: {
+                    Text(abs(model.zoomScale - 1.0) <= 0.02 ? "Fit" : "\(Int((model.zoomScale * 100).rounded()))%")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                        .frame(minWidth: 28, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Zoom to Fit")
             }
-            .help(model.isAutoToneApplied ? "Turn Off Auto Enhance" : "Auto Enhance Tone")
+            .padding(.horizontal, 10)
         }
 
         ToolbarSpacer(.fixed, placement: .primaryAction)
 
-        // Real native macOS 27 NSSegmentedControl with control.role = .tabs
-        // (enables macOS 27's floating draggable Liquid Glass bubble across all 6 tabs!)
         ToolbarItem(placement: .primaryAction) {
-            LiquidGlassSegmentedTabs(
-                tabs: DevelopInspectorTab.allCases,
-                selection: $model.activeTab
-            )
-            .fixedSize()
-            .onChange(of: model.activeTab) { oldTab, newTab in
-                model.handleTabTransition(from: oldTab, to: newTab)
-            }
+            flagsAndStarsBar
+                .padding(.horizontal, 6)
         }
 
         ToolbarSpacer(.fixed, placement: .primaryAction)
 
-        // Native Prominent Liquid Glass Export CTA
+        // Native Prominent Export CTA + More + Inspector Toggle
         ToolbarItem(placement: .primaryAction) {
             Button { model.exportPhotoPanel() } label: {
                 Text("Export")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
                     .padding(.horizontal, 6)
             }
             .buttonStyle(.borderedProminent)
@@ -586,7 +643,6 @@ struct DuckDevelopView: View {
             .help("Export Developed Photo (⇧⌘E)")
         }
 
-        // More Actions (···) in front of Show/Hide Sidebar at the very trailing end
         ToolbarItemGroup(placement: .primaryAction) {
             Menu {
                 Button("Undo (⌘Z)") { model.undo() }
@@ -594,6 +650,15 @@ struct DuckDevelopView: View {
                 Button("Redo (⇧⌘Z)") { model.redo() }
                     .disabled(model.pairedSource == nil)
                 Divider()
+                Button("Copy Adjustments (⇧⌘C)") { model.copyAdjustments() }
+                    .disabled(model.pairedSource == nil)
+                Button("Paste Adjustments (⇧⌘V)") { model.pasteAdjustments() }
+                    .disabled(model.pairedSource == nil || !model.hasCopiedAdjustments)
+                Divider()
+                Toggle("Show Histogram & Scope", isOn: Binding(
+                    get: { model.showScopeHUD },
+                    set: { model.showScopeHUD = $0 }
+                ))
                 Button("Merge to HDR…") {
                     model.mergeMode = 0
                     model.showMergeSheet = true
@@ -604,7 +669,9 @@ struct DuckDevelopView: View {
                     model.showMergeSheet = true
                 }
                 .disabled(model.filmstrip.compactMap(\.source.rawURL).count < 2)
-                Button("Plugins…") { model.showExtensionsSheet = true }
+                Button("Plugins…") {
+                    DuckDevelopSettingsWindowController.shared.show(model: model, initialTab: .plugins)
+                }
                 Button("Open-Source Licenses…") { model.showLicensesSheet = true }
                 Divider()
                 Button("Save Recipe (⌘S)") { model.saveRecipe() }
@@ -623,7 +690,7 @@ struct DuckDevelopView: View {
                 Label(model.showInspector ? "Hide Inspector" : "Show Inspector", systemImage: "sidebar.right")
                     .foregroundStyle(model.showInspector ? Color.accentColor : .primary)
             }
-            .help(model.showInspector ? "Hide Inspector" : "Show Inspector")
+            .help(model.showInspector ? "Hide Inspector (⌥⌘I)" : "Show Inspector (⌥⌘I)")
         }
     }
 
@@ -677,20 +744,38 @@ struct DuckDevelopView: View {
         }
     }
 
-    private func duckSortStyleSourceSegment(_ title: String, isActive: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .fixedSize()
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background(isActive ? Color.white.opacity(0.18) : Color.clear, in: Capsule())
-                .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.75))
-                .contentShape(Capsule())
+    private func handleDroppedFileProviders(_ providers: [NSItemProvider]) -> Bool {
+        let matching = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !matching.isEmpty else { return false }
+        final class URLCollector: @unchecked Sendable {
+            let lock = NSLock()
+            var urls: [URL] = []
+            func append(_ url: URL) {
+                lock.lock()
+                urls.append(url)
+                lock.unlock()
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(isActive ? .isSelected : [])
+        let collector = URLCollector()
+        let group = DispatchGroup()
+        for provider in matching {
+            group.enter()
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                defer { group.leave() }
+                if let data = item as? Data,
+                   let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    collector.append(url)
+                } else if let url = item as? URL {
+                    collector.append(url)
+                }
+            }
+        }
+        group.notify(queue: .main) {
+            if !collector.urls.isEmpty {
+                model.openPhotos(urls: collector.urls)
+            }
+        }
+        return true
     }
 
     // MARK: - Interactive Metal Photo Canvas
@@ -698,7 +783,7 @@ struct DuckDevelopView: View {
     private var photoCanvas: some View {
         GeometryReader { geo in
             let availWidth = max(1, geo.size.width)
-            let bottomInset: CGFloat = model.filmstrip.count > 1 ? 96 : 16
+            let bottomInset: CGFloat = (model.filmstrip.count > 1 && model.showFilmstrip) ? 96 : 16
             let availRect = CGRect(x: 0, y: 8, width: availWidth, height: max(1, geo.size.height - bottomInset))
             let _ = { canvasSizeBox.size = geo.size }()
 
@@ -733,7 +818,8 @@ struct DuckDevelopView: View {
                             regionBuffer: model.zoomScale > 1.2 ? model.regionBuffer : nil,
                             regionNormRect: model.zoomScale > 1.2 ? model.regionRectNormalized : nil,
                             nearestNeighbor: model.zoomScale >= 6,
-                            maskOverlay: activeMaskOverlay
+                            maskOverlay: activeMaskOverlay,
+                            clippingMode: model.activeClippingModeCode
                         )
                         .frame(width: geo.size.width, height: geo.size.height)
                         .allowsHitTesting(false)
@@ -760,6 +846,7 @@ struct DuckDevelopView: View {
                             .contentShape(Rectangle())
                             .frame(width: availRect.width, height: availRect.height)
                             .position(x: availRect.midX, y: availRect.midY)
+                            .duckCanvasCursor(canPan ? (isActivelyPanning ? .closedHand : .openHand) : nil)
                             .onTapGesture(count: 2) {
                                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
                                     model.zoomScale = abs(model.zoomScale - 1.0) > 0.05 ? 1.0 : 2.5
@@ -770,6 +857,7 @@ struct DuckDevelopView: View {
                                 DragGesture(minimumDistance: 2)
                                     .onChanged { val in
                                         guard canPan else { return }
+                                        isActivelyPanning = true
                                         if panStartOffset == nil { panStartOffset = model.panOffset }
                                         let base = panStartOffset ?? .zero
                                         let rawPan = CGSize(
@@ -780,6 +868,7 @@ struct DuckDevelopView: View {
                                     }
                                     .onEnded { _ in
                                         panStartOffset = nil
+                                        isActivelyPanning = false
                                     }
                             )
                     }
@@ -795,11 +884,10 @@ struct DuckDevelopView: View {
                             .overlay(alignment: .topLeading) {
                                 Text("Before")
                                     .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 3)
-                                    .background(Color.black.opacity(0.68), in: Capsule())
-                                    .position(x: imgRect.minX + 36, y: imgRect.minY + 22)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .duckGlassCapsule()
+                                    .position(x: imgRect.minX + 38, y: imgRect.minY + 22)
                                     .allowsHitTesting(false)
                             }
                     } else if model.beforeAfterMode == .split, let before = model.beforeImage {
@@ -853,21 +941,19 @@ struct DuckDevelopView: View {
                         }
 
                         Text("Before")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.black.opacity(0.68), in: Capsule())
-                            .position(x: imgRect.minX + 34, y: imgRect.minY + 20)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .duckGlassCapsule()
+                            .position(x: imgRect.minX + 36, y: imgRect.minY + 22)
                             .allowsHitTesting(false)
 
                         Text("After")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.black.opacity(0.68), in: Capsule())
-                            .position(x: imgRect.maxX - 30, y: imgRect.minY + 20)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .duckGlassCapsule()
+                            .position(x: imgRect.maxX - 32, y: imgRect.minY + 22)
                             .allowsHitTesting(false)
                     }
 
@@ -880,15 +966,23 @@ struct DuckDevelopView: View {
                             model.updateViewportRegion(availRect: availRect, imgRect: imgRect)
                         }
 
-                    // Space-drag panning overlay when zoomed in on Masks tab
-                    if model.showInspector && model.activeTab == .masks && model.isSpacePanning && model.zoomScale > 1.01 {
+                    // Interactive Repair / Clone painting overlay when Repair tab is active (suspended while holding Space to pan)
+                    if model.showInspector && model.activeTab == .repair && !model.isSkinRetouchActive {
+                        RepairPaintingOverlay(model: model, viewportSize: geo.size, imageRect: imgRect)
+                            .allowsHitTesting(!model.isSpacePanning)
+                    }
+
+                    // Universal Space-drag panning overlay when zoomed in across ANY tab (Masks, Repair, Crop, Depth, Edits)
+                    if model.isSpacePanning && model.zoomScale > 1.01 {
                         Color.black.opacity(0.001)
                             .contentShape(Rectangle())
                             .frame(width: availRect.width, height: availRect.height)
                             .position(x: availRect.midX, y: availRect.midY)
+                            .duckCanvasCursor(isActivelyPanning ? .closedHand : .openHand)
                             .gesture(
                                 DragGesture(minimumDistance: 0)
                                     .onChanged { val in
+                                        isActivelyPanning = true
                                         if panStartOffset == nil { panStartOffset = model.panOffset }
                                         let base = panStartOffset ?? .zero
                                         let rawPan = CGSize(
@@ -899,14 +993,9 @@ struct DuckDevelopView: View {
                                     }
                                     .onEnded { _ in
                                         panStartOffset = nil
+                                        isActivelyPanning = false
                                     }
                             )
-                    }
-
-                    // Interactive Repair / Clone painting overlay when Repair tab is active (and neither Liquify nor Skin Retouch is active)
-                    // Strictly viewport-sized (geo.size) so hover, drag, cursor ring, and strokes share ONE exact coordinate space at any zoom!
-                    if model.showInspector && model.activeTab == .repair && !model.isSkinRetouchActive {
-                        RepairPaintingOverlay(model: model, viewportSize: geo.size, imageRect: imgRect)
                     }
                 } else if model.isLoading {
                     VStack(spacing: 10) {
@@ -929,10 +1018,10 @@ struct DuckDevelopView: View {
         let oldZoom = model.zoomScale
         guard oldZoom > 0, next != oldZoom else { return }
         let contentH = window.contentLayoutRect.height
-        let inspectorWidth: CGFloat = model.showInspector ? 341 : 0
+        let inspectorWidth: CGFloat = model.showInspector ? 348 : 0
         let canvasW = canvasSizeBox.size.width > 0 ? canvasSizeBox.size.width : max(1, window.contentLayoutRect.width - inspectorWidth)
         let canvasH = canvasSizeBox.size.height > 0 ? canvasSizeBox.size.height : contentH
-        let bottomInset: CGFloat = model.filmstrip.count > 1 ? 96 : 16
+        let bottomInset: CGFloat = (model.filmstrip.count > 1 && model.showFilmstrip) ? 96 : 16
         let availH = max(1, canvasH - bottomInset)
         let availRect = CGRect(x: 0, y: 8, width: canvasW, height: availH)
         let canvasTopY = contentH - canvasH
@@ -956,10 +1045,10 @@ struct DuckDevelopView: View {
 
     private func clampedPanOffset(_ pan: CGSize, zoom: CGFloat, window: NSWindow) -> CGSize {
         let contentH = window.contentLayoutRect.height
-        let inspectorWidth: CGFloat = model.showInspector ? 341 : 0
+        let inspectorWidth: CGFloat = model.showInspector ? 348 : 0
         let canvasW = canvasSizeBox.size.width > 0 ? canvasSizeBox.size.width : max(1, window.contentLayoutRect.width - inspectorWidth)
         let canvasH = canvasSizeBox.size.height > 0 ? canvasSizeBox.size.height : contentH
-        let bottomInset: CGFloat = model.filmstrip.count > 1 ? 96 : 16
+        let bottomInset: CGFloat = (model.filmstrip.count > 1 && model.showFilmstrip) ? 96 : 16
         let availRect = CGRect(x: 0, y: 8, width: canvasW, height: max(1, canvasH - bottomInset))
         return clampedPanOffset(pan, zoom: zoom, availRect: availRect)
     }
@@ -1005,45 +1094,161 @@ struct DuckDevelopView: View {
                 .font(.system(size: 46, weight: .light))
                 .foregroundStyle(.secondary)
             Text("DuckDevelop")
-                .font(.system(size: 22, weight: .semibold))
-            Text("Open a RAW (.RAF, .DNG, .ARW, .CR3) or JPEG photo to develop with RAWmakase's Metal engine.")
+                .font(.system(size: 23, weight: .semibold))
+            Text("Drop a RAW or JPEG photo, or an entire shoot folder anywhere on this window to begin.")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 380)
+                .frame(maxWidth: 420)
+
             HStack(spacing: 10) {
+                Button {
+                    model.openPhotoPanel()
+                } label: {
+                    Label("Open Photos or Folder…", systemImage: "photo.on.rectangle")
+                        .font(.system(size: 13, weight: .semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                }
+                .buttonStyle(.borderedProminent)
+
                 Button {
                     model.openFolderPanel()
                 } label: {
                     Label("Open Folder…", systemImage: "folder.fill")
                         .font(.system(size: 13, weight: .semibold))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                }
-                .buttonStyle(.borderedProminent)
-
-                Button {
-                    model.openPhotoPanel()
-                } label: {
-                    Label("Open Photos…", systemImage: "photo.on.rectangle")
-                        .font(.system(size: 13, weight: .semibold))
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 7)
                 }
                 .buttonStyle(.bordered)
             }
         }
     }
 
-    // MARK: - Floating Inspector (No Duplicate Header Above It!)
+    // MARK: - Unified Connected Inspector Dock (Tabs + Scope + Tools + Footer in ONE Physical Surface!)
 
     private var inspectorPanel: some View {
         VStack(spacing: 0) {
-            // Scrollable Tab Content (active tab is already highlighted in the toolbar above)
+            // Connected Inspector Tab Strip at the top of the Inspector Dock itself!
+            VStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    ForEach(DevelopInspectorTab.allCases) { tab in
+                        let active = (model.activeTab == tab)
+                        Button {
+                            model.activeTab = tab
+                        } label: {
+                            Image(systemName: tab.icon)
+                                .font(.system(size: 13, weight: active ? .semibold : .medium))
+                                .foregroundStyle(active ? .primary : .secondary)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 28)
+                                .background(
+                                    active ? Color.white.opacity(0.13) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .help(tab.rawValue)
+                        .accessibilityLabel("\(tab.rawValue) Tab")
+                        .accessibilityAddTraits(active ? .isSelected : [])
+                    }
+                }
+                .padding(3)
+                .background(Color.black.opacity(0.26), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.06), lineWidth: 0.75)
+                )
+
+                HStack(spacing: 8) {
+                    Text(model.activeTab.rawValue)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+
+                    Spacer()
+
+                    if model.activeTab == .edits {
+                        Button {
+                            model.toggleAutoTone()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "wand.and.stars")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text("Auto")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .foregroundStyle(model.isAutoToneApplied ? Color.black : .primary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                model.isAutoToneApplied ? DuckTheme.editedBadgeFill : Color.white.opacity(0.08),
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help(model.isAutoToneApplied ? "Turn Off Auto Enhance" : "Auto Enhance Tone")
+                    }
+
+                    Button {
+                        model.copyAdjustments()
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 22)
+                            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy Adjustments (⇧⌘C)")
+
+                    Button {
+                        model.pasteAdjustments()
+                    } label: {
+                        Image(systemName: "doc.on.clipboard")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(model.hasCopiedAdjustments ? .primary : .tertiary)
+                            .frame(width: 24, height: 22)
+                            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!model.hasCopiedAdjustments)
+                    .help("Paste Adjustments (⇧⌘V)")
+
+                    Button {
+                        model.showScopeHUD.toggle()
+                    } label: {
+                        Image(systemName: "chart.bar.xaxis")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(model.showScopeHUD ? .primary : .tertiary)
+                            .frame(width: 24, height: 22)
+                            .background(
+                                model.showScopeHUD ? Color.white.opacity(0.11) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(model.showScopeHUD ? "Hide Histogram & EXIF" : "Show Histogram & EXIF")
+                }
+                .padding(.horizontal, 2)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.06))
+                .frame(height: 0.75)
+
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 10) {
                     if model.showScopeHUD {
-                        ScopeHUDView(scope: model.scopeData)
+                        ScopeHUDView(
+                            scope: model.scopeData,
+                            exifSummary: model.exifSummaryLine,
+                            showShadowClipping: $model.showShadowClipping,
+                            showHighlightClipping: $model.showHighlightClipping
+                        )
                     }
 
                     switch model.activeTab {
@@ -1061,13 +1266,15 @@ struct DuckDevelopView: View {
                         HistoryPanelView(model: model)
                     }
                 }
-                .padding(14)
+                .padding(12)
             }
             .clipped()
 
-            Divider()
+            Rectangle()
+                .fill(Color.white.opacity(0.06))
+                .frame(height: 0.75)
 
-            // Bottom Reset All Edits button (undo-safe via ⌘Z)
+            // Full-width Reset All Edits capsule button (restored to match familiar darkroom footer)
             HStack(spacing: 8) {
                 Button {
                     model.resetAll()
@@ -1089,140 +1296,227 @@ struct DuckDevelopView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
         }
-        .background(Color(nsColor: .underPageBackgroundColor))
+        .background(DuckTheme.inspectorBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.075), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.30), radius: 14, y: 4)
     }
 
-    // MARK: - Bottom Liquid Glass Filmstrip
+    // MARK: - Bottom Liquid Glass Filmstrip (Restored 58×58 RAW / JPEG Badge Design)
 
     private var filmstripBar: some View {
-        HStack(spacing: 10) {
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 6) {
-                        ForEach(Array(model.filmstrip.enumerated()), id: \.element.id) { idx, item in
-                            let isCurrent = idx == model.currentFilmstripIndex
-                            Button {
-                                model.selectFilmstripIndex(idx)
-                            } label: {
-                                ZStack {
-                                    if let thumb = item.thumbnail {
-                                        Image(nsImage: thumb)
-                                            .resizable()
-                                            .aspectRatio(contentMode: .fill)
-                                            .frame(width: 58, height: 58)
-                                            .clipped()
-                                    } else {
-                                        Rectangle()
-                                            .fill(Color.white.opacity(0.08))
-                                            .frame(width: 58, height: 58)
-                                            .overlay(ProgressView().controlSize(.mini))
-                                    }
-
-                                    let itemRating = isCurrent ? model.rating : item.rating
-                                    let itemFlag = isCurrent ? model.flag : item.flag
-                                    // Top-left indicators: Star Rating + Pick/Reject Flag (matching DuckSort filmstrip)
-                                    if itemRating > 0 || itemFlag != .none {
-                                        HStack(spacing: 3) {
-                                            if itemRating > 0 {
-                                                Image(systemName: "star.fill")
-                                                    .font(.system(size: 9, weight: .bold))
-                                                    .foregroundStyle(.white)
-                                                    .frame(width: 14, height: 14)
-                                                    .background(Color.yellow.opacity(0.92), in: Circle())
-                                            }
-                                            if itemFlag == .picked || itemFlag == .rejected {
-                                                Image(systemName: itemFlag == .picked ? "flag.fill" : "flag.slash.fill")
-                                                    .font(.system(size: 9, weight: .bold))
-                                                    .foregroundStyle(.white)
-                                                    .frame(width: 14, height: 14)
-                                                    .background(itemFlag == .picked ? Color.red : Color.orange, in: Circle())
-                                            }
-                                        }
-                                        .padding(3)
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                                    }
-
-                                    let hasEdit = item.hasEditSidecar
-                                        || (isCurrent && ((model.history?.unsaved ?? false) || model.hasActivePostStageFX))
-                                    if hasEdit {
-                                        Circle()
-                                            .fill(DuckTheme.editedBadgeFill)
-                                            .frame(width: 16, height: 16)
-                                            .overlay(
-                                                Image(systemName: "wand.and.stars")
-                                                    .font(.system(size: 9, weight: .bold))
-                                                    .foregroundStyle(.black)
-                                            )
-                                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-                                            .padding(3)
-                                    }
-
-                                    if item.source.rawURL != nil {
-                                        Text("RAW")
-                                            .font(.system(size: 10, weight: .bold))
-                                            .padding(.horizontal, 4)
-                                            .padding(.vertical, 1)
-                                            .background(DuckTheme.rawBadgeFill, in: RoundedRectangle(cornerRadius: 3))
-                                            .foregroundStyle(.white)
-                                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                                            .padding(3)
-                                    } else if item.source.jpegURL != nil {
-                                        Text(item.source.renderedLabel)
-                                            .font(.system(size: 10, weight: .bold))
-                                            .padding(.horizontal, 4)
-                                            .padding(.vertical, 1)
-                                            .background(DuckTheme.renderedBadgeFill, in: RoundedRectangle(cornerRadius: 3))
-                                            .foregroundStyle(.white)
-                                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                                            .padding(3)
-                                    }
-                                }
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .strokeBorder(isCurrent ? Color.accentColor : Color.white.opacity(0.15), lineWidth: isCurrent ? 2.5 : 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .contextMenu {
-                                if let url = item.source.activeURL {
-                                    Button {
-                                        model.revealInDuckSort(url: url)
-                                    } label: {
-                                        Label("Reveal in DuckSort", systemImage: "square.grid.2x2")
-                                    }
-                                    Button {
-                                        model.revealInFinder(url: url)
-                                    } label: {
-                                        Label("Reveal in Finder", systemImage: "folder")
-                                    }
-                                }
-                            }
-                            .accessibilityLabel("\(item.source.baseName), \(item.source.rawURL != nil ? "RAW" : item.source.renderedLabel)\(item.hasEditSidecar || (isCurrent && ((model.history?.unsaved ?? false) || model.hasActivePostStageFX)) ? ", edited" : "")")
-                            .accessibilityAddTraits(isCurrent ? .isSelected : [])
-                            .id(item.id)
-                        }
+        let visibleIndices = model.filteredFilmstripIndices
+        return HStack(spacing: 10) {
+            if visibleIndices.isEmpty {
+                HStack(spacing: 8) {
+                    Text("No \(model.filmstripFilter.rawValue.lowercased()) photos in this folder")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Button("Show All") {
+                        model.filmstripFilter = .all
                     }
-                    .padding(.horizontal, 4)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .onChange(of: model.currentFilmstripIndex) { _, newIdx in
-                    if newIdx >= 0, newIdx < model.filmstrip.count {
-                        if reduceMotion {
-                            proxy.scrollTo(model.filmstrip[newIdx].id, anchor: .center)
-                        } else {
-                            withAnimation(.easeInOut(duration: 0.18)) {
+                .frame(maxWidth: .infinity)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: 6) {
+                            ForEach(visibleIndices, id: \.self) { idx in
+                                let item = model.filmstrip[idx]
+                                let isCurrent = idx == model.currentFilmstripIndex
+                                let activeSrc = isCurrent ? (model.pairedSource ?? item.source) : item.source
+                                let showingRaw = activeSrc.hasBoth
+                                    ? (activeSrc.active == .raw)
+                                    : (activeSrc.rawURL != nil)
+                                let formatLabel = showingRaw ? "RAW" : activeSrc.renderedLabel
+                                let hasEdit = item.hasEditSidecar
+                                    || (isCurrent && ((model.history?.unsaved ?? false) || model.hasActivePostStageFX))
+
+                                Button {
+                                    model.selectFilmstripIndex(idx)
+                                } label: {
+                                    ZStack {
+                                        if let thumb = item.thumbnail {
+                                            Image(nsImage: thumb)
+                                                .resizable()
+                                                .aspectRatio(contentMode: .fill)
+                                                .frame(width: 58, height: 58)
+                                                .clipped()
+                                        } else {
+                                            Rectangle()
+                                                .fill(Color.white.opacity(0.08))
+                                                .frame(width: 58, height: 58)
+                                                .overlay(ProgressView().controlSize(.mini))
+                                        }
+
+                                        let itemRating = isCurrent ? model.rating : item.rating
+                                        let itemFlag = isCurrent ? model.flag : item.flag
+                                        // Top-left indicators: Star Rating + Pick/Reject Flag (matching DuckSort filmstrip)
+                                        if itemRating > 0 || itemFlag != .none {
+                                            HStack(spacing: 3) {
+                                                if itemRating > 0 {
+                                                    Image(systemName: "star.fill")
+                                                        .font(.system(size: 9, weight: .bold))
+                                                        .foregroundStyle(.white)
+                                                        .frame(width: 14, height: 14)
+                                                        .background(Color.yellow.opacity(0.92), in: Circle())
+                                                }
+                                                if itemFlag == .picked || itemFlag == .rejected {
+                                                    Image(systemName: itemFlag == .picked ? "flag.fill" : "flag.slash.fill")
+                                                        .font(.system(size: 9, weight: .bold))
+                                                        .foregroundStyle(.white)
+                                                        .frame(width: 14, height: 14)
+                                                        .background(itemFlag == .picked ? Color.red : Color.orange, in: Circle())
+                                                }
+                                            }
+                                            .padding(3)
+                                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                                        }
+
+                                        if hasEdit {
+                                            Circle()
+                                                .fill(DuckTheme.editedBadgeFill)
+                                                .frame(width: 16, height: 16)
+                                                .overlay(
+                                                    Image(systemName: "wand.and.stars")
+                                                        .font(.system(size: 9, weight: .bold))
+                                                        .foregroundStyle(.black)
+                                                )
+                                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                                                .padding(3)
+                                        }
+
+                                        if activeSrc.rawURL != nil || activeSrc.jpegURL != nil {
+                                            Text(formatLabel)
+                                                .font(.system(size: 10, weight: .bold))
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 1)
+                                                .background(
+                                                    showingRaw ? DuckTheme.rawBadgeFill : DuckTheme.renderedBadgeFill,
+                                                    in: RoundedRectangle(cornerRadius: 3)
+                                                )
+                                                .foregroundStyle(.white)
+                                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                                                .padding(3)
+                                        }
+                                    }
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(
+                                                isCurrent ? Color.accentColor : Color.white.opacity(0.15),
+                                                lineWidth: isCurrent ? 2.5 : 1
+                                            )
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    if isCurrent {
+                                        Button {
+                                            model.copyAdjustments()
+                                        } label: {
+                                            Label("Copy Adjustments", systemImage: "doc.on.doc")
+                                        }
+                                    }
+                                    Button {
+                                        model.pasteAdjustments(toFilmstripIndex: idx)
+                                    } label: {
+                                        Label("Paste Adjustments", systemImage: "doc.on.clipboard")
+                                    }
+                                    .disabled(!model.hasCopiedAdjustments)
+                                    Divider()
+                                    if let url = item.source.activeURL {
+                                        Button {
+                                            model.revealInDuckSort(url: url)
+                                        } label: {
+                                            Label("Reveal in DuckSort", systemImage: "square.grid.2x2")
+                                        }
+                                        Button {
+                                            model.revealInFinder(url: url)
+                                        } label: {
+                                            Label("Reveal in Finder", systemImage: "folder")
+                                        }
+                                    }
+                                }
+                                .accessibilityLabel("\(item.source.baseName), \(formatLabel)\(hasEdit ? ", edited" : "")")
+                                .accessibilityAddTraits(isCurrent ? .isSelected : [])
+                                .id(item.id)
+                            }
+                        }
+                        .padding(.horizontal, 4)
+                    }
+                    .onChange(of: model.currentFilmstripIndex) { _, newIdx in
+                        if newIdx >= 0, newIdx < model.filmstrip.count {
+                            if reduceMotion {
                                 proxy.scrollTo(model.filmstrip[newIdx].id, anchor: .center)
+                            } else {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    proxy.scrollTo(model.filmstrip[newIdx].id, anchor: .center)
+                                }
                             }
                         }
                     }
                 }
             }
 
-            Text("\(model.currentFilmstripIndex + 1) / \(model.filmstrip.count)")
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                Menu {
+                    ForEach(FilmstripFilter.allCases) { f in
+                        Button {
+                            model.filmstripFilter = f
+                        } label: {
+                            if model.filmstripFilter == f {
+                                Label(f.rawValue, systemImage: "checkmark")
+                            } else {
+                                Text(f.rawValue)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: model.filmstripFilter == .all ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(model.filmstripFilter == .all ? Color.secondary : Color.accentColor)
+                        if let badge = model.filmstripFilter.shortBadge {
+                            Text(badge)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Text(
+                            model.filmstripFilter == .all
+                                ? "\(model.currentFilmstripIndex + 1) / \(model.filmstrip.count)"
+                                : "\(visibleIndices.count) / \(model.filmstrip.count)"
+                        )
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    }
+                    .fixedSize()
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .fixedSize()
-                .padding(.trailing, 6)
+                .help("Filter Filmstrip")
+
+                Button {
+                    withAnimation(panelAnimation) {
+                        model.showFilmstrip = false
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(Color.white.opacity(0.07), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Hide Filmstrip (F)")
+                .accessibilityLabel("Hide Filmstrip")
+            }
+            .padding(.trailing, 4)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -1231,7 +1525,7 @@ struct DuckDevelopView: View {
     }
 }
 
-// MARK: - Multi-Format Export Sheet
+// MARK: - Multi-Format Darkroom Export Sheet
 
 struct ExportOptionsSheet: View {
     @Bindable var model: DuckDevelopModel
@@ -1240,146 +1534,285 @@ struct ExportOptionsSheet: View {
 
     private func subtitle(for fmt: ExportFormat) -> String {
         switch fmt {
-        case .jpeg: return "Universal • Small file"
-        case .heif: return "Apple HEIC • Compact & sharp"
-        case .tiff: return "Lossless 16-bit • Print"
-        case .jxl: return "Next-gen • High efficiency"
+        case .jpeg: return "Universal • 8-bit sRGB / Display P3"
+        case .heif: return "Apple HEIC • 10-bit compact & sharp"
+        case .tiff: return "Lossless 16-bit • Archival & print"
+        case .jxl: return "Next-gen JPEG XL • High efficiency"
+        }
+    }
+
+    private func icon(for fmt: ExportFormat) -> String {
+        switch fmt {
+        case .jpeg: return "photo"
+        case .heif: return "sparkles.rectangle.stack"
+        case .tiff: return "printer.fill"
+        case .jxl: return "bolt.horizontal.circle"
+        }
+    }
+
+    private var usesLossyQuality: Bool {
+        model.exportFormat == .jpeg || model.exportFormat == .heif || model.exportFormat == .jxl
+    }
+
+    private var sourceFormatBadge: (label: String, isRaw: Bool)? {
+        guard let src = model.pairedSource else { return nil }
+        if src.hasBoth {
+            return src.active == .raw ? ("RAW", true) : (src.renderedLabel, false)
+        } else if src.rawURL != nil {
+            return ("RAW", true)
+        } else if src.jpegURL != nil {
+            return (src.renderedLabel, false)
+        }
+        return nil
+    }
+
+    private var outputDimensionSummary: (text: String, upscaled: Bool)? {
+        guard let info = model.photoInfo, info.width > 0, info.height > 0 else { return nil }
+        let out = DevelopMath.superResolutionSize(
+            width: Int(info.width),
+            height: Int(info.height),
+            mode: model.exportSuperRes
+        )
+        let mp = Double(out.width) * Double(out.height) / 1_000_000.0
+        let mpText = String(format: "%.1f MP", mp)
+        if model.exportSuperRes == .off {
+            return ("\(out.width) × \(out.height)  •  \(mpText)", false)
+        } else {
+            return ("\(info.width) × \(info.height) → \(out.width) × \(out.height)  •  \(mpText)", true)
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 12) {
+            // Studio Header
             HStack(spacing: 10) {
-                Image(systemName: "square.and.arrow.up.circle.fill")
-                    .font(.system(size: 24))
-                    .foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Export Developed Photo")
-                        .font(.headline)
-                    Text(model.pairedSource?.baseName ?? "Untitled")
-                        .font(.caption)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(DuckTheme.rawBadgeFill.opacity(0.20))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Export Photo")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text("Render full-resolution Metal RAW pipeline with active masks and AI effects")
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("FORMAT")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
+            // Live Output Summary Card
+            HStack(spacing: 10) {
+                if let thumb = (model.currentFilmstripIndex >= 0 && model.currentFilmstripIndex < model.filmstrip.count)
+                    ? model.filmstrip[model.currentFilmstripIndex].thumbnail
+                    : model.previewImage {
+                    Image(nsImage: thumb)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 44, height: 44)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+                        )
+                }
 
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("\(model.pairedSource?.baseName ?? "Untitled").\(model.exportFormat.fileExtension)")
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .lineLimit(1)
+                        if let badge = sourceFormatBadge {
+                            Text("from \(badge.label)")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    badge.isRaw ? DuckTheme.rawBadgeFill : DuckTheme.renderedBadgeFill,
+                                    in: Capsule()
+                                )
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        if let dims = outputDimensionSummary {
+                            Text(dims.text)
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(dims.upscaled ? Color.accentColor : .secondary)
+                        }
+                        Text("•")
+                            .foregroundStyle(.tertiary)
+                        Text(usesLossyQuality ? "\(Int(model.exportQuality.rounded()))% Quality" : "16-bit Lossless")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+            }
+            .padding(11)
+            .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
+            )
+
+            // File Format Grid
+            VStack(alignment: .leading, spacing: 7) {
+                Text("File Format")
+                    .font(.system(size: 12, weight: .semibold))
+
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                     ForEach(ExportFormat.allCases) { fmt in
                         let selected = model.exportFormat == fmt
                         Button {
                             model.exportFormat = fmt
                         } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: icon(for: fmt))
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(selected ? Color.accentColor : .secondary)
                                     Text(fmt.rawValue)
                                         .font(.system(size: 12, weight: .semibold))
                                     Spacer()
                                     if selected {
                                         Image(systemName: "checkmark.circle.fill")
-                                            .font(.system(size: 12))
+                                            .font(.system(size: 12.5))
                                             .foregroundStyle(Color.accentColor)
                                     }
                                 }
                                 Text(subtitle(for: fmt))
-                                    .font(.system(size: 10))
+                                    .font(.system(size: 10.5))
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
-                            .padding(14)
+                            .padding(11)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(
-                                selected ? Color.accentColor.opacity(0.18) : Color.white.opacity(0.06),
+                                selected ? Color.accentColor.opacity(0.16) : DuckTheme.cardFill,
                                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(selected ? Color.accentColor : Color.white.opacity(0.12), lineWidth: selected ? 1.5 : 1)
+                                    .strokeBorder(
+                                        selected ? Color.accentColor.opacity(0.85) : DuckTheme.cardStroke,
+                                        lineWidth: selected ? 1.25 : 0.75
+                                    )
                             )
+                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
                 }
             }
 
-            if model.exportFormat == .jpeg || model.exportFormat == .heif || model.exportFormat == .jxl {
+            // Quality Card (PrecisionSliderTrack + Click-to-Type percentage + Quick Presets)
+            if usesLossyQuality {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Compression & Quality")
+                            .font(.system(size: 12, weight: .semibold))
+                        Spacer()
+                        HStack(spacing: 4) {
+                            ForEach([80, 92, 100], id: \.self) { preset in
+                                let active = Int(model.exportQuality.rounded()) == preset
+                                Button("\(preset)%") {
+                                    model.exportQuality = Double(preset)
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10, weight: active ? .semibold : .medium, design: .monospaced))
+                                .foregroundStyle(active ? .white : .secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    active ? Color.accentColor.opacity(0.45) : DuckTheme.subtleControlFill,
+                                    in: Capsule()
+                                )
+                            }
+                        }
+                    }
+
+                    FloatSliderRow(
+                        label: "Quality",
+                        value: Float(model.exportQuality),
+                        range: 50...100,
+                        defaultValue: 92,
+                        format: { "\(Int($0.rounded()))%" },
+                        onChange: { v, _ in
+                            model.exportQuality = Double(v.rounded())
+                        }
+                    )
+                }
+                .padding(12)
+                .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
+                )
+            }
+
+            // Output Enhancements (Super Resolution + Debanding in one clean Inspector-style section)
+            VStack(alignment: .leading, spacing: 10) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("QUALITY")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                        Text("AI Super Resolution")
+                            .font(.system(size: 12, weight: .semibold))
                         Spacer()
-                        Text("\(Int(model.exportQuality))%")
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        Text("SPAN Neural Upscaler")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
                     }
-                    Slider(value: $model.exportQuality, in: 50...100)
-                }
-                .padding(14)
-                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
+                    Picker("Super Resolution", selection: $model.exportSuperRes) {
+                        ForEach(SuperResolutionMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
 
-            // AI Super Resolution (Real-ESRGAN x4, on-demand Core ML download)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("SUPER RESOLUTION")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if let info = model.photoInfo, info.width > 0, info.height > 0 {
-                        let out = DevelopMath.superResolutionSize(
-                            width: Int(info.width),
-                            height: Int(info.height),
-                            mode: model.exportSuperRes
-                        )
-                        let mp = Int((Double(out.width) * Double(out.height) / 1_000_000.0).rounded())
-                        Text(model.exportSuperRes == .off
-                             ? "\(info.width) × \(info.height)"
-                             : "\(info.width) × \(info.height) → \(out.width) × \(out.height) (\(mp) MP)")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundStyle(model.exportSuperRes == .off ? Color.secondary : Color.accentColor)
+                    if model.exportSuperRes != .off && !aiModels.isInstalled(.superResolution) {
+                        AIModelDownloadRow(pack: .superResolution)
                     }
                 }
-                Picker("Super Resolution", selection: $model.exportSuperRes) {
-                    ForEach(SuperResolutionMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
 
-                if model.exportSuperRes != .off && !aiModels.isInstalled(.superResolution) {
-                    AIModelDownloadRow(pack: .superResolution)
+                Rectangle()
+                    .fill(Color.white.opacity(0.06))
+                    .frame(height: 0.75)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Sky & Gradient Debanding")
+                            .font(.system(size: 12, weight: .semibold))
+                        Spacer()
+                        Text("Eliminates 8-bit sky banding")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Picker("Debanding", selection: $model.exportDeband) {
+                        ForEach(DebandLevel.allCases) { level in
+                            Text(level.rawValue).tag(level)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
                 }
             }
             .padding(12)
-            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
+            )
 
-            // Native Debanding (zero download)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("DEBANDING")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("Native • Zero Download")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                Picker("Debanding", selection: $model.exportDeband) {
-                    ForEach(DebandLevel.allCases) { level in
-                        Text(level.rawValue).tag(level)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-            }
-            .padding(12)
-            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-            Divider().opacity(0.3)
+            Rectangle()
+                .fill(Color.white.opacity(0.07))
+                .frame(height: 0.75)
+                .padding(.top, 2)
 
             HStack(spacing: 10) {
                 Button("Cancel") { dismiss() }
@@ -1395,21 +1828,24 @@ struct ExportOptionsSheet: View {
                         model.exportAllFilmstrip(format: fmt, quality: q)
                     }
                     .buttonStyle(.bordered)
+                    .disabled(model.exportSuperRes != .off && !aiModels.isInstalled(.superResolution))
                 }
 
-                Button("Export Current…") {
+                Button("Export Photo…") {
                     let fmt = model.exportFormat
                     let q = UInt8(model.exportQuality)
                     dismiss()
                     model.exportCurrent(format: fmt, quality: q)
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(DuckTheme.rawBadgeFill)
                 .keyboardShortcut(.defaultAction)
                 .disabled(model.exportSuperRes != .off && !aiModels.isInstalled(.superResolution))
             }
         }
-        .padding(20)
-        .frame(width: 440)
+        .padding(18)
+        .frame(width: 468)
+        .background(DuckTheme.inspectorBackground)
     }
 }
 
@@ -1425,41 +1861,43 @@ struct PrecisionSliderTrack: View {
     @State private var activePos: Float?
     @State private var lastDragX: CGFloat?
     @State private var isFineMode = false
+    @State private var isHovered = false
 
     var body: some View {
         let shown = activePos ?? position
+        let isInteracting = isHovered || activePos != nil
         GeometryReader { geo in
             let w = max(1, geo.size.width)
-            let thumbDiameter: CGFloat = 12
-            let usableW = max(1, w - thumbDiameter)
-            let thumbX = CGFloat(min(1, max(0, shown))) * usableW
-            let defaultX = CGFloat(min(1, max(0, defaultPosition))) * usableW + thumbDiameter * 0.5
+            let baseThumb: CGFloat = 12
+            let liveThumb: CGFloat = isInteracting ? 14 : 12
+            let usableW = max(1, w - baseThumb)
+            let thumbCenterX = CGFloat(min(1, max(0, shown))) * usableW + baseThumb * 0.5
+            let defaultX = CGFloat(min(1, max(0, defaultPosition))) * usableW + baseThumb * 0.5
 
             ZStack(alignment: .leading) {
                 if let gradient {
                     Capsule()
                         .fill(gradient)
-                        .frame(height: 5)
+                        .frame(height: 4.5)
                 } else {
                     Capsule()
-                        .fill(Color.primary.opacity(0.14))
-                        .frame(height: 4)
-                    // Active fill from default tick to thumb (flush to track edge when unipolar!)
-                    let thumbCenter = thumbX + thumbDiameter * 0.5
+                        .fill(isInteracting ? Color.white.opacity(0.18) : DuckTheme.sliderTrackFill)
+                        .frame(height: 3.5)
+                    // Color-neutral silver/white darkroom active fill (prevents blue UI color-grading bias!)
                     let anchorX: CGFloat = defaultPosition <= 0.001 ? 0 : (defaultPosition >= 0.999 ? w : defaultX)
-                    let endX: CGFloat = shown >= 0.999 ? w : (shown <= 0.001 ? 0 : thumbCenter)
+                    let endX: CGFloat = shown >= 0.999 ? w : (shown <= 0.001 ? 0 : thumbCenterX)
                     let fillStart = min(anchorX, endX)
                     let fillWidth = abs(endX - anchorX)
                     Capsule()
-                        .fill(Color.accentColor.opacity(0.85))
-                        .frame(width: max(0, fillWidth), height: 4)
+                        .fill(isFineMode ? Color.accentColor : (isInteracting ? DuckTheme.sliderHoverFill : DuckTheme.sliderActiveFill))
+                        .frame(width: max(0, fillWidth), height: 3.5)
                         .offset(x: fillStart)
                 }
 
                 // Subtle default-value center tick when neutral isn't at an extreme
                 if defaultPosition > 0.02 && defaultPosition < 0.98 {
                     Rectangle()
-                        .fill(Color.primary.opacity(0.35))
+                        .fill(Color.white.opacity(0.32))
                         .frame(width: 1, height: 7)
                         .offset(x: defaultX - 0.5)
                 }
@@ -1469,16 +1907,18 @@ struct PrecisionSliderTrack: View {
                     .overlay(
                         Circle()
                             .stroke(
-                                isFineMode ? Color.accentColor : Color.black.opacity(0.28),
+                                isFineMode ? Color.accentColor : Color.black.opacity(0.34),
                                 lineWidth: isFineMode ? 2.0 : 0.75
                             )
                     )
-                    .shadow(color: .black.opacity(0.35), radius: 1.5, y: 1)
-                    .frame(width: thumbDiameter, height: thumbDiameter)
-                    .offset(x: thumbX)
+                    .shadow(color: .black.opacity(0.38), radius: isInteracting ? 2.5 : 1.5, y: 1)
+                    .frame(width: liveThumb, height: liveThumb)
+                    .offset(x: thumbCenterX - liveThumb * 0.5)
+                    .animation(.easeOut(duration: 0.12), value: isInteracting)
             }
-            .frame(height: 16)
+            .frame(height: 20)
             .contentShape(Rectangle())
+            .onHover { isHovered = $0 }
             .highPriorityGesture(
                 TapGesture(count: 2).onEnded {
                     activePos = nil
@@ -1506,7 +1946,7 @@ struct PrecisionSliderTrack: View {
                             // anchored so there is zero jump on initial press.
                             nextPos = position
                         } else {
-                            nextPos = Float(min(1, max(0, (val.location.x - thumbDiameter * 0.5) / usableW)))
+                            nextPos = Float(min(1, max(0, (val.location.x - baseThumb * 0.5) / usableW)))
                         }
                         lastDragX = val.location.x
                         activePos = nextPos
@@ -1521,7 +1961,7 @@ struct PrecisionSliderTrack: View {
                     }
             )
         }
-        .frame(height: 16)
+        .frame(height: 20)
     }
 }
 
@@ -1542,13 +1982,27 @@ struct ControlSliderRow: View {
                 Text(control.label)
                     .font(.system(size: 11))
                     .foregroundStyle(.primary.opacity(0.9))
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { onReset() }
                 Spacer()
-                Text(control.text)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                SliderNumericValueView(
+                    displayText: control.text,
+                    rawNumericSeed: SliderNumericValueView.numericSeed(from: control.text, fallback: control.value),
+                    onCommitNumber: { typed in
+                        // Handle normalized [-1, 1] or [0, 1] engine parameters that format as [-100, +100] / [0, 100]
+                        let span = control.max - control.min
+                        let mapped: Float
+                        if span <= 4.0 && abs(typed) > control.max && !control.text.contains(".") {
+                            mapped = typed / 100.0
+                        } else {
+                            mapped = typed
+                        }
+                        let clamped = min(control.max, max(control.min, mapped))
+                        dragPos = nil
+                        onChange(clamped, false)
+                    }
+                )
             }
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) { onReset() }
 
             PrecisionSliderTrack(
                 position: pos,
@@ -1562,6 +2016,14 @@ struct ControlSliderRow: View {
                     onReset()
                 }
             )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(control.label)
+            .accessibilityValue(control.text)
+            .accessibilityAdjustableAction { dir in
+                let step: Float = dir == .increment ? 0.05 : -0.05
+                let nextP = min(1, max(0, pos + step))
+                onChange(sliderValue(control: control, position: nextP), false)
+            }
         }
     }
 }
@@ -1861,20 +2323,6 @@ private final class WeakWindowBox {
     weak var window: NSWindow?
 }
 
-private struct NoWindowDragBackground: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        let view = NonMovableView()
-        view.wantsLayer = false
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {}
-
-    private final class NonMovableView: NSView {
-        override var mouseDownCanMoveWindow: Bool { false }
-    }
-}
-
 // MARK: - DuckSort-style Hover & Press Highlight Button Styles
 
 struct ToolbarHoverButtonStyle: ButtonStyle {
@@ -1894,118 +2342,6 @@ struct ToolbarHoverButtonStyle: ButtonStyle {
             )
             .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
             .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
-            .contentShape(Capsule())
-            .onHover { isHovered = $0 }
-    }
-}
-
-private final class ToolbarMenuActionTarget: NSObject {
-    let handler: () -> Void
-    init(_ handler: @escaping () -> Void) { self.handler = handler }
-    @objc func invoke() { handler() }
-}
-
-private final class FlippedMenuAnchorView: NSView {
-    override var isFlipped: Bool { true }
-}
-
-private struct MenuAnchorRepresentable: NSViewRepresentable {
-    let onView: (NSView) -> Void
-    func makeNSView(context: Context) -> NSView {
-        let v = FlippedMenuAnchorView()
-        DispatchQueue.main.async { onView(v) }
-        return v
-    }
-    func updateNSView(_ nsView: NSView, context: Context) {}
-}
-
-struct ToolbarMoreActionsButton: View {
-    @Bindable var model: DuckDevelopModel
-    @State private var isOpen = false
-    @State private var anchorView: NSView?
-
-    var body: some View {
-        Button {
-            isOpen = true
-            DispatchQueue.main.async {
-                showMenu()
-            }
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(isOpen ? Color.accentColor : .primary)
-        }
-        .buttonStyle(ToolbarHoverButtonStyle(isSelected: isOpen))
-        .background(MenuAnchorRepresentable { anchorView = $0 })
-        .help("More Actions")
-        .accessibilityLabel("More Actions")
-        .accessibilityAddTraits(isOpen ? .isSelected : [])
-    }
-
-    private func makeItem(
-        _ title: String,
-        enabled: Bool = true,
-        destructive: Bool = false,
-        action: @escaping () -> Void
-    ) -> NSMenuItem {
-        let target = ToolbarMenuActionTarget(action)
-        let item = NSMenuItem(title: title, action: #selector(ToolbarMenuActionTarget.invoke), keyEquivalent: "")
-        item.target = target
-        item.representedObject = target
-        item.isEnabled = enabled
-        if destructive {
-            item.attributedTitle = NSAttributedString(
-                string: title,
-                attributes: [.foregroundColor: NSColor.systemRed]
-            )
-        }
-        return item
-    }
-
-    private func showMenu() {
-        defer { isOpen = false }
-        guard let anchor = anchorView else { return }
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-
-        let hasPhoto = model.pairedSource != nil
-        let canMerge = model.filmstrip.compactMap(\.source.rawURL).count >= 2
-
-        menu.addItem(makeItem("Undo (⌘Z)", enabled: hasPhoto) { model.undo() })
-        menu.addItem(makeItem("Redo (⇧⌘Z)", enabled: hasPhoto) { model.redo() })
-        menu.addItem(.separator())
-        menu.addItem(makeItem("Merge to HDR…", enabled: canMerge) {
-            model.mergeMode = 0
-            model.showMergeSheet = true
-        })
-        menu.addItem(makeItem("Merge to Panorama…", enabled: canMerge) {
-            model.mergeMode = 1
-            model.showMergeSheet = true
-        })
-        menu.addItem(makeItem("Plugins…") { model.showExtensionsSheet = true })
-        menu.addItem(makeItem("Open-Source Licenses…") { model.showLicensesSheet = true })
-        menu.addItem(.separator())
-        menu.addItem(makeItem("Save Recipe (⌘S)") { model.saveRecipe() })
-        menu.addItem(makeItem("Revert to Original", destructive: true) { model.resetAll() })
-
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height + 6), in: anchor)
-    }
-}
-
-struct DuckSortFlagButtonStyle: ButtonStyle {
-    let isActive: Bool
-    let activeColor: Color
-    @State private var isHovered = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundStyle(isActive ? activeColor : (isHovered ? Color.accentColor : Color.secondary))
-            .frame(width: 28, height: 28)
-            .background(Color.white.opacity(configuration.isPressed ? 0.16 : 0.07), in: Capsule())
-            .overlay(
-                Capsule()
-                    .stroke(Color.white.opacity(0.12), lineWidth: 1)
-            )
             .contentShape(Capsule())
             .onHover { isHovered = $0 }
     }

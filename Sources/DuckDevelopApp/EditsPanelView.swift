@@ -19,8 +19,10 @@ struct EditsPanelView: View {
     @ObservedObject private var aiModels = AIModelManager.shared
 
     @State private var expanded: Set<String> = [
-        "wb", "tone", "presence", "curve", "levels", "mixer", "grading"
+        "wb", "tone", "presence"
     ]
+    @AppStorage("duckdevelop.editsSoloMode") private var soloMode: Bool = false
+    @State private var showModifiedOnly: Bool = false
     @State private var mixerTab: Int = 0 // 0=Mixer, 1=Point Color
     @State private var mixerViewMode: Int = 0 // 0=HSL, 1=Color
     @State private var hslMode: Int = 0 // 0=Hue, 1=Sat, 2=Lum, 3=All
@@ -30,19 +32,8 @@ struct EditsPanelView: View {
     @State private var draggingGradingLumaRegion: UInt8? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            profileAndPresetHeader
-
-            if let ext = model.extended, model.activeProfile != nil {
-                FloatSliderRow(
-                    label: "Profile Amount",
-                    value: ext.profileAmount,
-                    range: 0...2,
-                    defaultValue: 1,
-                    format: { "\(Int($0 * 100))%" },
-                    onChange: { v, held in model.setEffectExtra("profile_amount", value: v, held: held) }
-                )
-            }
+        VStack(alignment: .leading, spacing: 10) {
+            profileAndLookCard
 
             // 1. White Balance
             panel("wb", title: "White Balance") {
@@ -53,23 +44,42 @@ struct EditsPanelView: View {
             panel("tone", title: "Tone") {
                 HStack(spacing: 6) {
                     Button {
-                        model.applyAutoTone()
+                        model.toggleAutoTone()
                     } label: {
-                        Label("Auto Tone", systemImage: "wand.and.stars")
-                            .font(.system(size: 11, weight: .medium))
-                            .frame(maxWidth: .infinity)
+                        HStack(spacing: 5) {
+                            Image(systemName: "wand.and.stars")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("Auto Tone")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(model.isAutoToneApplied ? Color.black : .primary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .background(
+                            model.isAutoToneApplied ? DuckTheme.editedBadgeFill : DuckTheme.subtleControlFill,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(.plain)
+                    .help(model.isAutoToneApplied ? "Turn Off Auto Tone" : "Auto Enhance Tone")
 
-                    Toggle("HDR", isOn: Binding(
-                        get: { model.isHDR },
-                        set: { model.setHDR($0) }
-                    ))
-                    .toggleStyle(.button)
-                    .controlSize(.small)
-                    .font(.system(size: 11, weight: .medium))
+                    Button {
+                        model.setHDR(!model.isHDR)
+                    } label: {
+                        Text("HDR")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(model.isHDR ? .black : .secondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(
+                                model.isHDR ? Color.white : DuckTheme.subtleControlFill,
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Toggle Extended Dynamic Range (HDR)")
                 }
+
                 controlRow("exposure")
                 controlRow("contrast")
                 controlRow("highlights")
@@ -419,65 +429,145 @@ struct EditsPanelView: View {
                 controlRow("blue_primary_hue")
                 controlRow("blue_primary_saturation")
             }
+
+            if showModifiedOnly && !Self.allPanelIDs.contains(where: { model.isPanelModified($0) }) {
+                VStack(spacing: 6) {
+                    Text("No active adjustments yet")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Button("Show All Sections") {
+                        showModifiedOnly = false
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 18)
+                .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
         }
     }
 
-    // MARK: - Profile & Presets
+    private static let allPanelIDs: [String] = [
+        "wb", "tone", "presence", "curve", "refine", "levels", "mixer", "grading",
+        "detail", "noise", "ai_denoise", "lens", "distortion", "defringe",
+        "vignetting", "transform", "lut", "effects", "calibration"
+    ]
 
-    private var profileAndPresetHeader: some View {
-        HStack(spacing: 6) {
-            Menu {
-                ForEach(model.profiles, id: \.name) { p in
-                    Button(p.name) { model.selectProfile(name: p.name) }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "camera.filters")
-                        .font(.system(size: 10))
-                    Text(model.activeProfile ?? "Profile")
-                        .font(.system(size: 11, weight: .medium))
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
-            }
-            .buttonStyle(.plain)
+    // MARK: - Unified Profile, Presets & View Mode Card (No Loose Floating Pills or Orphan Sliders!)
 
-            Menu {
-                let grouped = Dictionary(grouping: model.presets) { preset in
-                    let g = preset.group.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return g.isEmpty ? "General" : g
-                }
-                let sortedGroups = grouped.keys.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-                ForEach(sortedGroups, id: \.self) { groupName in
-                    let items = (grouped[groupName] ?? []).sorted {
-                        $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-                    }
-                    Menu(groupName) {
-                        ForEach(items, id: \.id) { preset in
-                            Button(preset.name) { model.applyPreset(id: preset.id) }
+    private var profileAndLookCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Menu {
+                    ForEach(model.profiles, id: \.name) { p in
+                        Button {
+                            model.selectProfile(name: p.name)
+                        } label: {
+                            if model.activeProfile == p.name {
+                                Label(p.name, systemImage: "checkmark")
+                            } else {
+                                Text(p.name)
+                            }
                         }
                     }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "camera.filters")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                        Text(model.activeProfile ?? "Color Profile")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5.5)
+                    .background(DuckTheme.subtleControlFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 10))
-                    Text("Presets")
-                        .font(.system(size: 11, weight: .medium))
-                        .fixedSize()
+                .buttonStyle(.plain)
+
+                Menu {
+                    let grouped = Dictionary(grouping: model.presets) { preset in
+                        let g = preset.group.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return g.isEmpty ? "General" : g
+                    }
+                    let sortedGroups = grouped.keys.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+                    ForEach(sortedGroups, id: \.self) { groupName in
+                        let items = (grouped[groupName] ?? []).sorted {
+                            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+                        }
+                        Menu(groupName) {
+                            ForEach(items, id: \.id) { preset in
+                                Button(preset.name) { model.applyPreset(id: preset.id) }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                        Text("Presets")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .fixedSize()
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5.5)
+                    .background(DuckTheme.subtleControlFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                .buttonStyle(.plain)
+
+                Menu {
+                    Toggle("Solo Mode (One Section Open)", isOn: $soloMode)
+                        .onChange(of: soloMode) { _, on in
+                            if on, let keep = Self.allPanelIDs.first(where: { expanded.contains($0) }) {
+                                expanded = [keep]
+                            }
+                        }
+                    Toggle("Show Edited Sections Only", isOn: $showModifiedOnly)
+                    Divider()
+                    Button("Expand Core (WB, Tone, Presence)") {
+                        showModifiedOnly = false
+                        expanded = ["wb", "tone", "presence"]
+                    }
+                    Button("Collapse All Sections") {
+                        showModifiedOnly = false
+                        expanded.removeAll()
+                    }
+                } label: {
+                    Image(systemName: showModifiedOnly ? "line.3.horizontal.decrease.circle.fill" : "slider.horizontal.2.square")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle((soloMode || showModifiedOnly) ? DuckTheme.editedBadgeFill : .secondary)
+                        .frame(width: 26, height: 26)
+                        .background(DuckTheme.subtleControlFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Panel Layout Options (Solo Mode & Edited Filter)")
             }
-            .buttonStyle(.plain)
+
+            if let ext = model.extended, model.activeProfile != nil, abs(ext.profileAmount - 1.0) > 0.001 || expanded.contains("wb") {
+                FloatSliderRow(
+                    label: "Profile Intensity",
+                    value: ext.profileAmount,
+                    range: 0...2,
+                    defaultValue: 1,
+                    format: { "\(Int($0 * 100))%" },
+                    onChange: { v, held in model.setEffectExtra("profile_amount", value: v, held: held) }
+                )
+            }
         }
+        .padding(11)
+        .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
+        )
     }
 
     // MARK: - White Balance (Gradient Tracks + Auto + Eyedropper)
@@ -841,24 +931,19 @@ struct EditsPanelView: View {
                                 }
                             )
                             .frame(width: 96, height: 96)
-                            Slider(
-                                value: Binding(
-                                    get: { Double(mid.luminance) },
-                                    set: {
-                                        let isHeld = (draggingGradingLumaRegion == mid.index)
-                                        model.setGradingWheel(region: mid.index, hue: mid.hue, saturation: mid.saturation, luminance: Float($0), held: isHeld)
-                                    }
-                                ),
-                                in: -1...1,
-                                onEditingChanged: { editing in
-                                    draggingGradingLumaRegion = editing ? mid.index : nil
-                                    if !editing {
-                                        model.setGradingWheel(region: mid.index, hue: mid.hue, saturation: mid.saturation, luminance: mid.luminance, held: false)
-                                    }
+                            PrecisionSliderTrack(
+                                position: DevelopMath.normalizedPosition(value: mid.luminance, min: -1, max: 1),
+                                defaultPosition: 0.5,
+                                onDrag: { p, held in
+                                    let lum = DevelopMath.valueFromPosition(position: p, min: -1, max: 1)
+                                    model.setGradingWheel(region: mid.index, hue: mid.hue, saturation: mid.saturation, luminance: lum, held: held)
+                                },
+                                onReset: {
+                                    model.setGradingWheel(region: mid.index, hue: mid.hue, saturation: mid.saturation, luminance: 0, held: false)
                                 }
                             )
                             .frame(width: 96)
-                            .controlSize(.mini)
+                            .help("Midtones Luminance (double-click to reset)")
                         }
 
                         HStack(spacing: 12) {
@@ -880,24 +965,19 @@ struct EditsPanelView: View {
                                         }
                                     )
                                     .frame(width: 96, height: 96)
-                                    Slider(
-                                        value: Binding(
-                                            get: { Double(w.luminance) },
-                                            set: {
-                                                let isHeld = (draggingGradingLumaRegion == w.index)
-                                                model.setGradingWheel(region: w.index, hue: w.hue, saturation: w.saturation, luminance: Float($0), held: isHeld)
-                                            }
-                                        ),
-                                        in: -1...1,
-                                        onEditingChanged: { editing in
-                                            draggingGradingLumaRegion = editing ? w.index : nil
-                                            if !editing {
-                                                model.setGradingWheel(region: w.index, hue: w.hue, saturation: w.saturation, luminance: w.luminance, held: false)
-                                            }
+                                    PrecisionSliderTrack(
+                                        position: DevelopMath.normalizedPosition(value: w.luminance, min: -1, max: 1),
+                                        defaultPosition: 0.5,
+                                        onDrag: { p, held in
+                                            let lum = DevelopMath.valueFromPosition(position: p, min: -1, max: 1)
+                                            model.setGradingWheel(region: w.index, hue: w.hue, saturation: w.saturation, luminance: lum, held: held)
+                                        },
+                                        onReset: {
+                                            model.setGradingWheel(region: w.index, hue: w.hue, saturation: w.saturation, luminance: 0, held: false)
                                         }
                                     )
                                     .frame(width: 96)
-                                    .controlSize(.mini)
+                                    .help("\(label) Luminance (double-click to reset)")
                                 }
                             }
                         }
@@ -1153,57 +1233,102 @@ struct EditsPanelView: View {
         }
     }
 
-    private func panel<Content: View>(_ id: String, title: String, @ViewBuilder content: () -> Content) -> some View {
-        let isOpen = expanded.contains(id)
-        let isEnabled = model.isPanelEnabled(id)
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Button {
+    @ViewBuilder
+    private func panel<Content: View>(_ id: String, title: String, @ViewBuilder content: @escaping () -> Content) -> some View {
+        let isModified = model.isPanelModified(id)
+        if !showModifiedOnly || isModified {
+            EditsSectionCard(
+                id: id,
+                title: title,
+                isOpen: showModifiedOnly || expanded.contains(id),
+                isEnabled: model.isPanelEnabled(id),
+                isModified: isModified,
+                onToggleOpen: {
+                    if showModifiedOnly { return }
                     withAnimation(.easeInOut(duration: 0.16)) {
-                        if isOpen { expanded.remove(id) } else { expanded.insert(id) }
+                        if expanded.contains(id) {
+                            expanded.remove(id)
+                        } else if soloMode {
+                            expanded = [id]
+                        } else {
+                            expanded.insert(id)
+                        }
                     }
-                } label: {
-                    HStack(spacing: 4) {
+                },
+                onToggleEnabled: { on in
+                    model.setPanelEnabled(id, enabled: on)
+                },
+                onReset: {
+                    model.resetPanel(id)
+                },
+                content: content
+            )
+        }
+    }
+}
+
+private struct EditsSectionCard<Content: View>: View {
+    let id: String
+    let title: String
+    let isOpen: Bool
+    let isEnabled: Bool
+    let isModified: Bool
+    let onToggleOpen: () -> Void
+    let onToggleEnabled: (Bool) -> Void
+    let onReset: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Button(action: onToggleOpen) {
+                    HStack(spacing: 6) {
                         Text(title)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(isEnabled ? .secondary : .tertiary)
-                            .textCase(.uppercase)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(isEnabled ? .primary : .tertiary)
+                        if isModified {
+                            Circle()
+                                .fill(isEnabled ? DuckTheme.editedBadgeFill : Color.secondary)
+                                .frame(width: 5.5, height: 5.5)
+                                .accessibilityLabel("Modified")
+                        }
                         Spacer(minLength: 4)
                     }
+                    .frame(minHeight: 24)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
                 Toggle("", isOn: Binding(
-                    get: { model.isPanelEnabled(id) },
-                    set: { model.setPanelEnabled(id, enabled: $0) }
+                    get: { isEnabled },
+                    set: { onToggleEnabled($0) }
                 ))
                 .toggleStyle(.switch)
                 .labelsHidden()
                 .controlSize(.mini)
                 .help(isEnabled ? "Bypass \(title)" : "Enable \(title)")
+                .accessibilityLabel("Enable \(title)")
 
-                Button {
-                    model.resetPanel(id)
-                } label: {
+                Button(action: onReset) {
                     Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.tertiary)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(isModified ? .secondary : .tertiary)
+                        .frame(width: 22, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("Reset \(title)")
+                .accessibilityLabel("Reset \(title)")
 
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        if isOpen { expanded.remove(id) } else { expanded.insert(id) }
-                    }
-                } label: {
+                Button(action: onToggleOpen) {
                     Image(systemName: isOpen ? "chevron.down" : "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.tertiary)
-                        .frame(width: 12)
+                        .frame(width: 16, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(isOpen ? "Collapse \(title)" : "Expand \(title)")
             }
 
             if isOpen {
@@ -1212,12 +1337,91 @@ struct EditsPanelView: View {
                     .disabled(!isEnabled)
             }
         }
-        .padding(14)
-        .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(.white.opacity(0.07), lineWidth: 0.7)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
         )
+    }
+}
+
+// MARK: - Click-to-Type Inline Numeric Slider Readout
+
+struct SliderNumericValueView: View {
+    let displayText: String
+    let rawNumericSeed: String
+    let onCommitNumber: (Float) -> Void
+
+    @State private var isEditing = false
+    @State private var draftText = ""
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        if isEditing {
+            TextField("", text: $draftText)
+                .textFieldStyle(.plain)
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .multilineTextAlignment(.trailing)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .frame(width: 58)
+                .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .strokeBorder(Color.accentColor, lineWidth: 1)
+                )
+                .focused($isFocused)
+                .onSubmit { commit() }
+                .onExitCommand { cancel() }
+                .onChange(of: isFocused) { _, focused in
+                    if !focused && isEditing {
+                        commit()
+                    }
+                }
+        } else {
+            Button {
+                draftText = rawNumericSeed
+                isEditing = true
+                DispatchQueue.main.async {
+                    isFocused = true
+                }
+            } label: {
+                Text(displayText)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1.5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Click to type an exact value")
+        }
+    }
+
+    private func commit() {
+        defer { isEditing = false }
+        let cleaned = draftText
+            .replacingOccurrences(of: ",", with: ".")
+            .filter { $0.isNumber || $0 == "-" || $0 == "+" || $0 == "." }
+        if let val = Float(cleaned), val.isFinite {
+            onCommitNumber(val)
+        }
+    }
+
+    private func cancel() {
+        isEditing = false
+    }
+
+    static func numericSeed(from formatted: String, fallback: Float) -> String {
+        let cleaned = formatted
+            .replacingOccurrences(of: ",", with: ".")
+            .filter { $0.isNumber || $0 == "-" || $0 == "." }
+        if Float(cleaned) != nil && !cleaned.isEmpty {
+            return cleaned
+        }
+        return String(format: "%.2f", fallback)
     }
 }
 
@@ -1241,13 +1445,18 @@ struct GradientControlSliderRow: View {
                 Text(control.label)
                     .font(.system(size: 11))
                     .foregroundStyle(.primary.opacity(0.9))
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { onReset() }
                 Spacer()
-                Text(control.text)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                SliderNumericValueView(
+                    displayText: control.text,
+                    rawNumericSeed: SliderNumericValueView.numericSeed(from: control.text, fallback: control.value),
+                    onCommitNumber: { typed in
+                        let clamped = min(control.max, max(control.min, typed))
+                        onChange(clamped, false)
+                    }
+                )
             }
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) { onReset() }
 
             PrecisionSliderTrack(
                 position: position,
@@ -1262,6 +1471,14 @@ struct GradientControlSliderRow: View {
                     onReset()
                 }
             )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(control.label)
+            .accessibilityValue(control.text)
+            .accessibilityAdjustableAction { dir in
+                let step: Float = dir == .increment ? 0.05 : -0.05
+                let nextP = min(1, max(0, position + step))
+                onChange(sliderValue(control: control, position: nextP), false)
+            }
         }
     }
 }
@@ -1274,12 +1491,14 @@ struct FloatSliderRow: View {
     let range: ClosedRange<Float>
     let defaultValue: Float
     let format: (Float) -> String
+    var parseTyped: ((Float) -> Float)? = nil
     let onChange: (Float, Bool) -> Void
 
     @State private var localVal: Float?
 
     var body: some View {
         let shown = localVal ?? value
+        let formatted = format(shown)
         let pos = DevelopMath.normalizedPosition(value: shown, min: range.lowerBound, max: range.upperBound)
         let fillAnchorPos: Float = (range.lowerBound < 0 && range.upperBound > 0)
             ? DevelopMath.normalizedPosition(value: 0, min: range.lowerBound, max: range.upperBound)
@@ -1289,15 +1508,38 @@ struct FloatSliderRow: View {
                 Text(label)
                     .font(.system(size: 11))
                     .foregroundStyle(.primary.opacity(0.9))
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        localVal = nil
+                        onChange(defaultValue, false)
+                    }
                 Spacer()
-                Text(format(shown))
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                localVal = nil
-                onChange(defaultValue, false)
+                SliderNumericValueView(
+                    displayText: formatted,
+                    rawNumericSeed: SliderNumericValueView.numericSeed(from: formatted, fallback: shown),
+                    onCommitNumber: { typed in
+                        // If formatted display is a 0–100 / 0–200 percentage/integer representation of a -1...1 or 0...2 slider,
+                        // map typed display units back into `range` automatically!
+                        let span = range.upperBound - range.lowerBound
+                        let mappedVal: Float
+                        if let parseTyped {
+                            mappedVal = parseTyped(typed)
+                        } else if span <= 4.0 && abs(typed) > range.upperBound && (formatted.contains("%") || abs(range.upperBound) <= 2.0) {
+                            if formatted.contains("°") && range.upperBound <= 1.0 {
+                                mappedVal = typed / 360.0
+                            } else {
+                                mappedVal = typed / 100.0
+                            }
+                        } else if formatted.contains("°") && range.upperBound == 1.0 && range.lowerBound == 0.0 {
+                            mappedVal = typed / 360.0
+                        } else {
+                            mappedVal = typed
+                        }
+                        let clamped = min(range.upperBound, max(range.lowerBound, mappedVal))
+                        localVal = nil
+                        onChange(clamped, false)
+                    }
+                )
             }
 
             PrecisionSliderTrack(
@@ -1313,6 +1555,15 @@ struct FloatSliderRow: View {
                     onChange(defaultValue, false)
                 }
             )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+            .accessibilityValue(formatted)
+            .accessibilityAdjustableAction { dir in
+                let step: Float = dir == .increment ? 0.05 : -0.05
+                let nextP = min(1, max(0, pos + step))
+                let mapped = DevelopMath.valueFromPosition(position: nextP, min: range.lowerBound, max: range.upperBound)
+                onChange(mapped, false)
+            }
         }
     }
 }

@@ -12,44 +12,160 @@ import SwiftUI
 
 struct ScopeHUDView: View {
     let scope: ScopeData?
+    var exifSummary: String = ""
+    @Binding var showShadowClipping: Bool
+    @Binding var showHighlightClipping: Bool
+
+    private var hasShadowClip: Bool {
+        (scope?.shadowClipFraction ?? 0) > 0.0005
+    }
+
+    private var hasHighlightClip: Bool {
+        (scope?.highlightClipFraction ?? 0) > 0.0005
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("HISTOGRAM")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 7) {
+            // Explicit Shadows & Highlights clipping reveal header (Histogram only — Waveform removed)
+            HStack(spacing: 8) {
+                clippingRevealButton(
+                    title: "Shadows",
+                    symbol: "circle.lefthalf.filled.righthalf.striped.horizontal.inverse",
+                    iconLeading: true,
+                    isShadow: true,
+                    isActive: showShadowClipping,
+                    isClipping: hasShadowClip
+                ) {
+                    showShadowClipping.toggle()
+                }
+
+                Spacer(minLength: 4)
+
+                clippingRevealButton(
+                    title: "Highlights",
+                    symbol: "circle.lefthalf.striped.horizontal",
+                    iconLeading: false,
+                    isShadow: false,
+                    isActive: showHighlightClipping,
+                    isClipping: hasHighlightClip
+                ) {
+                    showHighlightClipping.toggle()
+                }
+            }
+
             histogramCanvas
+                .frame(height: 82)
+                .background(Color.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.07), lineWidth: 0.75)
+                )
+
+            if !exifSummary.isEmpty {
+                Text(exifSummary)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 2)
+            }
         }
-        .padding(12)
-        .background(Color.black.opacity(0.26), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(9)
+        .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.white.opacity(0.08), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
         )
+    }
+
+    private func clippingRevealButton(
+        title: String,
+        symbol: String,
+        iconLeading: Bool,
+        isShadow: Bool,
+        isActive: Bool,
+        isClipping: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let activeColor = isShadow
+            ? Color(red: 0.12, green: 0.50, blue: 0.98)
+            : Color(red: 0.92, green: 0.22, blue: 0.24)
+        return Button(action: action) {
+            HStack(spacing: 4.5) {
+                if iconLeading {
+                    Image(systemName: symbol)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(isActive ? .white : (isClipping ? activeColor : .secondary))
+                }
+                Text(title)
+                    .font(.system(size: 10.5, weight: isActive ? .semibold : .medium))
+                    .foregroundStyle(isActive ? .white : .primary.opacity(0.86))
+                    .lineLimit(1)
+                if !iconLeading {
+                    Image(systemName: symbol)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(isActive ? .white : (isClipping ? activeColor : .secondary))
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                isActive ? activeColor : Color.white.opacity(0.07),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isActive ? Color.white.opacity(0.32) : (isClipping ? activeColor.opacity(0.55) : Color.white.opacity(0.09)),
+                        lineWidth: 0.75
+                    )
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(
+            isShadow
+                ? "Reveal Shadow Clipping on Photo (J) — highlights crushed black pixels in blue"
+                : "Reveal Highlight Clipping on Photo (J) — highlights blown white pixels in red"
+        )
+        .accessibilityLabel(isShadow ? "Reveal Shadow Clipping" : "Reveal Highlight Clipping")
+        .accessibilityValue(isActive ? "On" : (isClipping ? "Clipping detected, Off" : "Off"))
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
     private var histogramCanvas: some View {
         Canvas { ctx, size in
+            for q in 1...3 {
+                let x = size.width * CGFloat(q) / 4.0
+                var rule = Path()
+                rule.move(to: CGPoint(x: x, y: 0))
+                rule.addLine(to: CGPoint(x: x, y: size.height))
+                ctx.stroke(rule, with: .color(.white.opacity(0.05)), lineWidth: 0.75)
+            }
             guard let s = scope else { return }
-            func draw(_ bins: [Float], color: Color) {
+            let topInset: CGFloat = 8
+            let usableH = max(12, size.height - topInset)
+            func draw(_ bins: [Float], color: Color, fillAlpha: Double, lineAlpha: Double) {
                 guard bins.count > 1 else { return }
                 var p = Path()
                 p.move(to: CGPoint(x: 0, y: size.height))
                 let step = size.width / CGFloat(bins.count - 1)
                 for (i, v) in bins.enumerated() {
-                    p.addLine(to: CGPoint(x: CGFloat(i) * step, y: size.height - CGFloat(v) * size.height * 0.92))
+                    p.addLine(to: CGPoint(x: CGFloat(i) * step, y: size.height - CGFloat(v) * usableH))
                 }
                 p.addLine(to: CGPoint(x: size.width, y: size.height))
                 p.closeSubpath()
-                ctx.fill(p, with: .color(color.opacity(0.24)))
-                ctx.stroke(p, with: .color(color.opacity(0.85)), lineWidth: 0.9)
+                ctx.fill(p, with: .color(color.opacity(fillAlpha)))
+                ctx.stroke(p, with: .color(color.opacity(lineAlpha)), lineWidth: 1.0)
             }
-            draw(s.redHist, color: .red)
-            draw(s.greenHist, color: .green)
-            draw(s.blueHist, color: .blue)
-            draw(s.lumaHist, color: .white.opacity(0.5))
+            draw(s.redHist, color: Color(red: 1.0, green: 0.32, blue: 0.32), fillAlpha: 0.18, lineAlpha: 0.72)
+            draw(s.greenHist, color: Color(red: 0.30, green: 0.92, blue: 0.48), fillAlpha: 0.16, lineAlpha: 0.68)
+            draw(s.blueHist, color: Color(red: 0.34, green: 0.60, blue: 1.0), fillAlpha: 0.18, lineAlpha: 0.75)
+            draw(s.lumaHist, color: .white, fillAlpha: 0.12, lineAlpha: 0.62)
         }
-        .frame(height: 88)
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .accessibilityLabel("RGB and Luminance Histogram")
     }
 }
 

@@ -30,35 +30,56 @@ struct MergeSheetView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Image(systemName: model.mergeMode == 0 ? "camera.filters" : "pano")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-                Text(model.mergeMode == 0 ? "Merge to HDR" : "Merge to Panorama")
-                    .font(.system(size: 15, weight: .semibold))
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(DuckTheme.rawBadgeFill.opacity(0.20))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: model.mergeMode == 0 ? "camera.filters" : "pano")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(model.mergeMode == 0 ? "Merge to HDR" : "Merge to Panorama")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text(model.mergeMode == 0
+                         ? "Combine bracketed RAW exposures into a 32-bit linear DNG"
+                         : "Stitch overlapping RAW frames into a seamless DNG panorama")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Text("\(selectedURLs.count) / \(rawItems.count) RAWs")
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(DuckTheme.subtleControlFill, in: Capsule())
             }
 
             if rawItems.count < 2 {
                 Text("Open a folder or select at least 2 RAW photos in the filmstrip to merge.")
                     .font(.system(size: 12))
                     .foregroundStyle(.orange)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
+                    )
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("Frames to Merge")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 12, weight: .semibold))
                         Spacer()
                         Button("All") {
                             selectedPaths = Set(rawItems.compactMap { $0.source.rawURL?.path })
                         }
                         .buttonStyle(.plain)
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(Color.accentColor)
                         Text("•").foregroundStyle(.secondary.opacity(0.5))
                         Button("None") {
@@ -86,35 +107,45 @@ struct MergeSheetView: View {
                                                 Image(nsImage: thumb)
                                                     .resizable()
                                                     .aspectRatio(contentMode: .fill)
-                                                    .frame(width: 28, height: 22)
-                                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                                    .frame(width: 30, height: 22)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                                             }
                                             Text(url.lastPathComponent)
-                                                .font(.system(size: 11.5))
+                                                .font(.system(size: 11.5, weight: isOn ? .medium : .regular))
                                                 .lineLimit(1)
                                             Spacer()
+                                            Text("RAW")
+                                                .font(.system(size: 9, weight: .bold))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 1)
+                                                .background(DuckTheme.rawBadgeFill, in: RoundedRectangle(cornerRadius: 3))
                                         }
                                         .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(isOn ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                                        .padding(.vertical, 5)
+                                        .background(isOn ? Color.accentColor.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
                         }
                     }
-                    .frame(maxHeight: 150)
+                    .frame(maxHeight: 156)
                 }
                 .padding(12)
-                .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
+                )
             }
 
             if model.mergeMode == 0 {
                 VStack(alignment: .leading, spacing: 10) {
-                    Toggle("Auto Align", isOn: $align)
+                    Toggle("Auto Align Frames", isOn: $align)
                         .font(.system(size: 12))
                     HStack {
-                        Text("Deghost")
+                        Text("Deghosting")
                             .font(.system(size: 12))
                         Spacer()
                         Picker("Deghost", selection: $deghost) {
@@ -129,7 +160,11 @@ struct MergeSheetView: View {
                     }
                 }
                 .padding(12)
-                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
+                )
             } else {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
@@ -150,7 +185,11 @@ struct MergeSheetView: View {
                         .font(.system(size: 12))
                 }
                 .padding(12)
-                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
+                )
             }
 
             if model.isMerging {
@@ -167,9 +206,14 @@ struct MergeSheetView: View {
                     ProgressView(value: model.mergeProgress, total: 1.0)
                         .progressViewStyle(.linear)
                 }
+                .padding(10)
+                .background(DuckTheme.cardFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
-            Divider().opacity(0.25)
+            Rectangle()
+                .fill(Color.white.opacity(0.07))
+                .frame(height: 0.75)
+                .padding(.top, 2)
 
             HStack {
                 Button("Cancel") { dismiss() }
@@ -184,12 +228,14 @@ struct MergeSheetView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(DuckTheme.rawBadgeFill)
                 .disabled(selectedURLs.count < 2 || model.isMerging)
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(20)
-        .frame(width: 440)
+        .padding(18)
+        .frame(width: 468)
+        .background(DuckTheme.inspectorBackground)
         .onAppear {
             if selectedPaths.isEmpty {
                 selectedPaths = Set(rawItems.prefix(rawItems.count <= 8 ? rawItems.count : 0).compactMap { $0.source.rawURL?.path })

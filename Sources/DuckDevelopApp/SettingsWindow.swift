@@ -185,15 +185,18 @@ private struct DuckDevelopSettingsRootView: View {
 
 private struct SettingsGeneralPane: View {
     @Bindable var model: DuckDevelopModel
-    @AppStorage("duckdevelop.defaultShowScopeHUD") private var defaultShowScopeHUD = false
+    @AppStorage("duckdevelop.defaultShowScopeHUD") private var defaultShowScopeHUD = true
+    @AppStorage("duckdevelop.editsSoloMode") private var editsSoloMode = false
 
     var body: some View {
         Form {
             Section {
-                Toggle("Show Scope HUD by default", isOn: $defaultShowScopeHUD)
+                Toggle("Show Histogram & EXIF Scope HUD by default", isOn: $defaultShowScopeHUD)
                     .onChange(of: defaultShowScopeHUD) { _, newValue in
                         model.showScopeHUD = newValue
                     }
+
+                Toggle("Solo Mode in Edits panel (expand one section at a time)", isOn: $editsSoloMode)
 
                 LabeledContent("Default Crop Ratio") {
                     Text("Original")
@@ -229,6 +232,7 @@ private struct SettingsGeneralPane: View {
 
 private struct SettingsExportPane: View {
     @Bindable var model: DuckDevelopModel
+    @ObservedObject private var aiModels = AIModelManager.shared
 
     var body: some View {
         Form {
@@ -241,21 +245,77 @@ private struct SettingsExportPane: View {
                 .pickerStyle(.menu)
 
                 if model.exportFormat == .jpeg || model.exportFormat == .heif || model.exportFormat == .jxl {
-                    LabeledContent("Quality") {
-                        HStack(spacing: 10) {
-                            Slider(value: $model.exportQuality, in: 50...100)
-                                .frame(width: 220)
-                            Text("\(Int(model.exportQuality.rounded()))%")
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                                .frame(width: 40, alignment: .trailing)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Quality")
+                            Spacer()
+                            HStack(spacing: 4) {
+                                ForEach([80, 92, 100], id: \.self) { preset in
+                                    let active = Int(model.exportQuality.rounded()) == preset
+                                    Button("\(preset)%") {
+                                        model.exportQuality = Double(preset)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .tint(active ? .accentColor : nil)
+                                }
+                            }
+                            SliderNumericValueView(
+                                displayText: "\(Int(model.exportQuality.rounded()))%",
+                                rawNumericSeed: "\(Int(model.exportQuality.rounded()))",
+                                onCommitNumber: { typed in
+                                    model.exportQuality = Double(min(100, max(50, typed)).rounded())
+                                }
+                            )
+                            .frame(width: 56, alignment: .trailing)
                         }
+
+                        PrecisionSliderTrack(
+                            position: DevelopMath.normalizedPosition(value: Float(model.exportQuality), min: 50, max: 100),
+                            defaultPosition: 0,
+                            onDrag: { p, _ in
+                                let mapped = DevelopMath.valueFromPosition(position: p, min: 50, max: 100)
+                                model.exportQuality = Double(mapped.rounded())
+                            },
+                            onReset: {
+                                model.exportQuality = 92
+                            }
+                        )
+                    }
+                } else {
+                    LabeledContent("Bit Depth") {
+                        Text("16-bit Lossless")
+                            .foregroundStyle(.secondary)
                     }
                 }
             } header: {
-                Text("Output")
+                Text("Format & Quality")
             } footer: {
-                Text("Supported export formats are JPEG, HEIF (.heic), TIFF (16-bit), and JPEG XL. Existing PNG, HEIC, and HIF files can still be opened and edited.")
+                Text("Supported export formats are JPEG, HEIF (.heic), TIFF (16-bit), and JPEG XL. Click the percentage to type an exact value or double-click the slider to reset to 92%.")
+            }
+
+            Section {
+                Picker("AI Super Resolution", selection: $model.exportSuperRes) {
+                    ForEach(SuperResolutionMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if model.exportSuperRes != .off && !aiModels.isInstalled(.superResolution) {
+                    AIModelDownloadRow(pack: .superResolution)
+                }
+
+                Picker("Sky & Gradient Debanding", selection: $model.exportDeband) {
+                    ForEach(DebandLevel.allCases) { level in
+                        Text(level.rawValue).tag(level)
+                    }
+                }
+                .pickerStyle(.segmented)
+            } header: {
+                Text("Export Enhancements")
+            } footer: {
+                Text("Super Resolution upscales exported photos 2× or 4× on Apple Silicon; Debanding eliminates 8-bit sky and gradient banding with zero model download.")
             }
 
             Section {
@@ -433,14 +493,18 @@ private struct SettingsAIModelsPane: View {
             }
 
             Section {
-                LabeledContent("Supported Files") {
-                    Text("RAW only (.RAF, .DNG, .ARW, .CR3)")
+                LabeledContent("RAW AI Denoise") {
+                    Text(".RAF, .DNG, .ARW, .CR3, .NEF & all supported RAWs")
+                        .foregroundStyle(.secondary)
+                }
+                LabeledContent("Rendered AI Denoise") {
+                    Text("JPEG, HEIC & TIFF via NIND UTNet")
                         .foregroundStyle(.secondary)
                 }
             } header: {
-                Text("AI Denoise Preview")
+                Text("AI Denoise Coverage")
             } footer: {
-                Text("Check fine detail at 100% zoom when evaluating denoise strength.")
+                Text("Rendered AI Denoise previews live on the Metal canvas; RAW sensor AI Denoise renders at full resolution on Export.")
             }
         }
         .formStyle(.grouped)
@@ -465,12 +529,16 @@ private struct SettingsShortcutsPane: View {
             }
 
             Section("Editing") {
-                shortcutRow("Undo", "⌘Z")
-                shortcutRow("Redo", "⇧⌘Z")
+                shortcutRow("Undo / Redo", "⌘Z  /  ⇧⌘Z")
+                shortcutRow("Copy / Paste adjustments", "⇧⌘C  /  ⇧⌘V")
+                shortcutRow("Switch Inspector tabs (Edits → History)", "⌘1 – ⌘6")
                 shortcutRow("White Balance Eyedropper", "W")
                 shortcutRow("Cycle Before / After", "\\")
+                shortcutRow("Toggle Shadow & Highlight Clipping", "J  (or ⌥⌘J)")
                 shortcutRow("Toggle Mask Overlay (Masks tab)", "O")
-                shortcutRow("Shrink / Grow Mask Brush", "[  /  ]")
+                shortcutRow("Shrink / Grow Active Brush (Masks & Repair)", "[  /  ]")
+                shortcutRow("Type exact slider value", "Click Numeric Readout")
+                shortcutRow("Fine slider scrub / Reset slider", "Hold ⇧  /  Double-Click")
                 shortcutRow("Apply Crop / Cancel Tool", "Return  /  Esc")
                 shortcutRow("Save .duckdevelop recipe", "⌘S")
                 shortcutRow("Export photo", "⇧⌘E")
@@ -478,9 +546,10 @@ private struct SettingsShortcutsPane: View {
 
             Section("Navigation & View") {
                 shortcutRow("Previous / Next photo", "←  /  →  (or ⌘←  /  ⌘→)")
+                shortcutRow("Show / Hide Filmstrip", "F  (or ⇧⌘F)")
                 shortcutRow("Zoom In / Out / Fit", "⌘+  /  ⌘-  /  ⌘0")
-                shortcutRow("Zoom canvas", "Scroll Wheel")
-                shortcutRow("Pan while zoomed (Masks tab)", "Hold Space + Drag")
+                shortcutRow("Zoom canvas", "Scroll Wheel / Trackpad Pinch")
+                shortcutRow("Pan while zoomed (any tool)", "Hold Space + Drag")
                 shortcutRow("Show / Hide Inspector", "⌥⌘I")
                 shortcutRow("Open Settings", "⌘,")
             }

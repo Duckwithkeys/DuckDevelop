@@ -74,7 +74,7 @@ struct CanvasInteractiveOverlay: View {
                     },
                     onCommit: { model.commitCropAndReturn() }
                 )
-                .allowsHitTesting(!pickerActive)
+                .allowsHitTesting(!pickerActive && !model.isSpacePanning)
             }
 
             // 2. Masking Overlay (On-Demand Mask Overlay + Live Brush Cursor + Exact Gradient Handles)
@@ -87,6 +87,7 @@ struct CanvasInteractiveOverlay: View {
             if model.isWBEyedropperActive {
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())
+                    .duckCanvasCursor(.crosshair)
                     .onTapGesture { loc in
                         let nx = (loc.x - imageRect.minX) / max(1, imageRect.width)
                         let ny = (loc.y - imageRect.minY) / max(1, imageRect.height)
@@ -94,12 +95,9 @@ struct CanvasInteractiveOverlay: View {
                         model.pickWBAtNormalizedPoint(nx, ny)
                     }
                     .overlay(alignment: .top) {
-                        Label("Click any neutral grey or white area to set White Balance (Esc to cancel)", systemImage: "eyedropper")
-                            .font(.system(size: 11, weight: .medium))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .padding(.top, 64)
+                        CanvasToolHUD {
+                            Label("Click any neutral grey or white area to set White Balance  •  Esc to cancel", systemImage: "eyedropper")
+                        }
                     }
             }
 
@@ -107,6 +105,7 @@ struct CanvasInteractiveOverlay: View {
             if model.isPointColorPickerActive {
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())
+                    .duckCanvasCursor(.crosshair)
                     .onTapGesture { loc in
                         let nx = (loc.x - imageRect.minX) / max(1, imageRect.width)
                         let ny = (loc.y - imageRect.minY) / max(1, imageRect.height)
@@ -114,12 +113,9 @@ struct CanvasInteractiveOverlay: View {
                         model.addPointColorAtNormalizedPoint(nx, ny)
                     }
                     .overlay(alignment: .top) {
-                        Label("Click any color on the photo to add a Point Color swatch", systemImage: "eyedropper")
-                            .font(.system(size: 11, weight: .medium))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .padding(.top, 64)
+                        CanvasToolHUD {
+                            Label("Click any color on the photo to add a Point Color swatch  •  Esc to cancel", systemImage: "eyedropper")
+                        }
                     }
             }
 
@@ -127,6 +123,7 @@ struct CanvasInteractiveOverlay: View {
             if model.isColorRangePickerActive {
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())
+                    .duckCanvasCursor(.crosshair)
                     .onTapGesture { loc in
                         let nx = (loc.x - imageRect.minX) / max(1, imageRect.width)
                         let ny = (loc.y - imageRect.minY) / max(1, imageRect.height)
@@ -134,13 +131,9 @@ struct CanvasInteractiveOverlay: View {
                         model.addColorRangeMaskAtNormalizedPoint(nx, ny)
                     }
                     .overlay(alignment: .top) {
-                        Label("Click any color to sample a Color Range mask (Esc to cancel)", systemImage: "eyedropper.halffull")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Color.black.opacity(0.7), in: Capsule())
-                            .padding(.top, 64)
+                        CanvasToolHUD {
+                            Label("Click any color to sample a Color Range mask  •  Esc to cancel", systemImage: "eyedropper.halffull")
+                        }
                     }
             }
 
@@ -232,18 +225,15 @@ struct CanvasInteractiveOverlay: View {
                         .allowsHitTesting(false)
                     }
                 }
+                .duckCanvasCursor(.resizeUpDown)
                 .overlay(alignment: .top) {
                     let text = tatChannel.map { ch -> String in
                         let s = Int((tatLiveValue * 100).rounded())
                         return "\(names[Int(ch)]) \(compName): \(s > 0 ? "+\(s)" : "\(s)")"
                     } ?? "Drag up/down on any color to adjust \(compName)  •  Esc to exit"
-                    Label(text, systemImage: "arrow.up.and.down.circle")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color.black.opacity(0.68), in: Capsule())
-                        .padding(.top, 64)
+                    CanvasToolHUD {
+                        Label(text, systemImage: "arrow.up.and.down.circle")
+                    }
                 }
             }
 
@@ -339,6 +329,7 @@ struct CanvasInteractiveOverlay: View {
                         .allowsHitTesting(false)
                     }
                 }
+                .duckCanvasCursor(.resizeUpDown)
                 .overlay(alignment: .top) {
                     let text: String = {
                         if curveTATPointIndex != nil {
@@ -346,13 +337,9 @@ struct CanvasInteractiveOverlay: View {
                         }
                         return "Drag up/down on any tone to adjust the Point Curve  •  Esc to exit"
                     }()
-                    Label(text, systemImage: "arrow.up.and.down.circle")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color.black.opacity(0.68), in: Capsule())
-                        .padding(.top, 64)
+                    CanvasToolHUD {
+                        Label(text, systemImage: "arrow.up.and.down.circle")
+                    }
                 }
             }
 
@@ -403,59 +390,50 @@ struct CanvasInteractiveOverlay: View {
                     }
                 }
                 .overlay(alignment: .top) {
-                    HStack(spacing: 10) {
+                    CanvasToolHUD {
                         if model.isEncodingSAM {
                             ProgressView().controlSize(.small)
                             Text(model.aiMaskProgressLabel.isEmpty ? "Encoding image…" : model.aiMaskProgressLabel)
-                                .font(.system(size: 11, weight: .medium))
                             if let pct = model.aiMaskProgress {
                                 ProgressView(value: pct)
                                     .progressViewStyle(.linear)
-                                    .frame(width: 72)
+                                    .frame(width: 76)
                                 Text("\(Int((pct * 100).rounded()))%")
-                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(Color.accentColor)
                             }
                         } else {
                             Image(systemName: "cursorarrow.click.2")
-                                .font(.system(size: 11))
                             Text("Click (+)  •  ⌥-click (−)  •  Click pin to remove  •  Esc")
-                                .font(.system(size: 11, weight: .medium))
                         }
                         if !model.samPromptPoints.isEmpty {
                             Button("Undo Pin") {
                                 model.undoLastSamPromptPoint()
                             }
                             .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .controlSize(.small)
                         }
                         Button(model.editingSamTarget != nil ? "Update Mask" : "Create Mask") {
                             model.commitObjectSelectMask()
                         }
                         .buttonStyle(.borderedProminent)
-                        .controlSize(.mini)
+                        .controlSize(.small)
                         .disabled(model.samPreviewMask == nil)
                         Button("Cancel") {
                             model.cancelObjectSelectMask()
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .controlSize(.small)
                     }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color.black.opacity(0.74), in: Capsule())
-                    .padding(.top, 64)
                 }
             }
 
             // 3g. Depth Range Mask Live Ruby Preview (warped through RAWmakase's exact lens/crop/transform pipeline!)
             if model.isGeneratingAIMask && !model.isObjectSelectActive {
                 VStack(spacing: 0) {
-                    HStack(spacing: 10) {
+                    CanvasToolHUD {
                         ProgressView().controlSize(.small)
                         Text(model.aiMaskProgressLabel.isEmpty ? "Generating AI mask…" : model.aiMaskProgressLabel)
-                            .font(.system(size: 11, weight: .medium))
                         if let pct = model.aiMaskProgress {
                             ProgressView(value: pct)
                                 .progressViewStyle(.linear)
@@ -465,11 +443,6 @@ struct CanvasInteractiveOverlay: View {
                                 .foregroundStyle(Color.accentColor)
                         }
                     }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color.black.opacity(0.78), in: Capsule())
-                    .padding(.top, 64)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -489,6 +462,7 @@ struct CanvasInteractiveOverlay: View {
 
                     Color.black.opacity(0.001)
                         .contentShape(Rectangle())
+                        .duckCanvasCursor(.crosshair)
                         .onTapGesture { loc in
                             let u = (loc.x - imageRect.minX) / max(1, imageRect.width)
                             let v = (loc.y - imageRect.minY) / max(1, imageRect.height)
@@ -497,13 +471,9 @@ struct CanvasInteractiveOverlay: View {
                         }
                 }
                 .overlay(alignment: .top) {
-                    Label("Live Depth Range Preview  •  Click photo to center depth band", systemImage: "square.3.layers.3d")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color.black.opacity(0.72), in: Capsule())
-                        .padding(.top, 64)
+                    CanvasToolHUD {
+                        Label("Live Depth Range Preview  •  Click photo to center depth band", systemImage: "square.3.layers.3d")
+                    }
                 }
             }
 
@@ -511,6 +481,7 @@ struct CanvasInteractiveOverlay: View {
             if model.isDepthFocusPickerActive {
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())
+                    .duckCanvasCursor(.crosshair)
                     .onTapGesture { loc in
                         let nx = (loc.x - imageRect.minX) / max(1, imageRect.width)
                         let ny = (loc.y - imageRect.minY) / max(1, imageRect.height)
@@ -518,13 +489,9 @@ struct CanvasInteractiveOverlay: View {
                         model.pickDepthFocusAtNormalizedPoint(nx, ny)
                     }
                     .overlay(alignment: .top) {
-                        Label("Click anywhere on the photo to set Lens Blur focus depth  •  Esc to cancel", systemImage: "scope")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Color.black.opacity(0.72), in: Capsule())
-                            .padding(.top, 64)
+                        CanvasToolHUD {
+                            Label("Click anywhere on the photo to set Lens Blur focus depth  •  Esc to cancel", systemImage: "scope")
+                        }
                     }
             }
 
@@ -620,26 +587,20 @@ struct CanvasInteractiveOverlay: View {
                         )
                 }
                 .overlay(alignment: .top) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "perspective").font(.system(size: 11))
+                    CanvasToolHUD {
+                        Image(systemName: "perspective")
                         Text("Drag 2–4 lines along vertical or horizontal edges (\(model.perspectiveGuides.count)/4)")
-                            .font(.system(size: 11, weight: .medium))
                         Button("Apply") { model.applyGuidedPerspective() }
                             .buttonStyle(.borderedProminent)
-                            .controlSize(.mini)
+                            .controlSize(.small)
                             .disabled(model.perspectiveGuides.count < 2)
                         Button("Cancel") {
                             model.isGuidedPerspectiveActive = false
                             model.perspectiveGuides = []
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .controlSize(.small)
                     }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color.black.opacity(0.75), in: Capsule())
-                    .padding(.top, 64)
                 }
             }
 
@@ -704,7 +665,7 @@ struct CanvasInteractiveOverlay: View {
                         .allowsHitTesting(false)
                     }
 
-                    if model.isSkinRetouchActive {
+                    if model.isSkinRetouchActive && !model.isSpacePanning {
                         if let hp = retouchHoverPt {
                             Circle()
                                 .stroke(Color.black.opacity(0.55), lineWidth: 2.5)
