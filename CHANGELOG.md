@@ -2,6 +2,11 @@
 
 All notable changes to **DuckDevelop** are documented in this file.
 
+## [0.4.1] — 2026-12-26
+
+- **Upgraded Tone Curve UX** — added live photo Luminance + RGB histogram backdrop inside `InteractiveToneCurveView`, dark-to-bright Input/Output tonal axis strips, hover & drag tonal zone highlighting with ghost preview dot, live `Zone • In XX% → Out YY% (+/-Z%)` readout, evenly spaced 4-column tonal zone labels (fixing truncation), `Shift`-drag fine precision (`0.25×`), double-click interior point deletion, and replaced the cryptic icon-only preset button with a native labeled Preset pop-up picker (`Linear`, `Medium Contrast`, `Strong S-Curve`, `Matte / Faded Blacks`, `Soft Highlights`, `Lift Shadows`, or `Custom`) while removing the duplicate Reset button from the main Tone Curve panel.
+- **Fixed Crash on Clicking Done** — switched `DuckDevelopView.filmstripBar` from `ForEach(visibleIndices, id: \.self)` to bounds-checked `(idx, item)` entries keyed by `item.id` (`UUID`), eliminating the `Index out of range` crash when `closeAllPhotos()` clears `model.filmstrip`.
+
 ## [0.4.0] — 2026-12-26
 
 - **RAWmakase v0.15.0 Engine Upgrade** — bumped `vendor/rawmakase` to official upstream `v0.15.0` (`b77a5e37b`), bringing automatic hot-pixel correction, Camera Raw rendering parity, persistent profile/decoded-preview caches, panorama DNG distortion fixes, Panasonic DC-S5D support, and signed WASM extension verification.

@@ -1268,9 +1268,12 @@ struct DuckDevelopView: View {
     // MARK: - Bottom Liquid Glass Filmstrip (Restored 58×58 RAW / JPEG Badge Design)
 
     private var filmstripBar: some View {
-        let visibleIndices = model.filteredFilmstripIndices
+        let visibleEntries: [(idx: Int, item: FilmstripItem)] = model.filteredFilmstripIndices.compactMap { idx in
+            guard idx >= 0, idx < model.filmstrip.count else { return nil }
+            return (idx, model.filmstrip[idx])
+        }
         return HStack(spacing: 10) {
-            if visibleIndices.isEmpty {
+            if visibleEntries.isEmpty {
                 HStack(spacing: 8) {
                     Text("No \(model.filmstripFilter.rawValue.lowercased()) photos in this folder")
                         .font(.system(size: 11.5, weight: .medium))
@@ -1286,8 +1289,9 @@ struct DuckDevelopView: View {
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(spacing: 6) {
-                            ForEach(visibleIndices, id: \.self) { idx in
-                                let item = model.filmstrip[idx]
+                            ForEach(visibleEntries, id: \.item.id) { entry in
+                                let idx = entry.idx
+                                let item = entry.item
                                 let isCurrent = idx == model.currentFilmstripIndex
                                 let activeSrc = isCurrent ? (model.pairedSource ?? item.source) : item.source
                                 let showingRaw = activeSrc.hasBoth
@@ -1449,7 +1453,7 @@ struct DuckDevelopView: View {
                         Text(
                             model.filmstripFilter == .all
                                 ? "\(model.currentFilmstripIndex + 1) / \(model.filmstrip.count)"
-                                : "\(visibleIndices.count) / \(model.filmstrip.count)"
+                                : "\(visibleEntries.count) / \(model.filmstrip.count)"
                         )
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.secondary)

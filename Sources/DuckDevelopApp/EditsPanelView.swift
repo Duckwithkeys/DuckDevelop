@@ -102,8 +102,10 @@ struct EditsPanelView: View {
                 if let curve = model.curveState {
                     InteractiveToneCurveView(
                         curve: curve,
+                        scope: model.scopeData,
                         hoverLuma: model.curveHoverLuma,
                         isTATActive: model.isCurveTATActive,
+                        showResetButton: false,
                         onInsert: { x, y in model.insertCurvePoint(x: x, y: y) },
                         onMove: { idx, x, y, held in model.moveCurvePoint(index: idx, x: x, y: y, held: held) },
                         onRemove: { idx in model.removeCurvePoint(index: idx) },

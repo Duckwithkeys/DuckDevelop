@@ -171,8 +171,10 @@ struct ScopeHUDView: View {
 
 struct InteractiveToneCurveView: View {
     let curve: Curve
+    var scope: ScopeData? = nil
     var hoverLuma: Float? = nil
     var isTATActive: Bool = false
+    var showResetButton: Bool = true
     let onInsert: (Float, Float) -> UInt32?
     let onMove: (UInt32, Float, Float, Bool) -> Void
     let onRemove: (UInt32) -> Void
@@ -182,63 +184,140 @@ struct InteractiveToneCurveView: View {
 
     @State private var draggingIndex: UInt32? = nil
     @State private var didRemoveOnDown = false
+    @State private var hoveredNormPos: CGPoint? = nil
+    @State private var hoveredPointIndex: Int? = nil
+    @State private var lastClickTime: Date = .distantPast
+    @State private var lastClickIndex: Int? = nil
+    @State private var dragStartPoint: CurvePoint? = nil
 
     private var activePoint: CurvePoint? {
         guard let idx = draggingIndex.map(Int.init), curve.points.indices.contains(idx) else { return nil }
         return curve.points[idx]
     }
 
+    /// Detects whether the current curve matches a built-in preset (so the picker displays
+    /// `"Linear"`, `"Medium Contrast"`, etc. when matching, or `"Custom"` when hand-edited).
+    private var matchedPresetName: String {
+        for preset in ToneCurvePreset.allCases {
+            let pts = preset.points
+            guard pts.count == curve.points.count else { continue }
+            var allClose = true
+            for (a, b) in zip(pts, curve.points) {
+                if abs(a.x - b.x) > 0.015 || abs(a.y - b.y) > 0.015 {
+                    allClose = false
+                    break
+                }
+            }
+            if allClose { return preset.rawValue }
+        }
+        return "Custom"
+    }
+
+    private func tonalZoneName(for x: Float) -> String {
+        if x < 0.25 { return "Blacks" }
+        if x < 0.50 { return "Shadows" }
+        if x < 0.75 { return "Midtones" }
+        return "Highlights"
+    }
+
+    private func tonalZoneColumn(for x: Float) -> Int {
+        min(3, max(0, Int((x * 4.0).rounded(.down))))
+    }
+
     var body: some View {
         let pad: CGFloat = 12
+        let activeZoneX: Float? = activePoint?.x ?? hoverLuma ?? hoveredNormPos.map { Float($0.x) }
 
-        VStack(spacing: 8) {
+        VStack(spacing: 7) {
+            // Header: clean labeled Preset pop-up menu (like Lightroom/Photomator) + On-Image TAT + optional Reset
             HStack(spacing: 6) {
-                Text("Point Curve")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.90))
-                Spacer()
-                if let onToggleTAT {
-                    Button(action: onToggleTAT) {
-                        Image(systemName: "arrow.up.and.down.circle")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(isTATActive ? .black : .white.opacity(0.8))
-                            .frame(width: 22, height: 22)
-                            .background(
-                                isTATActive ? Color.yellow : Color.white.opacity(0.10),
-                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help("Targeted Adjustment Tool — drag up/down directly on the photo to adjust that tone on the curve")
-                }
                 if let onApplyPreset {
                     Menu {
                         ForEach(ToneCurvePreset.allCases) { preset in
-                            Button(preset.rawValue) {
+                            Button {
                                 onApplyPreset(preset)
+                            } label: {
+                                HStack {
+                                    Text(preset.rawValue)
+                                    if matchedPresetName == preset.rawValue {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
                             }
                         }
                     } label: {
-                        Image(systemName: "slider.horizontal.below.square.filled.and.square")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.8))
-                            .frame(width: 22, height: 22)
-                            .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        HStack(spacing: 5) {
+                            Image(systemName: "point.topleft.down.to.point.bottomright.curvepath")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.68))
+                            Text(matchedPresetName)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.55))
+                        }
+                        .padding(.horizontal, 9)
+                        .frame(height: 24)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                .stroke(Color.white.opacity(0.11), lineWidth: 0.75)
+                        )
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
-                    .frame(width: 22, height: 22)
-                    .help("Tone Curve Presets")
+                    .help("Choose a Tone Curve preset (Linear, Medium Contrast, Matte, etc.)")
+                } else {
+                    Text("Point Curve")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.90))
+                    Spacer()
                 }
-                Button(action: onReset) {
-                    Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.75))
-                        .frame(width: 22, height: 22)
-                        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                if let onToggleTAT {
+                    Button(action: onToggleTAT) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.and.down.circle")
+                                .font(.system(size: 11, weight: .semibold))
+                            if isTATActive {
+                                Text("Pick")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                        }
+                        .foregroundStyle(isTATActive ? .black : .white.opacity(0.82))
+                        .padding(.horizontal, isTATActive ? 8 : 6)
+                        .frame(height: 24)
+                        .background(
+                            isTATActive ? Color.yellow : Color.white.opacity(0.08),
+                            in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                .stroke(isTATActive ? Color.yellow.opacity(0.6) : Color.white.opacity(0.11), lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("On-Image Curve Picker — drag up/down directly on the photo to adjust that tone")
                 }
-                .buttonStyle(.plain)
-                .help("Reset Tone Curve (Option-click an interior point to delete)")
+
+                if showResetButton {
+                    Button(action: onReset) {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .frame(width: 24, height: 24)
+                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                    .stroke(Color.white.opacity(0.11), lineWidth: 0.75)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Reset Tone Curve (Double-click or ⌥-click a point to delete)")
+                }
             }
 
             GeometryReader { geo in
@@ -249,15 +328,55 @@ struct InteractiveToneCurveView: View {
                 }
 
                 ZStack {
-                    // Subtle vertical tonal background gradient
+                    // Subtle darkroom graph well
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(
                             LinearGradient(
-                                colors: [Color.white.opacity(0.055), Color.black.opacity(0.32)],
+                                colors: [Color.white.opacity(0.045), Color.black.opacity(0.36)],
                                 startPoint: .top,
                                 endPoint: .bottom
                             )
                         )
+
+                    // Highlighted tonal zone column on hover / drag so you immediately see which range you're editing
+                    if let zoneX = activeZoneX {
+                        let col = tonalZoneColumn(for: zoneX)
+                        let colW = w / 4.0
+                        Rectangle()
+                            .fill(Color.white.opacity(activePoint != nil ? 0.055 : 0.032))
+                            .frame(width: colW, height: h)
+                            .position(x: pad + (CGFloat(col) + 0.5) * colW, y: pad + h * 0.5)
+                            .allowsHitTesting(false)
+                    }
+
+                    // Live photo Histogram backdrop (Luminance + subtle RGB) behind the curve
+                    if let s = scope {
+                        Canvas { ctx, _ in
+                            let usableH = max(12, h * 0.88)
+                            func drawHist(_ bins: [Float], color: Color, fillAlpha: Double, lineAlpha: Double) {
+                                guard bins.count > 1 else { return }
+                                var p = Path()
+                                p.move(to: CGPoint(x: pad, y: pad + h))
+                                let step = w / CGFloat(bins.count - 1)
+                                for (i, v) in bins.enumerated() {
+                                    let vx = pad + CGFloat(i) * step
+                                    let vy = pad + h - CGFloat(v) * usableH
+                                    p.addLine(to: CGPoint(x: vx, y: vy))
+                                }
+                                p.addLine(to: CGPoint(x: pad + w, y: pad + h))
+                                p.closeSubpath()
+                                ctx.fill(p, with: .color(color.opacity(fillAlpha)))
+                                if lineAlpha > 0 {
+                                    ctx.stroke(p, with: .color(color.opacity(lineAlpha)), lineWidth: 0.75)
+                                }
+                            }
+                            drawHist(s.redHist, color: Color(red: 1.0, green: 0.34, blue: 0.34), fillAlpha: 0.09, lineAlpha: 0)
+                            drawHist(s.greenHist, color: Color(red: 0.32, green: 0.90, blue: 0.48), fillAlpha: 0.08, lineAlpha: 0)
+                            drawHist(s.blueHist, color: Color(red: 0.36, green: 0.62, blue: 1.0), fillAlpha: 0.09, lineAlpha: 0)
+                            drawHist(s.lumaHist, color: .white, fillAlpha: 0.14, lineAlpha: 0.22)
+                        }
+                        .allowsHitTesting(false)
+                    }
 
                     // Crisp 4×4 Lightroom-style grid
                     Path { p in
@@ -270,7 +389,30 @@ struct InteractiveToneCurveView: View {
                             p.addLine(to: CGPoint(x: pad + w, y: fy))
                         }
                     }
-                    .stroke(Color.white.opacity(0.11), lineWidth: 0.75)
+                    .stroke(Color.white.opacity(0.10), lineWidth: 0.75)
+
+                    // Input (bottom) and Output (left) dark-to-bright tonal axis strips
+                    LinearGradient(
+                        colors: [Color.black, Color(white: 0.45), Color.white],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: w, height: 2.5)
+                    .clipShape(Capsule())
+                    .opacity(0.45)
+                    .position(x: pad + w * 0.5, y: pad + h + 5.5)
+                    .allowsHitTesting(false)
+
+                    LinearGradient(
+                        colors: [Color.white, Color(white: 0.45), Color.black],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(width: 2.5, height: h)
+                    .clipShape(Capsule())
+                    .opacity(0.45)
+                    .position(x: pad - 5.5, y: pad + h * 0.5)
+                    .allowsHitTesting(false)
 
                     // Reference diagonal line
                     Path { p in
@@ -291,7 +433,7 @@ struct InteractiveToneCurveView: View {
                         }
                         .fill(
                             LinearGradient(
-                                colors: [Color.white.opacity(0.13), Color.white.opacity(0.01)],
+                                colors: [Color.white.opacity(0.10), Color.white.opacity(0.01)],
                                 startPoint: .top,
                                 endPoint: .bottom
                             )
@@ -307,7 +449,7 @@ struct InteractiveToneCurveView: View {
                             p.move(to: CGPoint(x: pad, y: pos.y))
                             p.addLine(to: CGPoint(x: pad + w, y: pos.y))
                         }
-                        .stroke(Color.accentColor.opacity(0.45), style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
+                        .stroke(Color.accentColor.opacity(0.55), style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
                     }
 
                     // Smooth main curve stroke
@@ -321,9 +463,9 @@ struct InteractiveToneCurveView: View {
                         Color.white,
                         style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round)
                     )
-                    .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
+                    .shadow(color: .black.opacity(0.50), radius: 2, y: 1)
 
-                    // Live TAT hover luminance indicator along the curve
+                    // Live TAT hover luminance indicator along the curve (from hovering over the photo)
                     if let luma = hoverLuma {
                         let sampleTuples = curve.samples.map { (x: $0.x, y: $0.y) }
                         let evalY = CurveTATMath.evaluateCurveY(at: luma, samples: sampleTuples)
@@ -332,7 +474,7 @@ struct InteractiveToneCurveView: View {
                             p.move(to: CGPoint(x: pos.x, y: pad))
                             p.addLine(to: CGPoint(x: pos.x, y: pad + h))
                         }
-                        .stroke(Color.yellow.opacity(0.4), style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
+                        .stroke(Color.yellow.opacity(0.45), style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
                         .allowsHitTesting(false)
 
                         Circle()
@@ -341,17 +483,31 @@ struct InteractiveToneCurveView: View {
                             .overlay(Circle().stroke(Color.black.opacity(0.6), lineWidth: 1))
                             .position(pos)
                             .allowsHitTesting(false)
+                    } else if draggingIndex == nil, hoveredPointIndex == nil, let hPos = hoveredNormPos {
+                        // Ghost preview dot on the curve when hovering over the graph
+                        let hx = Float(hPos.x)
+                        let sampleTuples = curve.samples.map { (x: $0.x, y: $0.y) }
+                        let evalY = CurveTATMath.evaluateCurveY(at: hx, samples: sampleTuples)
+                        let pos = ptPos(CurvePoint(x: hx, y: evalY))
+                        Circle()
+                            .fill(Color.white.opacity(0.35))
+                            .frame(width: 8, height: 8)
+                            .overlay(Circle().stroke(Color.white.opacity(0.75), lineWidth: 1))
+                            .position(pos)
+                            .allowsHitTesting(false)
                     }
 
-                    // Larger Lightroom-style grab handles with active ring & shadow
+                    // Responsive grab handles with hover & active feedback
                     ForEach(Array(curve.points.enumerated()), id: \.offset) { idx, pt in
                         let isActive = draggingIndex == UInt32(idx)
+                        let isHovered = hoveredPointIndex == idx && draggingIndex == nil
+                        let sz: CGFloat = isActive ? 14 : (isHovered ? 13 : 10.5)
                         Circle()
                             .fill(isActive ? Color.accentColor : Color.white)
-                            .frame(width: isActive ? 14 : 11, height: isActive ? 14 : 11)
+                            .frame(width: sz, height: sz)
                             .overlay(
                                 Circle()
-                                    .stroke(isActive ? Color.white : Color.black.opacity(0.55), lineWidth: isActive ? 2.0 : 1.0)
+                                    .stroke(isActive ? Color.white : Color.black.opacity(0.6), lineWidth: isActive ? 2.0 : 1.0)
                             )
                             .shadow(color: .black.opacity(0.55), radius: isActive ? 4 : 2, y: 1)
                             .position(ptPos(pt))
@@ -363,12 +519,30 @@ struct InteractiveToneCurveView: View {
                         .stroke(Color.white.opacity(0.11), lineWidth: 0.8)
                 )
                 .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let loc):
+                        let nx = min(max((loc.x - pad) / w, 0), 1)
+                        let ny = min(max(1.0 - (loc.y - pad) / h, 0), 1)
+                        hoveredNormPos = CGPoint(x: nx, y: ny)
+                        var hit: Int? = nil
+                        var bestD: CGFloat = 16
+                        for (idx, pt) in curve.points.enumerated() {
+                            let d = hypot(loc.x - ptPos(pt).x, loc.y - ptPos(pt).y)
+                            if d < bestD { bestD = d; hit = idx }
+                        }
+                        hoveredPointIndex = hit
+                    case .ended:
+                        hoveredNormPos = nil
+                        hoveredPointIndex = nil
+                    }
+                }
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { drag in
                             guard !didRemoveOnDown else { return }
-                            let nx = Float(min(max((drag.location.x - pad) / w, 0), 1))
-                            let ny = Float(min(max(1.0 - (drag.location.y - pad) / h, 0), 1))
+                            let rawNx = Float(min(max((drag.location.x - pad) / w, 0), 1))
+                            let rawNy = Float(min(max(1.0 - (drag.location.y - pad) / h, 0), 1))
                             if draggingIndex == nil {
                                 var bestIdx: Int? = nil
                                 var bestDist: CGFloat = 18
@@ -380,52 +554,119 @@ struct InteractiveToneCurveView: View {
                                     }
                                 }
                                 if let hit = bestIdx {
-                                    if NSEvent.modifierFlags.contains(.option), hit > 0, hit < curve.points.count - 1 {
+                                    let now = Date()
+                                    let isDoubleClick = (lastClickIndex == hit) && (now.timeIntervalSince(lastClickTime) < 0.32)
+                                    lastClickTime = now
+                                    lastClickIndex = hit
+                                    if (NSEvent.modifierFlags.contains(.option) || isDoubleClick),
+                                       hit > 0, hit < curve.points.count - 1 {
                                         didRemoveOnDown = true
+                                        lastClickIndex = nil
                                         onRemove(UInt32(hit))
                                         return
                                     }
                                     draggingIndex = UInt32(hit)
+                                    dragStartPoint = curve.points[hit]
                                 } else {
-                                    draggingIndex = onInsert(nx, ny)
+                                    lastClickIndex = nil
+                                    draggingIndex = onInsert(rawNx, rawNy)
+                                    dragStartPoint = CurvePoint(x: rawNx, y: rawNy)
                                 }
                             }
                             if let idx = draggingIndex {
+                                // Hold Shift for fine 0.25x precision dragging
+                                let fine = NSEvent.modifierFlags.contains(.shift)
+                                let nx: Float
+                                let ny: Float
+                                if fine, let start = dragStartPoint {
+                                    let startX = Float(min(max((drag.startLocation.x - pad) / w, 0), 1))
+                                    let startY = Float(min(max(1.0 - (drag.startLocation.y - pad) / h, 0), 1))
+                                    nx = min(1, max(0, start.x + (rawNx - startX) * 0.25))
+                                    ny = min(1, max(0, start.y + (rawNy - startY) * 0.25))
+                                } else {
+                                    nx = rawNx
+                                    ny = rawNy
+                                }
                                 onMove(idx, nx, ny, true)
                             }
                         }
                         .onEnded { drag in
                             if !didRemoveOnDown, let idx = draggingIndex {
-                                let nx = Float(min(max((drag.location.x - pad) / w, 0), 1))
-                                let ny = Float(min(max(1.0 - (drag.location.y - pad) / h, 0), 1))
+                                let rawNx = Float(min(max((drag.location.x - pad) / w, 0), 1))
+                                let rawNy = Float(min(max(1.0 - (drag.location.y - pad) / h, 0), 1))
+                                let fine = NSEvent.modifierFlags.contains(.shift)
+                                let nx: Float
+                                let ny: Float
+                                if fine, let start = dragStartPoint {
+                                    let startX = Float(min(max((drag.startLocation.x - pad) / w, 0), 1))
+                                    let startY = Float(min(max(1.0 - (drag.startLocation.y - pad) / h, 0), 1))
+                                    nx = min(1, max(0, start.x + (rawNx - startX) * 0.25))
+                                    ny = min(1, max(0, start.y + (rawNy - startY) * 0.25))
+                                } else {
+                                    nx = rawNx
+                                    ny = rawNy
+                                }
                                 onMove(idx, nx, ny, false)
                             }
                             draggingIndex = nil
+                            dragStartPoint = nil
                             didRemoveOnDown = false
                         }
                 )
             }
-            .frame(height: 224)
+            .frame(height: 220)
 
-            // Live coordinate readout (or tonal legend & hint when idle)
-            HStack(spacing: 6) {
-                if let pt = activePoint {
-                    Text("Input \(Int((pt.x * 100).rounded()))%  •  Output \(Int((pt.y * 100).rounded()))%")
+            // Footer: Live Zone + In→Out readout when dragging/hovering, or clean 4-column tonal labels (never truncated!)
+            if let pt = activePoint {
+                let inPct = Int((pt.x * 100).rounded())
+                let outPct = Int((pt.y * 100).rounded())
+                let delta = outPct - inPct
+                HStack(spacing: 6) {
+                    Text(tonalZoneName(for: pt.x))
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text("In \(inPct)% → Out \(outPct)%")
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.92))
+                    if delta != 0 {
+                        Text(delta > 0 ? "+\(delta)%" : "\(delta)%")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
-                } else {
-                    Text("Blacks • Shadows • Midtones • Highlights • Whites")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer()
-                    Text("⌥-click to delete")
-                        .font(.system(size: 10))
+                    Text("⇧ Fine")
+                        .font(.system(size: 9.5))
                         .foregroundStyle(.secondary.opacity(0.8))
                 }
+                .padding(.horizontal, 2)
+            } else if let hPos = hoveredNormPos {
+                let hx = Float(hPos.x)
+                let sampleTuples = curve.samples.map { (x: $0.x, y: $0.y) }
+                let evalY = CurveTATMath.evaluateCurveY(at: hx, samples: sampleTuples)
+                HStack(spacing: 6) {
+                    Text(tonalZoneName(for: hx))
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.75))
+                    Text("In \(Int((hx * 100).rounded()))% → Out \(Int((evalY * 100).rounded()))%")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(hoveredPointIndex != nil ? "2× click to delete" : "Click to add point")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary.opacity(0.8))
+                }
+                .padding(.horizontal, 2)
+            } else {
+                HStack(spacing: 0) {
+                    ForEach(["Blacks", "Shadows", "Midtones", "Highlights"], id: \.self) { label in
+                        Text(label)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.secondary.opacity(0.85))
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+                .padding(.horizontal, pad - 4)
             }
-            .padding(.horizontal, 2)
         }
     }
 }

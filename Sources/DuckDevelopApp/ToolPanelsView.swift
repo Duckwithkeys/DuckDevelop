@@ -751,6 +751,7 @@ struct MaskingPanelView: View {
                     collapsibleMaskSection("Tone Curve", isExpanded: $expandMaskCurve) {
                         InteractiveToneCurveView(
                             curve: mask.curve,
+                            scope: model.scopeData,
                             onInsert: { x, y in model.insertMaskCurvePoint(maskIndex: mask.index, x: x, y: y) },
                             onMove: { idx, x, y, held in model.moveMaskCurvePoint(maskIndex: mask.index, index: idx, x: x, y: y, held: held) },
                             onRemove: { idx in model.removeMaskCurvePoint(maskIndex: mask.index, index: idx) },
