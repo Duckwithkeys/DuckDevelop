@@ -4531,9 +4531,15 @@ final class DuckDevelopModel {
         isColorRangePickerActive = false
         isSpacePanning = false
         if oldTab == .crop, let box = draftCrop, let editor, let key = currentKey {
+            let start = preCropSnapshot
             draftCrop = nil
             preCropSnapshot = nil
-            if let ext = try? editor.setCrop(key: key, left: box.l, top: box.t, right: box.r, bottom: box.b, held: false) {
+            let cropChanged = start.map {
+                abs(box.l - $0.l) > 1e-4 || abs(box.t - $0.t) > 1e-4
+                || abs(box.r - $0.r) > 1e-4 || abs(box.b - $0.b) > 1e-4
+            } ?? true
+            if cropChanged,
+               let ext = try? editor.setCrop(key: key, left: box.l, top: box.t, right: box.r, bottom: box.b, held: false) {
                 extended = ext
                 recordHistory("Crop")
             }
@@ -6600,6 +6606,7 @@ final class DuckDevelopModel {
         let isNonEditHistory = isMetadataOnly
             || title == "Auto Tone"
             || title == "Auto Tone Off"
+            || title == "Crop"
             || title.hasPrefix("Opened ")
             || title.hasPrefix("Switched to ")
             || title.hasPrefix("Rated ")
