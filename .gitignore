@@ -21,3 +21,12 @@ target/
 Sources/RawmakaseBinding/
 build/RawmakaseFFI.xcframework/
 Sources/DuckDevelopBinding/
+
+# Local packaging & scratch files
+DuckDevelop.app/
+DuckDevelop.dmg
+DuckDevelop-v*.dmg
+/.claude/*
+!/.claude/skills/
+*.log
+__pycache__/
