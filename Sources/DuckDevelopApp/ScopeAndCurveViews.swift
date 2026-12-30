@@ -349,33 +349,11 @@ struct InteractiveToneCurveView: View {
                             .allowsHitTesting(false)
                     }
 
-                    // Live photo Histogram backdrop (Luminance + subtle RGB) behind the curve
+                    // Live photo Histogram backdrop isolated in a child View so 120Hz hover moves
+                    // don't redraw the 4-channel histogram Canvas.
                     if let s = scope {
-                        Canvas { ctx, _ in
-                            let usableH = max(12, h * 0.88)
-                            func drawHist(_ bins: [Float], color: Color, fillAlpha: Double, lineAlpha: Double) {
-                                guard bins.count > 1 else { return }
-                                var p = Path()
-                                p.move(to: CGPoint(x: pad, y: pad + h))
-                                let step = w / CGFloat(bins.count - 1)
-                                for (i, v) in bins.enumerated() {
-                                    let vx = pad + CGFloat(i) * step
-                                    let vy = pad + h - CGFloat(v) * usableH
-                                    p.addLine(to: CGPoint(x: vx, y: vy))
-                                }
-                                p.addLine(to: CGPoint(x: pad + w, y: pad + h))
-                                p.closeSubpath()
-                                ctx.fill(p, with: .color(color.opacity(fillAlpha)))
-                                if lineAlpha > 0 {
-                                    ctx.stroke(p, with: .color(color.opacity(lineAlpha)), lineWidth: 0.75)
-                                }
-                            }
-                            drawHist(s.redHist, color: Color(red: 1.0, green: 0.34, blue: 0.34), fillAlpha: 0.09, lineAlpha: 0)
-                            drawHist(s.greenHist, color: Color(red: 0.32, green: 0.90, blue: 0.48), fillAlpha: 0.08, lineAlpha: 0)
-                            drawHist(s.blueHist, color: Color(red: 0.36, green: 0.62, blue: 1.0), fillAlpha: 0.09, lineAlpha: 0)
-                            drawHist(s.lumaHist, color: .white, fillAlpha: 0.14, lineAlpha: 0.22)
-                        }
-                        .allowsHitTesting(false)
+                        CurveHistogramBackdropView(scope: s, pad: pad, w: w, h: h)
+                            .allowsHitTesting(false)
                     }
 
                     // Crisp 4×4 Lightroom-style grid
@@ -452,18 +430,23 @@ struct InteractiveToneCurveView: View {
                         .stroke(Color.accentColor.opacity(0.55), style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
                     }
 
-                    // Smooth main curve stroke
-                    Path { p in
+                    // Smooth main curve stroke (dark under-stroke replaces expensive offscreen .shadow)
+                    let curvePath = Path { p in
                         for (i, sample) in curve.samples.enumerated() {
                             let pos = ptPos(sample)
                             if i == 0 { p.move(to: pos) } else { p.addLine(to: pos) }
                         }
                     }
-                    .stroke(
-                        Color.white,
-                        style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round)
-                    )
-                    .shadow(color: .black.opacity(0.50), radius: 2, y: 1)
+                    curvePath
+                        .stroke(
+                            Color.black.opacity(0.45),
+                            style: StrokeStyle(lineWidth: 3.4, lineCap: .round, lineJoin: .round)
+                        )
+                    curvePath
+                        .stroke(
+                            Color.white,
+                            style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round)
+                        )
 
                     // Live TAT hover luminance indicator along the curve (from hovering over the photo)
                     if let luma = hoverLuma {
@@ -667,6 +650,40 @@ struct InteractiveToneCurveView: View {
                 }
                 .padding(.horizontal, pad - 4)
             }
+        }
+    }
+}
+
+private struct CurveHistogramBackdropView: View {
+    let scope: ScopeData
+    let pad: CGFloat
+    let w: CGFloat
+    let h: CGFloat
+
+    var body: some View {
+        Canvas { ctx, _ in
+            let usableH = max(12, h * 0.88)
+            func drawHist(_ bins: [Float], color: Color, fillAlpha: Double, lineAlpha: Double) {
+                guard bins.count > 1 else { return }
+                var p = Path()
+                p.move(to: CGPoint(x: pad, y: pad + h))
+                let step = w / CGFloat(bins.count - 1)
+                for (i, v) in bins.enumerated() {
+                    let vx = pad + CGFloat(i) * step
+                    let vy = pad + h - CGFloat(v) * usableH
+                    p.addLine(to: CGPoint(x: vx, y: vy))
+                }
+                p.addLine(to: CGPoint(x: pad + w, y: pad + h))
+                p.closeSubpath()
+                ctx.fill(p, with: .color(color.opacity(fillAlpha)))
+                if lineAlpha > 0 {
+                    ctx.stroke(p, with: .color(color.opacity(lineAlpha)), lineWidth: 0.75)
+                }
+            }
+            drawHist(scope.redHist, color: Color(red: 1.0, green: 0.34, blue: 0.34), fillAlpha: 0.09, lineAlpha: 0)
+            drawHist(scope.greenHist, color: Color(red: 0.32, green: 0.90, blue: 0.48), fillAlpha: 0.08, lineAlpha: 0)
+            drawHist(scope.blueHist, color: Color(red: 0.36, green: 0.62, blue: 1.0), fillAlpha: 0.09, lineAlpha: 0)
+            drawHist(scope.lumaHist, color: .white, fillAlpha: 0.14, lineAlpha: 0.22)
         }
     }
 }

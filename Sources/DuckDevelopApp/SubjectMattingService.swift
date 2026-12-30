@@ -850,13 +850,19 @@ final class SubjectMattingManager: ObservableObject {
         refreshInstalled()
     }
 
-    nonisolated static func currentHardwareProfile() -> HardwareMemoryProfile {
+    /// Cached once per process so SwiftUI view evaluations (`MaskingPanelView`, `SettingsAIModelsPane`)
+    /// never invoke `MTLCreateSystemDefaultDevice()` on `@MainActor` during slider drags.
+    nonisolated private static let cachedHardwareProfile: HardwareMemoryProfile = {
         let phys = ProcessInfo.processInfo.physicalMemory
         let metal = MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize ?? 0
         return HardwareMemoryProfile(
             physicalMemoryBytes: phys,
             recommendedMetalWorkingSetBytes: metal
         )
+    }()
+
+    nonisolated static func currentHardwareProfile() -> HardwareMemoryProfile {
+        cachedHardwareProfile
     }
 
     nonisolated static var isCoreAIAvailable: Bool {
@@ -885,8 +891,8 @@ final class SubjectMattingManager: ObservableObject {
 
     func currentInstalledState() -> InstalledMattingModels {
         InstalledMattingModels(
-            pro2048Installed: HairMattingModelAsset.pro2048MLX.isInstalled,
-            standard1024Installed: HairMattingModelAsset.standard1024CoreAI.isInstalled,
+            pro2048Installed: installedAssets.contains(.pro2048MLX),
+            standard1024Installed: installedAssets.contains(.standard1024CoreAI),
             lightweightClassicInstalled: AIModelManager.shared.isInstalled(.birefnetSubject),
             coreAIAvailable: Self.isCoreAIAvailable
         )
@@ -1425,20 +1431,25 @@ enum HairEdgeGuidedRefiner {
             }
         }
 
-        // 2. Compute O(N) Guided Filter inside tight edge bounding box
-        let meanI = boxFilter(guide, w: w, h: h, r: radius)
-        let meanP = boxFilter(p, w: w, h: h, r: radius)
-        let corrI = boxFilter(ii, w: w, h: h, r: radius)
-        let corrIP = boxFilter(ip, w: w, h: h, r: radius)
+        // 2. Compute O(N) Guided Filter inside tight edge bounding box with reusable scratch buffer
+        //    (eliminates 14× full-frame vDSP_mtrans transposes and cuts transient RAM by ~4×).
+        var scratch = [Float](repeating: 0, count: n)
+        var meanI = [Float](repeating: 0, count: n)
+        var meanP = [Float](repeating: 0, count: n)
+        var corrI = [Float](repeating: 0, count: n)
+        var corrIP = [Float](repeating: 0, count: n)
+        boxFilterInto(guide, tmp: &scratch, dst: &meanI, w: w, h: h, r: radius)
+        boxFilterInto(p, tmp: &scratch, dst: &meanP, w: w, h: h, r: radius)
+        boxFilterInto(ii, tmp: &scratch, dst: &corrI, w: w, h: h, r: radius)
+        boxFilterInto(ip, tmp: &scratch, dst: &corrIP, w: w, h: h, r: radius)
 
-        var a = [Float](repeating: 0, count: n)
-        var b = [Float](repeating: 0, count: n)
+        // Reuse `ii` as `a` and `ip` as `b`.
         meanI.withUnsafeBufferPointer { miBuf in
             meanP.withUnsafeBufferPointer { mpBuf in
                 corrI.withUnsafeBufferPointer { ciBuf in
                     corrIP.withUnsafeBufferPointer { cipBuf in
-                        a.withUnsafeMutableBufferPointer { aBuf in
-                            b.withUnsafeMutableBufferPointer { bBuf in
+                        ii.withUnsafeMutableBufferPointer { aBuf in
+                            ip.withUnsafeMutableBufferPointer { bBuf in
                                 guard let mi = miBuf.baseAddress, let mp = mpBuf.baseAddress,
                                       let ci = ciBuf.baseAddress, let cip = cipBuf.baseAddress,
                                       let aOut = aBuf.baseAddress, let bOut = bBuf.baseAddress else { return }
@@ -1462,18 +1473,19 @@ enum HairEdgeGuidedRefiner {
             }
         }
 
-        let meanA = boxFilter(a, w: w, h: h, r: radius)
-        let meanB = boxFilter(b, w: w, h: h, r: radius)
-        let edgeBand = boxFilter(edgeIndicator, w: w, h: h, r: radius * 2)
+        // Reuse `meanI` as `meanA`, `meanP` as `meanB`, `corrI` as `edgeBand`.
+        boxFilterInto(ii, tmp: &scratch, dst: &meanI, w: w, h: h, r: radius)
+        boxFilterInto(ip, tmp: &scratch, dst: &meanP, w: w, h: h, r: radius)
+        boxFilterInto(edgeIndicator, tmp: &scratch, dst: &corrI, w: w, h: h, r: radius * 2)
 
         // 3. Blend refined edges back into full-res output (multi-core)
         var out = alpha
         out.withUnsafeMutableBufferPointer { outBuf in
-            meanA.withUnsafeBufferPointer { maBuf in
-                meanB.withUnsafeBufferPointer { mbBuf in
+            meanI.withUnsafeBufferPointer { maBuf in
+                meanP.withUnsafeBufferPointer { mbBuf in
                     guide.withUnsafeBufferPointer { gBuf in
                         p.withUnsafeBufferPointer { pBuf in
-                            edgeBand.withUnsafeBufferPointer { ebBuf in
+                            corrI.withUnsafeBufferPointer { ebBuf in
                                 guard let oPtr = outBuf.baseAddress,
                                       let ma = maBuf.baseAddress,
                                       let mb = mbBuf.baseAddress,
@@ -1509,6 +1521,24 @@ enum HairEdgeGuidedRefiner {
         guard r > 0, w > 0, h > 0 else { return src }
         let n = w * h
         var tmp = [Float](repeating: 0, count: n)
+        var dst = [Float](repeating: 0, count: n)
+        boxFilterInto(src, tmp: &tmp, dst: &dst, w: w, h: h, r: r)
+        return dst
+    }
+
+    /// Zero-transpose row-band-parallel 64-column strip separable box filter.
+    private static func boxFilterInto(
+        _ src: [Float],
+        tmp: inout [Float],
+        dst: inout [Float],
+        w: Int,
+        h: Int,
+        r: Int
+    ) {
+        guard r > 0, w > 0, h > 0 else {
+            dst = src
+            return
+        }
 
         // 1. Horizontal pass (multi-core across rows, f64 accumulator for zero drift)
         src.withUnsafeBufferPointer { sBuf in
@@ -1541,45 +1571,59 @@ enum HairEdgeGuidedRefiner {
             }
         }
 
-        // 2. Vertical pass via hardware-accelerated vDSP_mtrans -> cache-contiguous horizontal scan -> vDSP_mtrans back
-        // (eliminates 16 KB column-stride L1/L2 cache thrashing while remaining bit-identical to the column pass!)
-        var tmpT = [Float](repeating: 0, count: n)
-        vDSP_mtrans(tmp, 1, &tmpT, 1, vDSP_Length(w), vDSP_Length(h))
-
-        var outT = [Float](repeating: 0, count: n)
-        tmpT.withUnsafeBufferPointer { tBuf in
-            outT.withUnsafeMutableBufferPointer { dBuf in
+        // 2. Vertical pass: row-band-parallel 64-column sequential strip sweep (zero transposes!)
+        let bandRows = min(256, max(64, h / max(1, ProcessInfo.processInfo.activeProcessorCount * 2)))
+        let bandCount = (h + bandRows - 1) / bandRows
+        tmp.withUnsafeBufferPointer { tBuf in
+            dst.withUnsafeMutableBufferPointer { dBuf in
                 guard let t = tBuf.baseAddress, let d = dBuf.baseAddress else { return }
                 nonisolated(unsafe) let tSafe = t
                 nonisolated(unsafe) let dSafe = d
-                DispatchQueue.concurrentPerform(iterations: w) { x in
-                    let row = x * h
-                    var sum = 0.0
-                    var count = 0
-                    let initEnd = min(r, h - 1)
-                    for y in 0...initEnd {
-                        sum += Double(tSafe[row + y])
-                        count += 1
-                    }
-                    for y in 0..<h {
-                        dSafe[row + y] = Float(sum / Double(max(1, count)))
-                        let nextAdd = y + r + 1
-                        if nextAdd < h {
-                            sum += Double(tSafe[row + nextAdd])
-                            count += 1
+                DispatchQueue.concurrentPerform(iterations: bandCount) { bi in
+                    let yStart = bi * bandRows
+                    let yEnd = min(h, yStart + bandRows)
+                    let stripWidth = 64
+                    var sums = [Double](repeating: 0.0, count: stripWidth)
+                    var x0 = 0
+                    while x0 < w {
+                        let len = min(stripWidth, w - x0)
+                        let initLo = max(0, yStart - r)
+                        let initHi = min(h - 1, yStart + r)
+                        for k in 0..<len { sums[k] = 0.0 }
+                        for yy in initLo...initHi {
+                            let rowOff = yy * w + x0
+                            for k in 0..<len {
+                                sums[k] += Double(tSafe[rowOff + k])
+                            }
                         }
-                        if y >= r {
-                            sum -= Double(tSafe[row + y - r])
-                            count -= 1
+                        var count = initHi - initLo + 1
+                        for y in yStart..<yEnd {
+                            let invC = 1.0 / Double(max(1, count))
+                            let outOff = y * w + x0
+                            for k in 0..<len {
+                                dSafe[outOff + k] = Float(sums[k] * invC)
+                            }
+                            let nextAdd = y + r + 1
+                            if nextAdd < h {
+                                let addOff = nextAdd * w + x0
+                                for k in 0..<len {
+                                    sums[k] += Double(tSafe[addOff + k])
+                                }
+                                count += 1
+                            }
+                            if y >= r {
+                                let subOff = (y - r) * w + x0
+                                for k in 0..<len {
+                                    sums[k] -= Double(tSafe[subOff + k])
+                                }
+                                count -= 1
+                            }
                         }
+                        x0 += len
                     }
                 }
             }
         }
-
-        var dst = [Float](repeating: 0, count: n)
-        vDSP_mtrans(outT, 1, &dst, 1, vDSP_Length(h), vDSP_Length(w))
-        return dst
     }
 }
 

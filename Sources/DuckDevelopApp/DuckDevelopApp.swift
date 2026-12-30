@@ -208,13 +208,13 @@ struct DuckDevelopApp: App {
                     model.mergeMode = 0
                     model.showMergeSheet = true
                 }
-                .disabled(model.filmstrip.compactMap(\.source.rawURL).count < 2)
+                .disabled(!model.hasMultipleRawPhotos)
 
                 Button("Merge to Panorama…") {
                     model.mergeMode = 1
                     model.showMergeSheet = true
                 }
-                .disabled(model.filmstrip.compactMap(\.source.rawURL).count < 2)
+                .disabled(!model.hasMultipleRawPhotos)
 
                 Button("Plugins…") {
                     DuckDevelopSettingsWindowController.shared.show(model: model, initialTab: .plugins)

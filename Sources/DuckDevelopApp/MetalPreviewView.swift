@@ -196,7 +196,6 @@ struct MetalPreviewView: NSViewRepresentable {
             if abs(coord.beforeSplit - split) > 1e-5 {
                 coord.beforeSplit = split
                 needsDraw = true
-                geometryChanged = true
             }
         } else if coord.beforeSplit >= 0 {
             coord.beforeSplit = -1
@@ -587,10 +586,9 @@ private final class SmoothMetalCanvasView: MTKView {
         let targetW = max(1, (bounds.width * scale).rounded())
         let targetH = max(1, (bounds.height * scale).rounded())
         if abs(drawableSize.width - targetW) > 0.5 || abs(drawableSize.height - targetH) > 0.5 {
+            // Setting `drawableSize` triggers `mtkView(_:drawableSizeWillChange:)` which calls `draw()`,
+            // so we avoid issuing a redundant second draw here during window resizes.
             drawableSize = CGSize(width: targetW, height: targetH)
-            if bounds.width > 0 && bounds.height > 0 {
-                draw()
-            }
         }
     }
 }

@@ -643,12 +643,12 @@ struct DuckDevelopView: View {
                     model.mergeMode = 0
                     model.showMergeSheet = true
                 }
-                .disabled(model.filmstrip.compactMap(\.source.rawURL).count < 2)
+                .disabled(!model.hasMultipleRawPhotos)
                 Button("Merge to Panorama…") {
                     model.mergeMode = 1
                     model.showMergeSheet = true
                 }
-                .disabled(model.filmstrip.compactMap(\.source.rawURL).count < 2)
+                .disabled(!model.hasMultipleRawPhotos)
                 Button("Plugins…") {
                     DuckDevelopSettingsWindowController.shared.show(model: model, initialTab: .plugins)
                 }
@@ -829,94 +829,9 @@ struct DuckDevelopView: View {
                             )
                     }
 
-                    // Before / After overlay:
-                    // When Metal `previewBuffer` + `beforeBuffer` are active, the actual pixel split
-                    // is rendered pixel-locked inside `MetalCanvasShader.duck_fs`; SwiftUI only draws
-                    // the pill labels and draggable divider handle (falling back to Image when CPU Repair is active).
-                    if model.beforeAfterMode == .before, let before = model.beforeImage {
-                        if model.previewBuffer == nil || model.beforeBuffer == nil {
-                            Image(nsImage: before)
-                                .resizable()
-                                .interpolation(.high)
-                                .frame(width: imgRect.width, height: imgRect.height)
-                                .position(x: imgRect.midX, y: imgRect.midY)
-                                .allowsHitTesting(false)
-                        }
-                        Text("Before")
-                            .font(.system(size: 11, weight: .semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .duckGlassCapsule()
-                            .position(x: imgRect.minX + 38, y: imgRect.minY + 22)
-                            .allowsHitTesting(false)
-                    } else if model.beforeAfterMode == .split, let before = model.beforeImage {
-                        let splitX = imgRect.minX + imgRect.width * model.beforeAfterSplit
-                        if model.previewBuffer == nil || model.beforeBuffer == nil {
-                            Image(nsImage: before)
-                                .resizable()
-                                .interpolation(.high)
-                                .frame(width: imgRect.width, height: imgRect.height)
-                                .position(x: imgRect.midX, y: imgRect.midY)
-                                .mask(alignment: .leading) {
-                                    Rectangle()
-                                        .frame(width: max(0, imgRect.width * model.beforeAfterSplit), height: imgRect.height)
-                                        .position(x: imgRect.minX + (imgRect.width * model.beforeAfterSplit) / 2, y: imgRect.midY)
-                                }
-                                .allowsHitTesting(false)
-                        }
-
-                        // Draggable split divider line & handle
-                        ZStack {
-                            Rectangle()
-                                .fill(Color.white.opacity(0.92))
-                                .frame(width: 2, height: imgRect.height)
-                            Circle()
-                                .fill(Color.black.opacity(0.75))
-                                .frame(width: 28, height: 28)
-                                .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
-                                .overlay(
-                                    Image(systemName: "arrow.left.and.right")
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(.white)
-                                )
-                        }
-                        .position(x: splitX, y: imgRect.midY)
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { val in
-                                    let f = (val.location.x - imgRect.minX) / max(1, imgRect.width)
-                                    model.beforeAfterSplit = min(0.98, max(0.02, f))
-                                }
-                        )
-                        .accessibilityLabel("Before and After split divider")
-                        .accessibilityValue("\(Int((model.beforeAfterSplit * 100).rounded())) percent")
-                        .accessibilityAdjustableAction { direction in
-                            switch direction {
-                            case .increment:
-                                model.beforeAfterSplit = min(0.98, model.beforeAfterSplit + 0.05)
-                            case .decrement:
-                                model.beforeAfterSplit = max(0.02, model.beforeAfterSplit - 0.05)
-                            @unknown default:
-                                break
-                            }
-                        }
-
-                        Text("Before")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 3.5)
-                            .duckGlassCapsule()
-                            .position(x: imgRect.minX + 36, y: imgRect.minY + 22)
-                            .allowsHitTesting(false)
-
-                        Text("After")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 3.5)
-                            .duckGlassCapsule()
-                            .position(x: imgRect.maxX - 32, y: imgRect.minY + 22)
-                            .allowsHitTesting(false)
-                    }
+                    // Before / After overlay isolated in a child View struct so `photoCanvas` never
+                    // subscribes to `previewBuffer`, `beforeBuffer`, or `beforeAfterSplit`.
+                    BeforeAfterOverlayView(model: model, imgRect: imgRect)
 
                     CanvasInteractiveOverlay(model: model, viewportSize: geo.size, imageRect: imgRect)
                         .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
@@ -1203,14 +1118,7 @@ struct DuckDevelopView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    if model.showScopeHUD {
-                        ScopeHUDView(
-                            scope: model.scopeData,
-                            exifSummary: model.exifSummaryLine,
-                            showShadowClipping: $model.showShadowClipping,
-                            showHighlightClipping: $model.showHighlightClipping
-                        )
-                    }
+                    InspectorScopeHostView(model: model)
 
                     switch model.activeTab {
                     case .edits:
@@ -2061,35 +1969,14 @@ private struct RepairPaintingOverlay: View {
             ? BrushOptionMath.effectiveErase(baseErase: model.repairBrushErase, optionHeld: isOptionHeld)
             : false
         ZStack(alignment: .topLeading) {
-            // Smooth continuous rounded strokes in viewport space (flat single-opacity mask + true .clear erasing!)
-            Canvas { ctx, _ in
-                ctx.drawLayer { layer in
-                    let solidTint: Color = model.repairMode == .aiRemove ? .red : .cyan
-                    for stroke in model.repairStrokes where !stroke.points.isEmpty {
-                        let diam = max(2, stroke.radiusFraction * minDim * 2)
-                        let sr = diam / 2
-                        let style = StrokeStyle(lineWidth: diam, lineCap: .round, lineJoin: .round)
-                        layer.blendMode = stroke.erase ? .clear : .normal
-                        let strokeColor: Color = stroke.erase ? .black : solidTint
-                        let mapped = stroke.points.map(toViewport)
-                        if mapped.count == 1 {
-                            let p = mapped[0]
-                            layer.fill(
-                                Path(ellipseIn: CGRect(x: p.x - sr, y: p.y - sr, width: diam, height: diam)),
-                                with: .color(strokeColor)
-                            )
-                        } else {
-                            var path = Path()
-                            path.move(to: mapped[0])
-                            for p in mapped.dropFirst() { path.addLine(to: p) }
-                            layer.stroke(path, with: .color(strokeColor), style: style)
-                        }
-                    }
-                }
-            }
-            .opacity(model.repairMode == .aiRemove ? 0.45 : 0.42)
-            .frame(width: viewportSize.width, height: viewportSize.height)
-            .allowsHitTesting(false)
+            // Isolated stroke canvas child view so 120Hz cursor hover (`@State hoverPoint`) never
+            // re-executes the full-viewport `ctx.drawLayer` stroke replay!
+            RepairStrokesCanvasView(
+                strokes: model.repairStrokes,
+                isAIRemove: model.repairMode == .aiRemove,
+                viewportSize: viewportSize,
+                imageRect: imageRect
+            )
 
             // Live brush size cursor ring (+ Photoshop/Photomator-style live sampled texture preview for Clone Stamp!)
             if let hp = hoverPoint {
@@ -2498,5 +2385,161 @@ private struct StatusToastHostView: View {
                 Spacer()
             }
         }
+    }
+}
+
+/// Isolated `@Observable` boundary for Before/After split overlay so `photoCanvas` never
+/// subscribes to `previewBuffer`, `beforeBuffer`, or `beforeAfterSplit`.
+private struct BeforeAfterOverlayView: View {
+    var model: DuckDevelopModel
+    let imgRect: CGRect
+
+    var body: some View {
+        if model.beforeAfterMode == .before, let before = model.beforeImage {
+            if model.previewBuffer == nil || model.beforeBuffer == nil {
+                Image(nsImage: before)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: imgRect.width, height: imgRect.height)
+                    .position(x: imgRect.midX, y: imgRect.midY)
+                    .allowsHitTesting(false)
+            }
+            Text("Before")
+                .font(.system(size: 11, weight: .semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .duckGlassCapsule()
+                .position(x: imgRect.minX + 38, y: imgRect.minY + 22)
+                .allowsHitTesting(false)
+        } else if model.beforeAfterMode == .split, let before = model.beforeImage {
+            let splitX = imgRect.minX + imgRect.width * model.beforeAfterSplit
+            if model.previewBuffer == nil || model.beforeBuffer == nil {
+                Image(nsImage: before)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: imgRect.width, height: imgRect.height)
+                    .position(x: imgRect.midX, y: imgRect.midY)
+                    .mask(alignment: .leading) {
+                        Rectangle()
+                            .frame(width: max(0, imgRect.width * model.beforeAfterSplit), height: imgRect.height)
+                            .position(x: imgRect.minX + (imgRect.width * model.beforeAfterSplit) / 2, y: imgRect.midY)
+                    }
+                    .allowsHitTesting(false)
+            }
+
+            ZStack {
+                Rectangle()
+                    .fill(Color.white.opacity(0.92))
+                    .frame(width: 2, height: imgRect.height)
+                Circle()
+                    .fill(Color.black.opacity(0.75))
+                    .frame(width: 28, height: 28)
+                    .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                    .overlay(
+                        Image(systemName: "arrow.left.and.right")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white)
+                    )
+            }
+            .position(x: splitX, y: imgRect.midY)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { val in
+                        let f = (val.location.x - imgRect.minX) / max(1, imgRect.width)
+                        model.beforeAfterSplit = min(0.98, max(0.02, f))
+                    }
+            )
+            .accessibilityLabel("Before and After split divider")
+            .accessibilityValue("\(Int((model.beforeAfterSplit * 100).rounded())) percent")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment:
+                    model.beforeAfterSplit = min(0.98, model.beforeAfterSplit + 0.05)
+                case .decrement:
+                    model.beforeAfterSplit = max(0.02, model.beforeAfterSplit - 0.05)
+                @unknown default:
+                    break
+                }
+            }
+
+            Text("Before")
+                .font(.system(size: 10.5, weight: .semibold))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3.5)
+                .duckGlassCapsule()
+                .position(x: imgRect.minX + 36, y: imgRect.minY + 22)
+                .allowsHitTesting(false)
+
+            Text("After")
+                .font(.system(size: 10.5, weight: .semibold))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3.5)
+                .duckGlassCapsule()
+                .position(x: imgRect.maxX - 32, y: imgRect.minY + 22)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+/// Isolated `@Observable` boundary for the Inspector Histogram/Scope HUD so 15fps `scopeData`
+/// updates never invalidate `DuckDevelopView.body`, the toolbar, or the filmstrip.
+private struct InspectorScopeHostView: View {
+    @Bindable var model: DuckDevelopModel
+
+    var body: some View {
+        if model.showScopeHUD {
+            ScopeHUDView(
+                scope: model.scopeData,
+                exifSummary: model.exifSummaryLine,
+                showShadowClipping: $model.showShadowClipping,
+                showHighlightClipping: $model.showHighlightClipping
+            )
+        }
+    }
+}
+
+/// Isolated stroke layer for Repair/Clone painting so 120Hz cursor hover moves don't
+/// re-allocate and replay the full-viewport `ctx.drawLayer` backing store.
+private struct RepairStrokesCanvasView: View {
+    let strokes: [RepairStroke]
+    let isAIRemove: Bool
+    let viewportSize: CGSize
+    let imageRect: CGRect
+
+    var body: some View {
+        let minDim = min(imageRect.width, imageRect.height)
+        Canvas { ctx, _ in
+            ctx.drawLayer { layer in
+                let solidTint: Color = isAIRemove ? .red : .cyan
+                for stroke in strokes where !stroke.points.isEmpty {
+                    let diam = max(2, stroke.radiusFraction * minDim * 2)
+                    let sr = diam / 2
+                    let style = StrokeStyle(lineWidth: diam, lineCap: .round, lineJoin: .round)
+                    layer.blendMode = stroke.erase ? .clear : .normal
+                    let strokeColor: Color = stroke.erase ? .black : solidTint
+                    let mapped = stroke.points.map {
+                        CGPoint(
+                            x: imageRect.minX + $0.x * imageRect.width,
+                            y: imageRect.minY + $0.y * imageRect.height
+                        )
+                    }
+                    if mapped.count == 1 {
+                        let p = mapped[0]
+                        layer.fill(
+                            Path(ellipseIn: CGRect(x: p.x - sr, y: p.y - sr, width: diam, height: diam)),
+                            with: .color(strokeColor)
+                        )
+                    } else {
+                        var path = Path()
+                        path.move(to: mapped[0])
+                        for p in mapped.dropFirst() { path.addLine(to: p) }
+                        layer.stroke(path, with: .color(strokeColor), style: style)
+                    }
+                }
+            }
+        }
+        .opacity(isAIRemove ? 0.45 : 0.42)
+        .frame(width: viewportSize.width, height: viewportSize.height)
+        .allowsHitTesting(false)
     }
 }

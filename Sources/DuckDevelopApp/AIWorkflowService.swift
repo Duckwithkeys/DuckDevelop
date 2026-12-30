@@ -473,135 +473,29 @@ enum DebandFilter {
         guard level != .off else { return image }
         let w = image.width
         let h = image.height
-        guard w > 2, h > 2 else { return image }
-
-        let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        let bytesPerRow = w * 4
-        var src = [UInt8](repeating: 0, count: h * bytesPerRow)
-        var dst = src
-        guard let ctx = CGContext(
-            data: &src, width: w, height: h,
-            bitsPerComponent: 8, bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return image }
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-
-        let threshold = level.threshold * 255.0
-        let dither = level.ditherAmount * 255.0
-        let offsets: [(Int, Int)] = [(-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, -1), (-1, 1), (1, 1)]
-
-        src.withUnsafeBufferPointer { srcBuf in
-            dst.withUnsafeMutableBufferPointer { dstBuf in
-                guard let srcBase = srcBuf.baseAddress, let dstBase = dstBuf.baseAddress else { return }
-                nonisolated(unsafe) let srcPtr = srcBase
-                nonisolated(unsafe) let dstPtr = dstBase
-                DispatchQueue.concurrentPerform(iterations: h) { y in
-                    let rowOff = y * bytesPerRow
-                    for x in 0..<w {
-                        let i = rowOff + x * 4
-                        let r0 = Float(srcPtr[i])
-                        let g0 = Float(srcPtr[i + 1])
-                        let b0 = Float(srcPtr[i + 2])
-
-                        var sumR = r0
-                        var sumG = g0
-                        var sumB = b0
-                        var weight: Float = 1.0
-
-                        for (dx, dy) in offsets {
-                            let nx = min(w - 1, max(0, x + dx))
-                            let ny = min(h - 1, max(0, y + dy))
-                            let j = ny * bytesPerRow + nx * 4
-                            let nr = Float(srcPtr[j])
-                            let ng = Float(srcPtr[j + 1])
-                            let nb = Float(srcPtr[j + 2])
-                            let diff = max(abs(nr - r0), max(abs(ng - g0), abs(nb - b0)))
-                            if diff <= threshold {
-                                let wgt = 1.0 - (diff / max(1.0, threshold))
-                                sumR += nr * wgt
-                                sumG += ng * wgt
-                                sumB += nb * wgt
-                                weight += wgt
-                            }
-                        }
-
-                        let d = DevelopMath.bayer4x4(x: x, y: y) * dither
-                        dstPtr[i]     = UInt8(min(255, max(0, Int((sumR / weight + d).rounded()))))
-                        dstPtr[i + 1] = UInt8(min(255, max(0, Int((sumG / weight + d).rounded()))))
-                        dstPtr[i + 2] = UInt8(min(255, max(0, Int((sumB / weight + d).rounded()))))
-                        dstPtr[i + 3] = srcPtr[i + 3]
-                    }
-                }
-            }
-        }
-
-        guard let outCtx = CGContext(
-            data: &dst, width: w, height: h,
-            bitsPerComponent: 8, bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ), let outImg = outCtx.makeImage() else { return image }
-        return outImg
+        guard w > 2, h > 2,
+              let src = OnnxImageHelpers.extractRGBA(from: image) else { return image }
+        let dst = DevelopMath.applyDebandRGBA(
+            rgba: src,
+            width: w,
+            height: h,
+            thresholdNorm: level.threshold,
+            ditherNorm: level.ditherAmount
+        )
+        return OnnxImageHelpers.makeCGImage(rgba: dst, width: w, height: h, colorSpace: image.colorSpace) ?? image
     }
 
     /// Direct multi-core RGBA-to-RGBA edge-preserving deband + 4x4 Bayer ordered dither
-    /// with zero CGContext/CGImage copies (used by full-res exports).
+    /// with zero CGContext/CGImage copies and zero per-pixel heap allocations (used by full-res exports).
     static func applyToRGBA(rgba: Data, width w: Int, height h: Int, level: DebandLevel) -> Data {
-        let total = w * h * 4
-        guard level != .off, w > 2, h > 2, rgba.count >= total else { return rgba }
-        var dst = Data(count: total)
-        let bytesPerRow = w * 4
-        let threshold = level.threshold * 255.0
-        let dither = level.ditherAmount * 255.0
-        let offsets: [(Int, Int)] = [(-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, -1), (-1, 1), (1, 1)]
-
-        rgba.withUnsafeBytes { srcRaw in
-            dst.withUnsafeMutableBytes { dstRaw in
-                guard let srcBase = srcRaw.bindMemory(to: UInt8.self).baseAddress,
-                      let dstBase = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return }
-                nonisolated(unsafe) let srcPtr = srcBase
-                nonisolated(unsafe) let dstPtr = dstBase
-                DispatchQueue.concurrentPerform(iterations: h) { y in
-                    let rowOff = y * bytesPerRow
-                    for x in 0..<w {
-                        let i = rowOff + x * 4
-                        let r0 = Float(srcPtr[i])
-                        let g0 = Float(srcPtr[i + 1])
-                        let b0 = Float(srcPtr[i + 2])
-
-                        var sumR = r0
-                        var sumG = g0
-                        var sumB = b0
-                        var weight: Float = 1.0
-
-                        for (dx, dy) in offsets {
-                            let nx = min(w - 1, max(0, x + dx))
-                            let ny = min(h - 1, max(0, y + dy))
-                            let j = ny * bytesPerRow + nx * 4
-                            let nr = Float(srcPtr[j])
-                            let ng = Float(srcPtr[j + 1])
-                            let nb = Float(srcPtr[j + 2])
-                            let diff = max(abs(nr - r0), max(abs(ng - g0), abs(nb - b0)))
-                            if diff <= threshold {
-                                let wgt = 1.0 - (diff / max(1.0, threshold))
-                                sumR += nr * wgt
-                                sumG += ng * wgt
-                                sumB += nb * wgt
-                                weight += wgt
-                            }
-                        }
-
-                        let d = DevelopMath.bayer4x4(x: x, y: y) * dither
-                        dstPtr[i]     = UInt8(min(255, max(0, Int((sumR / weight + d).rounded()))))
-                        dstPtr[i + 1] = UInt8(min(255, max(0, Int((sumG / weight + d).rounded()))))
-                        dstPtr[i + 2] = UInt8(min(255, max(0, Int((sumB / weight + d).rounded()))))
-                        dstPtr[i + 3] = srcPtr[i + 3]
-                    }
-                }
-            }
-        }
-        return dst
+        guard level != .off else { return rgba }
+        return DevelopMath.applyDebandRGBA(
+            rgba: rgba,
+            width: w,
+            height: h,
+            thresholdNorm: level.threshold,
+            ditherNorm: level.ditherAmount
+        )
     }
 }
 
@@ -651,26 +545,7 @@ enum OnnxImageHelpers {
         guard processed.width == w, processed.height == h,
               let a = extractRGBA(from: original),
               let b = extractRGBA(from: processed) else { return processed }
-        var out = Data(count: w * h * 4)
-        let inv = 1.0 - t
-        a.withUnsafeBytes { aBuf in
-            b.withUnsafeBytes { bBuf in
-                out.withUnsafeMutableBytes { oBuf in
-                    let ap = aBuf.bindMemory(to: UInt8.self)
-                    let bp = bBuf.bindMemory(to: UInt8.self)
-                    let op = oBuf.bindMemory(to: UInt8.self)
-                    let count = w * h * 4
-                    var i = 0
-                    while i < count {
-                        op[i]     = UInt8(min(255, max(0, Int((Float(ap[i]) * inv + Float(bp[i]) * t).rounded()))))
-                        op[i + 1] = UInt8(min(255, max(0, Int((Float(ap[i + 1]) * inv + Float(bp[i + 1]) * t).rounded()))))
-                        op[i + 2] = UInt8(min(255, max(0, Int((Float(ap[i + 2]) * inv + Float(bp[i + 2]) * t).rounded()))))
-                        op[i + 3] = 255
-                        i += 4
-                    }
-                }
-            }
-        }
+        let out = blendRGBA(original: a, processed: b, width: w, height: h, strength: t)
         return makeCGImage(rgba: out, width: w, height: h) ?? processed
     }
 
@@ -965,99 +840,36 @@ struct RepairStroke: Sendable {
 enum RepairService {
     /// Classic soft-brush Clone Stamp copying from `sourcePoint` along smooth `strokes` (normalized `0...1`),
     /// honoring per-stroke radius and erase strokes via a feathered grayscale mask.
-    static func applyCloneStamp(
-        to image: CGImage,
+    /// In-place, bounding-box-cropped Clone Stamp directly on RGBA8 bytes.
+    /// Rasterizes and feathers the stroke mask strictly inside the padded stroke bounding box
+    /// (avoiding ~600–900 MB of full-resolution mask/blur/RGBA allocations on 45–61 MP exports).
+    static func applyCloneStampInPlace(
+        rgba: inout Data,
+        width w: Int,
+        height h: Int,
         sourceNormalized: CGPoint,
         strokes: [RepairStroke],
         radiusFraction: CGFloat,
         feather: CGFloat,
         opacity: CGFloat
-    ) -> CGImage {
-        guard let firstPt = strokes.first(where: { !$0.erase && !$0.points.isEmpty })?.points.first else {
-            return image
+    ) {
+        guard w > 0, h > 0, rgba.count >= w * h * 4,
+              let firstPt = strokes.first(where: { !$0.erase && !$0.points.isEmpty })?.points.first else {
+            return
         }
-        let w = image.width
-        let h = image.height
-        guard w > 0, h > 0 else { return image }
 
         let minDim = CGFloat(min(w, h))
         let defaultRadius = max(1.0, radiusFraction * minDim)
-        guard let maskCtx = CGContext(
-            data: nil, width: w, height: h,
-            bitsPerComponent: 8, bytesPerRow: w,
-            space: CGColorSpaceCreateDeviceGray(),
-            bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) else { return image }
-        maskCtx.setFillColor(gray: 0, alpha: 1)
-        maskCtx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-        maskCtx.setLineCap(.round)
-        maskCtx.setLineJoin(.round)
-
-        for stroke in strokes where !stroke.points.isEmpty {
-            let gray: CGFloat = stroke.erase ? 0.0 : 1.0
-            maskCtx.setStrokeColor(gray: gray, alpha: 1)
-            maskCtx.setFillColor(gray: gray, alpha: 1)
-            let r = stroke.radiusFraction > 0 ? max(1.0, stroke.radiusFraction * minDim) : defaultRadius
-            maskCtx.setLineWidth(r * 2)
-            let mapped = stroke.points.map { CGPoint(x: $0.x * CGFloat(w), y: CGFloat(h) - $0.y * CGFloat(h)) }
-            if mapped.count == 1 {
-                let p = mapped[0]
-                maskCtx.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
-            } else {
-                maskCtx.move(to: mapped[0])
-                for p in mapped.dropFirst() { maskCtx.addLine(to: p) }
-                maskCtx.strokePath()
-            }
-        }
-        guard let rawMask = maskCtx.makeImage() else { return image }
-
-        // Feather mask with Gaussian blur proportional to `feather * defaultRadius`
         let blurSigma = max(0.0, Double(feather) * Double(defaultRadius) * 0.45)
-        var maskCI = CIImage(cgImage: rawMask)
-        if blurSigma > 0.25 {
-            maskCI = maskCI
-                .clampedToExtent()
-                .applyingGaussianBlur(sigma: blurSigma)
-                .cropped(to: CGRect(x: 0, y: 0, width: w, height: h))
-        }
-        guard let featheredMaskCG = sharedGPUCIContext.createCGImage(maskCI, from: CGRect(x: 0, y: 0, width: w, height: h)) else {
-            return image
-        }
 
-        // Extract grayscale mask bytes
-        var maskBytes = [UInt8](repeating: 0, count: w * h)
-        guard let mReadCtx = CGContext(
-            data: &maskBytes, width: w, height: h,
-            bitsPerComponent: 8, bytesPerRow: w,
-            space: CGColorSpaceCreateDeviceGray(),
-            bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) else { return image }
-        mReadCtx.draw(featheredMaskCG, in: CGRect(x: 0, y: 0, width: w, height: h))
-
-        let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        let bytesPerRow = w * 4
-        var src = [UInt8](repeating: 0, count: h * bytesPerRow)
-        guard let ctx = CGContext(
-            data: &src, width: w, height: h,
-            bitsPerComponent: 8, bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return image }
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        var dst = src
-
-        let offX = Int(((sourceNormalized.x - firstPt.x) * CGFloat(w)).rounded())
-        let offY = Int(((sourceNormalized.y - firstPt.y) * CGFloat(h)).rounded())
-        let clampedOpacity = Float(min(1.0, max(0.0, opacity)))
-
-        // Restrict Clone Stamp scan to the padded stroke bounding box and parallelize rows across cores.
-        var maxR = CGFloat(defaultRadius)
+        // 1. Compute tight padded stroke bounding box BEFORE allocating any mask buffer
+        var maxR = defaultRadius
         var minPX = w
         var maxPX = 0
         var minPY = h
         var maxPY = 0
         for s in strokes {
-            let sr = s.radiusFraction > 0 ? max(2.0, s.radiusFraction * minDim) : CGFloat(defaultRadius)
+            let sr = s.radiusFraction > 0 ? max(1.0, s.radiusFraction * minDim) : defaultRadius
             if sr > maxR { maxR = sr }
             for pt in s.points {
                 let px = Int((pt.x * CGFloat(w)).rounded())
@@ -1069,112 +881,163 @@ enum RepairService {
             }
         }
         let padPx = Int(ceil(Double(maxR) + blurSigma * 3.0 + 4.0))
-        let yStart = max(0, minPY - padPx)
-        let yEnd = min(h, maxPY + padPx + 1)
         let xStart = max(0, minPX - padPx)
         let xEnd = min(w, maxPX + padPx + 1)
+        let yStart = max(0, minPY - padPx)
+        let yEnd = min(h, maxPY + padPx + 1)
+        let boxW = xEnd - xStart
+        let boxH = yEnd - yStart
+        guard boxW > 0, boxH > 0 else { return }
 
-        if yStart < yEnd && xStart < xEnd {
-            let rowCount = yEnd - yStart
-            src.withUnsafeBufferPointer { sBuf in
+        // 2. Rasterize strokes ONLY inside `(boxW × boxH)`
+        guard let maskCtx = CGContext(
+            data: nil, width: boxW, height: boxH,
+            bitsPerComponent: 8, bytesPerRow: boxW,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else { return }
+        maskCtx.setFillColor(gray: 0, alpha: 1)
+        maskCtx.fill(CGRect(x: 0, y: 0, width: boxW, height: boxH))
+        maskCtx.setLineCap(.round)
+        maskCtx.setLineJoin(.round)
+
+        for stroke in strokes where !stroke.points.isEmpty {
+            let gray: CGFloat = stroke.erase ? 0.0 : 1.0
+            maskCtx.setStrokeColor(gray: gray, alpha: 1)
+            maskCtx.setFillColor(gray: gray, alpha: 1)
+            let r = stroke.radiusFraction > 0 ? max(1.0, stroke.radiusFraction * minDim) : defaultRadius
+            maskCtx.setLineWidth(r * 2)
+            let mapped = stroke.points.map {
+                CGPoint(
+                    x: $0.x * CGFloat(w) - CGFloat(xStart),
+                    y: CGFloat(yEnd) - $0.y * CGFloat(h)
+                )
+            }
+            if mapped.count == 1 {
+                let p = mapped[0]
+                maskCtx.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
+            } else {
+                maskCtx.move(to: mapped[0])
+                for p in mapped.dropFirst() { maskCtx.addLine(to: p) }
+                maskCtx.strokePath()
+            }
+        }
+        guard let rawMask = maskCtx.makeImage() else { return }
+
+        var maskBytes = [UInt8](repeating: 0, count: boxW * boxH)
+        let boxRect = CGRect(x: 0, y: 0, width: boxW, height: boxH)
+        if blurSigma > 0.25 {
+            let maskCI = CIImage(cgImage: rawMask)
+                .clampedToExtent()
+                .applyingGaussianBlur(sigma: blurSigma)
+                .cropped(to: boxRect)
+            maskBytes.withUnsafeMutableBytes { mRaw in
+                guard let mPtr = mRaw.baseAddress else { return }
+                sharedGPUCIContext.render(
+                    maskCI,
+                    toBitmap: mPtr,
+                    rowBytes: boxW,
+                    bounds: boxRect,
+                    format: .L8,
+                    colorSpace: CGColorSpaceCreateDeviceGray()
+                )
+            }
+        } else {
+            guard let mReadCtx = CGContext(
+                data: &maskBytes, width: boxW, height: boxH,
+                bitsPerComponent: 8, bytesPerRow: boxW,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
+            ) else { return }
+            mReadCtx.draw(rawMask, in: boxRect)
+        }
+
+        let offX = Int(((sourceNormalized.x - firstPt.x) * CGFloat(w)).rounded())
+        let offY = Int(((sourceNormalized.y - firstPt.y) * CGFloat(h)).rounded())
+        let clampedOpacity = Float(min(1.0, max(0.0, opacity)))
+        let bytesPerRow = w * 4
+
+        // Snapshot only the source patch rectangle (at most `boxW × boxH × 4` bytes) so overlapping
+        // src/dst clone regions never read already-mutated destination pixels.
+        let srcX0 = max(0, min(w, xStart + offX))
+        let srcX1 = max(0, min(w, xEnd + offX))
+        let srcY0 = max(0, min(h, yStart + offY))
+        let srcY1 = max(0, min(h, yEnd + offY))
+        let srcW = srcX1 - srcX0
+        let srcH = srcY1 - srcY0
+        guard srcW > 0, srcH > 0 else { return }
+
+        var srcPatch = [UInt8](repeating: 0, count: srcW * srcH * 4)
+        rgba.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            srcPatch.withUnsafeMutableBytes { spRaw in
+                guard let sp = spRaw.bindMemory(to: UInt8.self).baseAddress else { return }
+                for sy in 0..<srcH {
+                    memcpy(sp + sy * srcW * 4, base + (srcY0 + sy) * bytesPerRow + srcX0 * 4, srcW * 4)
+                }
+            }
+        }
+
+        rgba.withUnsafeMutableBytes { dstRaw in
+            srcPatch.withUnsafeBufferPointer { sBuf in
                 maskBytes.withUnsafeBufferPointer { mBuf in
-                    dst.withUnsafeMutableBufferPointer { dBuf in
-                        guard let sPtr = sBuf.baseAddress, let mPtr = mBuf.baseAddress, let dPtr = dBuf.baseAddress else { return }
-                        nonisolated(unsafe) let sSafe = sPtr
-                        nonisolated(unsafe) let mSafe = mPtr
-                        nonisolated(unsafe) let dSafe = dPtr
-                        DispatchQueue.concurrentPerform(iterations: rowCount) { dy in
-                            let py = yStart + dy
-                            let sy = py + offY
-                            guard sy >= 0, sy < h else { return }
-                            let mRow = py * w
-                            let dRow = py * bytesPerRow
-                            let sRow = sy * bytesPerRow
-                            for px in xStart..<xEnd {
-                                let m = mSafe[mRow + px]
-                                if m == 0 { continue }
-                                let sx = px + offX
-                                guard sx >= 0, sx < w else { continue }
-                                let alpha = (Float(m) / 255.0) * clampedOpacity
-                                let inv = 1.0 - alpha
-                                let di = dRow + px * 4
-                                let si = sRow + sx * 4
-                                dSafe[di]     = UInt8(min(255, max(0, Int((Float(sSafe[di]) * inv + Float(sSafe[si]) * alpha).rounded()))))
-                                dSafe[di + 1] = UInt8(min(255, max(0, Int((Float(sSafe[di + 1]) * inv + Float(sSafe[si + 1]) * alpha).rounded()))))
-                                dSafe[di + 2] = UInt8(min(255, max(0, Int((Float(sSafe[di + 2]) * inv + Float(sSafe[si + 2]) * alpha).rounded()))))
-                            }
+                    guard let dPtr = dstRaw.bindMemory(to: UInt8.self).baseAddress,
+                          let sPtr = sBuf.baseAddress,
+                          let mPtr = mBuf.baseAddress else { return }
+                    nonisolated(unsafe) let dSafe = dPtr
+                    nonisolated(unsafe) let sSafe = sPtr
+                    nonisolated(unsafe) let mSafe = mPtr
+                    DispatchQueue.concurrentPerform(iterations: boxH) { dy in
+                        let py = yStart + dy
+                        let sy = py + offY
+                        guard sy >= srcY0, sy < srcY1 else { return }
+                        let mRow = dy * boxW
+                        let dRow = py * bytesPerRow
+                        let sRow = (sy - srcY0) * srcW * 4
+                        for dx in 0..<boxW {
+                            let m = mSafe[mRow + dx]
+                            if m == 0 { continue }
+                            let px = xStart + dx
+                            let sx = px + offX
+                            guard sx >= srcX0, sx < srcX1 else { continue }
+                            let alpha = (Float(m) / 255.0) * clampedOpacity
+                            let inv = 1.0 - alpha
+                            let di = dRow + px * 4
+                            let si = sRow + (sx - srcX0) * 4
+                            dSafe[di]     = UInt8(min(255, max(0, Int((Float(dSafe[di]) * inv + Float(sSafe[si]) * alpha).rounded()))))
+                            dSafe[di + 1] = UInt8(min(255, max(0, Int((Float(dSafe[di + 1]) * inv + Float(sSafe[si + 1]) * alpha).rounded()))))
+                            dSafe[di + 2] = UInt8(min(255, max(0, Int((Float(dSafe[di + 2]) * inv + Float(sSafe[si + 2]) * alpha).rounded()))))
                         }
                     }
                 }
             }
         }
-
-        guard let outCtx = CGContext(
-            data: &dst, width: w, height: h,
-            bitsPerComponent: 8, bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ), let outImg = outCtx.makeImage() else { return image }
-        return outImg
     }
 
-    /// Direct multi-core RGBA-to-RGBA edge-preserving deband + 4x4 Bayer ordered dither
-    /// with zero CGContext/CGImage copies (used by full-res exports).
-    static func applyToRGBA(rgba: Data, width w: Int, height h: Int, level: DebandLevel) -> Data {
-        let total = w * h * 4
-        guard level != .off, w > 2, h > 2, rgba.count >= total else { return rgba }
-        var dst = Data(count: total)
-        let bytesPerRow = w * 4
-        let threshold = level.threshold * 255.0
-        let dither = level.ditherAmount * 255.0
-        let offsets: [(Int, Int)] = [(-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, -1), (-1, 1), (1, 1)]
-
-        rgba.withUnsafeBytes { srcRaw in
-            dst.withUnsafeMutableBytes { dstRaw in
-                guard let srcBase = srcRaw.bindMemory(to: UInt8.self).baseAddress,
-                      let dstBase = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return }
-                nonisolated(unsafe) let srcPtr = srcBase
-                nonisolated(unsafe) let dstPtr = dstBase
-                DispatchQueue.concurrentPerform(iterations: h) { y in
-                    let rowOff = y * bytesPerRow
-                    for x in 0..<w {
-                        let i = rowOff + x * 4
-                        let r0 = Float(srcPtr[i])
-                        let g0 = Float(srcPtr[i + 1])
-                        let b0 = Float(srcPtr[i + 2])
-
-                        var sumR = r0
-                        var sumG = g0
-                        var sumB = b0
-                        var weight: Float = 1.0
-
-                        for (dx, dy) in offsets {
-                            let nx = min(w - 1, max(0, x + dx))
-                            let ny = min(h - 1, max(0, y + dy))
-                            let j = ny * bytesPerRow + nx * 4
-                            let nr = Float(srcPtr[j])
-                            let ng = Float(srcPtr[j + 1])
-                            let nb = Float(srcPtr[j + 2])
-                            let diff = max(abs(nr - r0), max(abs(ng - g0), abs(nb - b0)))
-                            if diff <= threshold {
-                                let wgt = 1.0 - (diff / max(1.0, threshold))
-                                sumR += nr * wgt
-                                sumG += ng * wgt
-                                sumB += nb * wgt
-                                weight += wgt
-                            }
-                        }
-
-                        let d = DevelopMath.bayer4x4(x: x, y: y) * dither
-                        dstPtr[i]     = UInt8(min(255, max(0, Int((sumR / weight + d).rounded()))))
-                        dstPtr[i + 1] = UInt8(min(255, max(0, Int((sumG / weight + d).rounded()))))
-                        dstPtr[i + 2] = UInt8(min(255, max(0, Int((sumB / weight + d).rounded()))))
-                        dstPtr[i + 3] = srcPtr[i + 3]
-                    }
-                }
-            }
+    static func applyCloneStamp(
+        to image: CGImage,
+        sourceNormalized: CGPoint,
+        strokes: [RepairStroke],
+        radiusFraction: CGFloat,
+        feather: CGFloat,
+        opacity: CGFloat
+    ) -> CGImage {
+        let w = image.width
+        let h = image.height
+        guard w > 0, h > 0, var rgba = OnnxImageHelpers.extractRGBA(from: image) else {
+            return image
         }
-        return dst
+        applyCloneStampInPlace(
+            rgba: &rgba,
+            width: w,
+            height: h,
+            sourceNormalized: sourceNormalized,
+            strokes: strokes,
+            radiusFraction: radiusFraction,
+            feather: feather,
+            opacity: opacity
+        )
+        return OnnxImageHelpers.makeCGImage(rgba: rgba, width: w, height: h, colorSpace: image.colorSpace) ?? image
     }
 
     /// Runs local AI object removal: prefers macOS 27 Native Core AI **Big-LaMa** (832²/1024² GPU)

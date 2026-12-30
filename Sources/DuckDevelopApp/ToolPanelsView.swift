@@ -1365,7 +1365,6 @@ struct MaskingPanelView: View {
 struct DepthPanelView: View {
     @Bindable var model: DuckDevelopModel
     @ObservedObject private var aiModels = AIModelManager.shared
-    @ObservedObject private var hairMatting = SubjectMattingManager.shared
     @State private var showBlurFineTune = false
     @State private var showRelightFineTune = false
     @State private var showFogFineTune = false

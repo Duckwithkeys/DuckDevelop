@@ -1492,26 +1492,71 @@ final class DuckDevelopModel {
     // Photo & Render State
     var pairedSource: PairedPhotoSource?
     var photoInfo: PhotoInfo?
-    var previewImage: NSImage?
-    var previewBuffer: PreviewPixelBuffer?
-
-    /// Display size of the active preview frame (prefers Metal `previewBuffer` with zero NSImage allocation).
-    var activePreviewSize: CGSize? {
-        if let buf = previewBuffer, buf.width > 0, buf.height > 0 {
-            return CGSize(width: buf.width, height: buf.height)
-        }
-        if let img = previewImage, img.size.width > 0, img.size.height > 0 {
-            return img.size
-        }
-        return nil
+    var previewImage: NSImage? {
+        didSet { syncPreviewDisplaySize() }
+    }
+    var previewBuffer: PreviewPixelBuffer? {
+        didSet { syncPreviewDisplaySize() }
     }
 
-    /// Returns `previewImage` if already built, or lazily wraps the active Metal `previewBuffer` (including live FX!) or `latestFrameRGBA` into an `NSImage` on demand.
+    /// Separate `@Observable` display size updated ONLY when dimensions actually change (not on
+    /// every 60fps pixel revision) so `DuckDevelopView.photoCanvas` never invalidates the toolbar,
+    /// filmstrip, or inspector during slider drags.
+    private(set) var previewDisplaySize: CGSize?
+
+    private func syncPreviewDisplaySize() {
+        let next: CGSize?
+        if let buf = previewBuffer, buf.width > 0, buf.height > 0 {
+            next = CGSize(width: buf.width, height: buf.height)
+        } else if let img = previewImage, img.size.width > 0, img.size.height > 0 {
+            next = img.size
+        } else {
+            next = nil
+        }
+        if previewDisplaySize != next {
+            previewDisplaySize = next
+        }
+    }
+
+    /// Display size of the active preview frame (reads `previewDisplaySize` without subscribing to
+    /// 60fps `previewBuffer` pixel updates).
+    var activePreviewSize: CGSize? {
+        previewDisplaySize
+    }
+
+    @ObservationIgnored private var cachedPreviewNSImageRev: UInt64 = .max
+    @ObservationIgnored private var cachedPreviewNSImage: NSImage?
+
+    /// Pre-grouped and sorted presets cache computed once when `presets` loads so `EditsPanelView`
+    /// never runs `Dictionary(grouping:)` + locale sorts on every slider tick.
+    private(set) var groupedPresets: [(group: String, items: [PresetInfo])] = []
+
+    /// Cached count of filmstrip items with a RAW file so toolbar/menu commands never scan O(N) on every body pass.
+    var hasMultipleRawPhotos: Bool {
+        var count = 0
+        for item in filmstrip {
+            if item.source.rawURL != nil {
+                count += 1
+                if count >= 2 { return true }
+            }
+        }
+        return false
+    }
+
+    /// Returns `previewImage` if already built, or caches an `NSImage` per `previewBuffer.revision`
+    /// so 120Hz Clone Stamp cursor hover never allocates full-resolution `CGImage`/`NSImage` objects.
     func currentPreviewNSImage() -> NSImage? {
         if let img = previewImage { return img }
-        if let buf = previewBuffer, buf.width > 0, buf.height > 0,
-           let cg = OnnxImageHelpers.makeCGImage(rgba: buf.rgba, width: buf.width, height: buf.height) {
-            return NSImage(cgImage: cg, size: NSSize(width: buf.width, height: buf.height))
+        if let buf = previewBuffer, buf.width > 0, buf.height > 0 {
+            if cachedPreviewNSImageRev == buf.revision, let cached = cachedPreviewNSImage {
+                return cached
+            }
+            if let cg = OnnxImageHelpers.makeCGImage(rgba: buf.rgba, width: buf.width, height: buf.height) {
+                let ns = NSImage(cgImage: cg, size: NSSize(width: buf.width, height: buf.height))
+                cachedPreviewNSImageRev = buf.revision
+                cachedPreviewNSImage = ns
+                return ns
+            }
         }
         guard let rgba = latestFrameRGBA, latestFrameWidth > 0, latestFrameHeight > 0 else { return nil }
         guard let cg = OnnxImageHelpers.makeCGImage(
@@ -2555,6 +2600,11 @@ final class DuckDevelopModel {
             lastTimestamp = 0
             lock.unlock()
         }
+        var isVisible: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return visible
+        }
         func shouldCompute(interval: CFAbsoluteTime = 0.065) -> Bool {
             let now = CFAbsoluteTimeGetCurrent()
             lock.lock()
@@ -2644,8 +2694,10 @@ final class DuckDevelopModel {
                 self?.statusBanner = "Exported \(done) / \(total)..."
             }
         }
+        let sharedEditor = self.editor
         Task.detached(priority: .userInitiated) { [weak self] in
             let result = await Self.runBatchExport(
+                existingEditor: sharedEditor,
                 sources: items,
                 outDir: outDir,
                 format: format,
@@ -2706,11 +2758,10 @@ final class DuckDevelopModel {
             let rgba = frame.rgba
             let w = frame.width
             let h = frame.height
-            // Compute histogram asynchronously off the Rust render thread so the next
-            // queued slider render starts immediately without waiting on CPU scope stats.
-            // Always allow final non-draft frames through so settled histograms never go stale.
+            // Compute histogram asynchronously off the Rust render thread ONLY when visible
+            // (settled non-draft frames bypass the 65ms rate throttle, never visibility).
             let isSettledFrame = !frame.draft
-            if region == nil && (isSettledFrame || scopeThrottle.shouldCompute()) {
+            if region == nil && scopeThrottle.isVisible && (isSettledFrame || scopeThrottle.shouldCompute()) {
                 if isSettledFrame { _ = scopeThrottle.shouldCompute() }
                 scopeQueue.async { [weak self] in
                     let computed = ScopeData.compute(rgba: rgba, width: Int(w), height: Int(h))
@@ -2858,7 +2909,20 @@ final class DuckDevelopModel {
             let ed = try Editor(config: cfg, sink: relay)
             ed.setView(maxEdge: 2048)
             self.editor = ed
-            self.presets = ed.presets()
+            let loadedPresets = ed.presets()
+            self.presets = loadedPresets
+            let grouped = Dictionary(grouping: loadedPresets) { preset in
+                let g = preset.group.trimmingCharacters(in: .whitespacesAndNewlines)
+                return g.isEmpty ? "General" : g
+            }
+            self.groupedPresets = grouped.keys
+                .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+                .map { groupName in
+                    let items = (grouped[groupName] ?? []).sorted {
+                        $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+                    }
+                    return (group: groupName, items: items)
+                }
             self.modelPacks = ed.modelStatuses()
         } catch {
             statusBanner = "Engine startup failed: \(error.localizedDescription)"
@@ -3785,14 +3849,22 @@ final class DuckDevelopModel {
         if let prof = copied.profileName, profiles.contains(where: { $0.name == prof }) {
             _ = try? editor.setProfile(key: key, profileName: prof)
         }
-        _ = try? editor.setEffectExtra(key: key, name: "profile_amount", value: copied.profileAmount, held: true)
         _ = try? editor.setHdr(key: key, enabled: copied.isHDR)
         if copied.isAIDenoise != isAIDenoise {
             _ = try? editor.setAiDenoise(key: key, enabled: copied.isAIDenoise)
         }
 
+        // Batch all standard develop controls into ONE FFI edit transaction
+        var paramNames: [String] = []
+        var paramValues: [Float] = []
+        paramNames.reserveCapacity(copied.controlValues.count)
+        paramValues.reserveCapacity(copied.controlValues.count)
         for (cid, val) in copied.controlValues where controls[cid] != nil {
-            _ = try? editor.setParameter(key: key, name: cid, value: val, held: true)
+            paramNames.append(cid)
+            paramValues.append(val)
+        }
+        if !paramNames.isEmpty {
+            _ = try? editor.setParametersBatch(key: key, names: paramNames, values: paramValues)
         }
 
         // Apply Tone Curve
@@ -3809,45 +3881,53 @@ final class DuckDevelopModel {
             }
         }
 
-        _ = try? editor.setCurveSaturation(key: key, value: copied.refineCurveSat, held: true)
-        for (i, pv) in copied.parametric.prefix(4).enumerated() {
-            _ = try? editor.setParametric(key: key, index: UInt8(i), value: pv, held: true)
+        // Batch ALL extended settings (HSL, Grading, Parametric, Gray Mix, Lens, Vignette, Levels,
+        // Profile Amount) into ONE single FFI call + ONE undo step + ONE render!
+        var hslFlat = [Float](repeating: 0, count: 24)
+        for ch in copied.hsl where ch.index < 8 {
+            let base = Int(ch.index) * 3
+            hslFlat[base] = ch.hue
+            hslFlat[base + 1] = ch.saturation
+            hslFlat[base + 2] = ch.luminance
         }
-        _ = try? editor.setLevels(key: key, blackPoint: copied.blackPoint, whitePoint: copied.whitePoint, held: true)
-
-        _ = try? editor.setMonochrome(key: key, on: copied.monochrome)
-        for (i, gv) in copied.grayMix.prefix(8).enumerated() {
-            _ = try? editor.setGrayMix(key: key, channel: UInt8(i), value: gv, held: true)
+        var gradingFlat = [Float](repeating: 0, count: 12)
+        for w in copied.grading where w.index < 4 {
+            let base = Int(w.index) * 3
+            gradingFlat[base] = w.hue
+            gradingFlat[base + 1] = w.saturation
+            gradingFlat[base + 2] = w.luminance
         }
-        for ch in copied.hsl {
-            _ = try? editor.setHsl(key: key, channel: ch.index, component: 0, value: ch.hue, held: true)
-            _ = try? editor.setHsl(key: key, channel: ch.index, component: 1, value: ch.saturation, held: true)
-            _ = try? editor.setHsl(key: key, channel: ch.index, component: 2, value: ch.luminance, held: true)
-        }
-        for w in copied.grading {
-            _ = try? editor.setGradingWheel(key: key, region: w.index, hue: w.hue, saturation: w.saturation, luminance: w.luminance, held: true)
-        }
-        _ = try? editor.setGradingBlendBalance(key: key, blending: copied.gradingBlending, balance: copied.gradingBalance, held: true)
-
-        _ = try? editor.setLensFlag(key: key, flag: "builtin", on: copied.lensBuiltin)
-        _ = try? editor.setLensFlag(key: key, flag: "profile", on: copied.lensProfile)
-        _ = try? editor.setLensFlag(key: key, flag: "ca", on: copied.lensCA)
-        _ = try? editor.setLensSlider(key: key, name: "distortion", value: copied.lensDistortion, held: true)
-        _ = try? editor.setLensSlider(key: key, name: "manual_distortion", value: copied.lensManualDistortion, held: true)
-        _ = try? editor.setLensSlider(key: key, name: "defringe_purple", value: copied.defringePurple, held: true)
-        _ = try? editor.setEffectExtra(key: key, name: "defringe_purple_low", value: copied.defringePurpleLow, held: true)
-        _ = try? editor.setEffectExtra(key: key, name: "defringe_purple_high", value: copied.defringePurpleHigh, held: true)
-        _ = try? editor.setLensSlider(key: key, name: "defringe_green", value: copied.defringeGreen, held: true)
-        _ = try? editor.setEffectExtra(key: key, name: "defringe_green_low", value: copied.defringeGreenLow, held: true)
-        _ = try? editor.setEffectExtra(key: key, name: "defringe_green_high", value: copied.defringeGreenHigh, held: true)
-        _ = try? editor.setLensSlider(key: key, name: "vignetting", value: copied.lensVignetting, held: true)
-        _ = try? editor.setLensSlider(key: key, name: "lens_vignette", value: copied.lensManualVignette, held: true)
-        _ = try? editor.setLensSlider(key: key, name: "lens_vignette_midpoint", value: copied.lensVignetteMidpoint, held: true)
-        _ = try? editor.setVignetteStyle(key: key, style: copied.vignetteStyle)
-        _ = try? editor.setEffectExtra(key: key, name: "vignette_roundness", value: copied.vignetteRoundness, held: true)
-
-        // Commit final parameter with `held: false` so engine triggers full render + undo history snapshot
-        if let st = try? editor.setEffectExtra(key: key, name: "vignette_highlights", value: copied.vignetteHighlights, held: false) {
+        let batch = ExtendedBatchUpdate(
+            hslFlat: hslFlat,
+            gradingFlat: gradingFlat,
+            gradingBlending: copied.gradingBlending,
+            gradingBalance: copied.gradingBalance,
+            parametric: Array(copied.parametric.prefix(4)),
+            curveSaturation: copied.refineCurveSat,
+            monochrome: copied.monochrome,
+            grayMix: Array(copied.grayMix.prefix(8)),
+            lensBuiltin: copied.lensBuiltin,
+            lensProfile: copied.lensProfile,
+            lensCa: copied.lensCA,
+            lensDistortion: copied.lensDistortion,
+            lensVignetting: copied.lensVignetting,
+            lensManualDistortion: copied.lensManualDistortion,
+            defringePurple: copied.defringePurple,
+            defringeGreen: copied.defringeGreen,
+            defringePurpleLow: copied.defringePurpleLow,
+            defringePurpleHigh: copied.defringePurpleHigh,
+            defringeGreenLow: copied.defringeGreenLow,
+            defringeGreenHigh: copied.defringeGreenHigh,
+            lensVignette: copied.lensManualVignette,
+            lensVignetteMidpoint: copied.lensVignetteMidpoint,
+            vignetteStyle: copied.vignetteStyle,
+            vignetteRoundness: copied.vignetteRoundness,
+            vignetteHighlights: copied.vignetteHighlights,
+            profileAmount: copied.profileAmount,
+            blackPoint: copied.blackPoint,
+            whitePoint: copied.whitePoint
+        )
+        if let st = try? editor.applyExtendedBatch(key: key, batch: batch) {
             extended = st
         }
         apply(state: editor.state())
@@ -3955,7 +4035,9 @@ final class DuckDevelopModel {
     private func loadFilmstripThumbnails(around centerIndex: Int) {
         thumbnailLoadTask?.cancel()
         guard !filmstrip.isEmpty else { return }
-        let order = CenterOutOrder.indices(count: filmstrip.count, center: centerIndex)
+        // Cap prefetch window to 240 tiles around centerIndex (inside the 360-item thumbnailCache)
+        // so opening 2,000+ photo shoots never evicts visible tiles or thrashes disk/CPU.
+        let order = CenterOutOrder.indices(count: filmstrip.count, center: centerIndex).prefix(240)
 
         struct ThumbJob: Sendable {
             let idx: Int
@@ -4037,14 +4119,14 @@ final class DuckDevelopModel {
 
     private nonisolated static func makeFastThumbnailCG(url: URL, maxPixel: Int) -> CGImage? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        // Prefer embedded JPEG preview inside RAW files (~1–3 ms vs ~250 ms full CPU RAW demosaic),
-        // falling back to full decode only when no embedded thumbnail exists.
-        let fastOpts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+        // First try embedded JPEG preview ONLY (IfAbsent: false -> ~1–3 ms, zero CPU RAW demosaic),
+        // falling back to full decode only when no embedded preview exists in the file.
+        let embeddedOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
             kCGImageSourceThumbnailMaxPixelSize: maxPixel,
             kCGImageSourceCreateThumbnailWithTransform: true,
         ]
-        if let fast = CGImageSourceCreateThumbnailAtIndex(src, 0, fastOpts as CFDictionary) {
+        if let fast = CGImageSourceCreateThumbnailAtIndex(src, 0, embeddedOpts as CFDictionary) {
             return fast
         }
         let fallbackOpts: [CFString: Any] = [
@@ -5309,6 +5391,11 @@ final class DuckDevelopModel {
         return (try? editor.maskViewPointsToImage(key: key, pointsUv: pointsUv)) ?? pointsUv
     }
 
+    func maskImagePointsToView(_ pointsXy: [Float]) -> [Float] {
+        guard let editor, let key = currentKey else { return pointsXy }
+        return (try? editor.maskImagePointsToView(key: key, pointsXy: pointsXy)) ?? pointsXy
+    }
+
     func maskImageAspect() -> Float {
         guard let editor, let key = currentKey else { return 1.0 }
         return (try? editor.maskImageAspect(key: key)) ?? 1.0
@@ -5954,6 +6041,7 @@ final class DuckDevelopModel {
 
     func updateMaskMeta(index: UInt32, hidden: Bool, invert: Bool, amount: Float, held: Bool) {
         guard let editor, let key = currentKey else { return }
+        updateInteractiveRenderQuality(held: held)
         if let ext = try? editor.updateMaskMeta(key: key, index: index, hidden: hidden, invert: invert, amount: amount, held: held) {
             extended = ext
             if !held { refreshHistoryAndState(label: "Updated Mask") }
@@ -5965,6 +6053,7 @@ final class DuckDevelopModel {
         if showMaskOverlay { showMaskOverlay = false }
         isEditingMaskSlider = held
         guard let editor, let key = currentKey else { return }
+        updateInteractiveRenderQuality(held: held)
         if let ext = try? editor.updateMaskAdjust(key: key, index: index, adjust: adjust, held: held) {
             extended = ext
             if !held { refreshHistoryAndState(label: "Adjusted Mask") }
@@ -6417,19 +6506,17 @@ final class DuckDevelopModel {
                                 radiusFraction: op.radiusFraction
                             )
                         case .clone:
-                            if let src = op.cloneSource,
-                               let cg = OnnxImageHelpers.makeCGImage(rgba: workRGBA, width: workW, height: workH) {
-                                let cloned = RepairService.applyCloneStamp(
-                                    to: cg,
+                            if let src = op.cloneSource {
+                                RepairService.applyCloneStampInPlace(
+                                    rgba: &workRGBA,
+                                    width: workW,
+                                    height: workH,
                                     sourceNormalized: src,
                                     strokes: op.strokes,
                                     radiusFraction: op.radiusFraction,
                                     feather: op.feather,
                                     opacity: op.opacity
                                 )
-                                if let repairedRGBA = OnnxImageHelpers.extractRGBA(from: cloned) {
-                                    workRGBA = repairedRGBA
-                                }
                             }
                         }
                     }
@@ -6647,8 +6734,10 @@ final class DuckDevelopModel {
                 self?.statusBanner = "Exported \(done) / \(total)..."
             }
         }
+        let sharedEditor = self.editor
         Task.detached(priority: .userInitiated) { [weak self] in
             let result = await Self.runBatchExport(
+                existingEditor: sharedEditor,
                 sources: items,
                 outDir: outDir,
                 format: format,
@@ -6871,6 +6960,7 @@ final class DuckDevelopModel {
     }
 
     private nonisolated static func runBatchExport(
+        existingEditor: Editor?,
         sources: [PairedPhotoSource],
         outDir: URL,
         format: ExportFormat,
@@ -6878,24 +6968,32 @@ final class DuckDevelopModel {
         sdrRenditionMode: UInt8,
         onProgress: @escaping @Sendable (Int, Int) -> Void
     ) async -> (succeeded: Int, failed: Int) {
-        let fm = FileManager.default
-        guard let appSupportBase = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
-              let cachesBase = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else {
-            return (0, sources.count)
-        }
-        let appSupport = appSupportBase.appendingPathComponent("DuckDevelop", isDirectory: true)
-        let caches = cachesBase.appendingPathComponent("DuckDevelop", isDirectory: true)
-        try? fm.createDirectory(at: appSupport, withIntermediateDirectories: true)
-        try? fm.createDirectory(at: caches, withIntermediateDirectories: true)
+        let batchEditor: Editor
+        if let existingEditor {
+            // Reuse the interactive Editor's lock-free Context, compiled Metal renderer pool,
+            // cached AI Denoise/Upscale services, and shared DecodeCache!
+            batchEditor = existingEditor
+        } else {
+            let fm = FileManager.default
+            guard let appSupportBase = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+                  let cachesBase = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+                return (0, sources.count)
+            }
+            let appSupport = appSupportBase.appendingPathComponent("DuckDevelop", isDirectory: true)
+            let caches = cachesBase.appendingPathComponent("DuckDevelop", isDirectory: true)
+            try? fm.createDirectory(at: appSupport, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: caches, withIntermediateDirectories: true)
 
-        let cfg = Config(
-            dataDir: appSupport.path,
-            cacheDir: caches.path,
-            buildId: "duckdevelop-batch",
-            gpu: true
-        )
-        guard let batchEditor = try? Editor(config: cfg, sink: BatchNullFrameSink()) else {
-            return (0, sources.count)
+            let cfg = Config(
+                dataDir: appSupport.path,
+                cacheDir: caches.path,
+                buildId: "duckdevelop-0.2",
+                gpu: true
+            )
+            guard let created = try? Editor(config: cfg, sink: BatchNullFrameSink()) else {
+                return (0, sources.count)
+            }
+            batchEditor = created
         }
 
         let maxWorkers = Self.recommendedBatchExportConcurrency

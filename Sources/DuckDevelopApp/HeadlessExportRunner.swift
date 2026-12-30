@@ -58,7 +58,7 @@ enum HeadlessExportRunner {
             let cfg = Config(
                 dataDir: appSupport.path,
                 cacheDir: caches.path,
-                buildId: "duckdevelop-headless",
+                buildId: "duckdevelop-0.2",
                 gpu: true
             )
             let editor = try Editor(config: cfg, sink: NullFrameSink())
@@ -164,8 +164,8 @@ enum HeadlessExportRunner {
                                         at: extraURL.deletingLastPathComponent(),
                                         withIntermediateDirectories: true
                                     )
-                                    let tmpCopy = localFM.temporaryDirectory
-                                        .appendingPathComponent("dd-copy-\(UUID().uuidString).\(rg.ext)")
+                                    let tmpCopy = extraURL.deletingLastPathComponent()
+                                        .appendingPathComponent(".dd-copy-\(UUID().uuidString).\(rg.ext)")
                                     defer { try? localFM.removeItem(at: tmpCopy) }
                                     do {
                                         try localFM.copyItem(at: primaryOutURL, to: tmpCopy)

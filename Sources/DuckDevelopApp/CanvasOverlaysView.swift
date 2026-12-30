@@ -1067,29 +1067,57 @@ struct MaskCanvasOverlay: View {
         )
     }
 
-    private func radialEllipsePath(cx: Float, cy: Float, rx: Float, ry: Float, angleDeg: Float, sx: Float, sy: Float) -> Path {
-        let rad = angleDeg * .pi / 180.0
-        let cosA = cos(rad)
-        let sinA = sin(rad)
-        let steps = 72
+    /// Maps an array of `(ix, iy)` image-space points to screen-space points using ONE batched
+    /// Rust FFI + `ViewMapping` call instead of 150 separate synchronous mutex round-trips per frame.
+    private func batchImagePointsToScreen(_ imagePoints: [Float]) -> [CGPoint] {
+        guard imagePoints.count >= 2 else { return [] }
+        let mapped = model.maskImagePointsToView(imagePoints)
+        let count = mapped.count / 2
+        var pts: [CGPoint] = []
+        pts.reserveCapacity(count)
+        for i in 0..<count {
+            let u = CGFloat(mapped[i * 2])
+            let v = CGFloat(mapped[i * 2 + 1])
+            pts.append(CGPoint(
+                x: imageRect.minX + u * imageRect.width,
+                y: imageRect.minY + v * imageRect.height
+            ))
+        }
+        return pts
+    }
+
+    private func closedPath(from points: ArraySlice<CGPoint>) -> Path {
         var path = Path()
+        if let first = points.first {
+            path.move(to: first)
+            for pt in points.dropFirst() {
+                path.addLine(to: pt)
+            }
+            path.closeSubpath()
+        }
+        return path
+    }
+
+    private func appendRadialEllipseImagePoints(
+        into buffer: inout [Float],
+        cx: Float, cy: Float,
+        rx: Float, ry: Float,
+        cosA: Float, sinA: Float,
+        sx: Float, sy: Float,
+        steps: Int = 72
+    ) {
+        let stepAngle = (2.0 * Float.pi) / Float(steps)
+        let invSx = 1.0 / sx
+        let invSy = 1.0 / sy
         for i in 0..<steps {
-            let theta = Float(i) * (2.0 * .pi / Float(steps))
+            let theta = Float(i) * stepAngle
             let lx = cos(theta) * rx
             let ly = sin(theta) * ry
             let dxLE = cosA * lx - sinA * ly
             let dyLE = sinA * lx + cosA * ly
-            let ix = cx + dxLE / sx
-            let iy = cy + dyLE / sy
-            let pt = imageToScreen(ix, iy)
-            if i == 0 {
-                path.move(to: pt)
-            } else {
-                path.addLine(to: pt)
-            }
+            buffer.append(cx + dxLE * invSx)
+            buffer.append(cy + dyLE * invSy)
         }
-        path.closeSubpath()
-        return path
     }
 
     private func brushPreviewColor(isSubtract: Bool) -> Color {
@@ -1133,10 +1161,11 @@ struct MaskCanvasOverlay: View {
                         .allowsHitTesting(false)
                 }
 
-                // 2. Interactive Handles for Selected Linear Gradient Component (Exact ViewMapping, unclamped)
+                // 2. Interactive Handles for Selected Linear Gradient Component (Exact ViewMapping, batched)
                 if let comp = selectedComp, comp.kind == "Linear Gradient" {
-                    let p0 = imageToScreen(comp.x0, comp.y0)
-                    let p1 = imageToScreen(comp.x1, comp.y1)
+                    let linPts = batchImagePointsToScreen([comp.x0, comp.y0, comp.x1, comp.y1])
+                    let p0 = linPts.count > 0 ? linPts[0] : imageToScreen(comp.x0, comp.y0)
+                    let p1 = linPts.count > 1 ? linPts[1] : imageToScreen(comp.x1, comp.y1)
                     Path { p in p.move(to: p0); p.addLine(to: p1) }
                         .stroke(Color.white, lineWidth: 1.5)
                         .allowsHitTesting(false)
@@ -1165,7 +1194,7 @@ struct MaskCanvasOverlay: View {
                     }
                 }
 
-                // 3. Interactive Handles for Selected Radial Gradient Component (Exact LongEdge + Angle + ViewMapping)
+                // 3. Interactive Handles for Selected Radial Gradient Component (Exact LongEdge + Angle + Batched ViewMapping)
                 if let comp = selectedComp, comp.kind == "Radial Gradient" {
                     let aspect = max(0.01, model.maskImageAspect())
                     let sx: Float = aspect >= 1 ? 1.0 : aspect
@@ -1177,29 +1206,48 @@ struct MaskCanvasOverlay: View {
                     let cy = comp.y0
                     let rx = max(0.005, comp.rx)
                     let ry = max(0.005, comp.ry)
+                    let hasInner = comp.feather > 0.02
+                    let steps = 72
+
+                    // Pack outer ellipse (72) + optional inner feather ring (72) + 5 handles into ONE FFI call!
+                    let screenPts: [CGPoint] = {
+                        var batchXY: [Float] = []
+                        batchXY.reserveCapacity((steps * (hasInner ? 2 : 1) + 5) * 2)
+                        appendRadialEllipseImagePoints(into: &batchXY, cx: cx, cy: cy, rx: rx, ry: ry, cosA: cosA, sinA: sinA, sx: sx, sy: sy, steps: steps)
+                        if hasInner {
+                            let innerScale = max(0.01, 1.0 - comp.feather)
+                            appendRadialEllipseImagePoints(into: &batchXY, cx: cx, cy: cy, rx: rx * innerScale, ry: ry * innerScale, cosA: cosA, sinA: sinA, sx: sx, sy: sy, steps: steps)
+                        }
+                        batchXY.append(contentsOf: [
+                            cx, cy,
+                            cx + cosA * rx / sx, cy + sinA * rx / sy,
+                            cx - cosA * rx / sx, cy - sinA * rx / sy,
+                            cx - sinA * ry / sx, cy + cosA * ry / sy,
+                            cx + sinA * ry / sx, cy - cosA * ry / sy,
+                        ])
+                        return batchImagePointsToScreen(batchXY)
+                    }()
+                    let pinOffset = steps * (hasInner ? 2 : 1)
 
                     // Outer dashed ellipse sitting 100% flush on the rendered mask
-                    radialEllipsePath(cx: cx, cy: cy, rx: rx, ry: ry, angleDeg: comp.angle, sx: sx, sy: sy)
-                        .stroke(Color.white.opacity(0.92), style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
-                        .allowsHitTesting(false)
-
-                    // Subtle inner feather ring
-                    if comp.feather > 0.02 {
-                        let innerScale = max(0.01, 1.0 - comp.feather)
-                        radialEllipsePath(
-                            cx: cx, cy: cy,
-                            rx: rx * innerScale, ry: ry * innerScale,
-                            angleDeg: comp.angle, sx: sx, sy: sy
-                        )
-                        .stroke(Color.white.opacity(0.45), style: StrokeStyle(lineWidth: 1.0, dash: [2, 3]))
-                        .allowsHitTesting(false)
+                    if screenPts.count >= steps {
+                        closedPath(from: screenPts[0..<steps])
+                            .stroke(Color.white.opacity(0.92), style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
+                            .allowsHitTesting(false)
                     }
 
-                    let centerPt = imageToScreen(cx, cy)
-                    let posRxPt = imageToScreen(cx + cosA * rx / sx, cy + sinA * rx / sy)
-                    let negRxPt = imageToScreen(cx - cosA * rx / sx, cy - sinA * rx / sy)
-                    let posRyPt = imageToScreen(cx - sinA * ry / sx, cy + cosA * ry / sy)
-                    let negRyPt = imageToScreen(cx + sinA * ry / sx, cy - cosA * ry / sy)
+                    // Subtle inner feather ring
+                    if hasInner, screenPts.count >= steps * 2 {
+                        closedPath(from: screenPts[steps..<(steps * 2)])
+                            .stroke(Color.white.opacity(0.45), style: StrokeStyle(lineWidth: 1.0, dash: [2, 3]))
+                            .allowsHitTesting(false)
+                    }
+
+                    let centerPt = screenPts.count > pinOffset ? screenPts[pinOffset] : imageToScreen(cx, cy)
+                    let posRxPt = screenPts.count > pinOffset + 1 ? screenPts[pinOffset + 1] : imageToScreen(cx + cosA * rx / sx, cy + sinA * rx / sy)
+                    let negRxPt = screenPts.count > pinOffset + 2 ? screenPts[pinOffset + 2] : imageToScreen(cx - cosA * rx / sx, cy - sinA * rx / sy)
+                    let posRyPt = screenPts.count > pinOffset + 3 ? screenPts[pinOffset + 3] : imageToScreen(cx - sinA * ry / sx, cy + cosA * ry / sy)
+                    let negRyPt = screenPts.count > pinOffset + 4 ? screenPts[pinOffset + 4] : imageToScreen(cx + sinA * ry / sx, cy - cosA * ry / sy)
 
                     // Center pin moves the entire radial mask (rx, ry stay constant!)
                     maskPin(at: centerPt, color: comp.op == "Subtract" ? .orange : Color(red: 0.92, green: 0.15, blue: 0.19)) { nx, ny, ended in
