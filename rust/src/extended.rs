@@ -274,6 +274,38 @@ pub fn encode_full(full: &FullRecipe) -> Result<CoreRecipe> {
     CoreRecipe::from_json(&json).map_err(Into::into)
 }
 
+/// Fast path for encoding a `FullRecipe` back to `CoreRecipe` when a large embedded
+/// `CameraProfile` (often ~168 KB of LUT/curve JSON) is already listed in `photo.profiles()`.
+/// Strips the profile before the ~1.5 KB JSON round-trip and re-attaches the `Arc<CameraProfile>`
+/// via `photo.set_profile`, avoiding ~99% of JSON serialization & DOM-parsing work.
+///
+/// Callers should only pass `allow_fast_profile == true` after verifying once on the unmodified
+/// recipe that the stripped+reattached `CoreRecipe` compares bit-for-bit `==` to the original.
+pub fn encode_full_fast(
+    photo: &rawmakase_core::Photo,
+    full: &mut FullRecipe,
+    allow_fast_profile: bool,
+) -> Result<CoreRecipe> {
+    if allow_fast_profile
+        && (full.profile_amount - 1.0).abs() < 1e-6
+        && !full.effects.monochrome
+    {
+        if let Some(profile_name) = full.profile.as_deref().map(|p| p.name.clone()) {
+            if let Some(matched) = photo.profiles().iter().find(|p| p.name() == profile_name) {
+                let saved_profile = full.profile.take();
+                let encoded = encode_full(full);
+                full.profile = saved_profile;
+                if let Ok(mut core) = encoded {
+                    if photo.set_profile(&mut core, matched).is_ok() {
+                        return Ok(core);
+                    }
+                }
+            }
+        }
+    }
+    encode_full(full)
+}
+
 pub fn mutate_full<T>(
     core: &mut CoreRecipe,
     f: impl FnOnce(&mut FullRecipe) -> Result<T>,
@@ -284,8 +316,170 @@ pub fn mutate_full<T>(
     Ok(out)
 }
 
+#[derive(Debug, Clone, Default, uniffi::Record)]
+pub struct ExtendedBatchUpdate {
+    /// Optional 8×3 flattened HSL values `[h0, s0, l0, h1, s1, l1, ...]`.
+    pub hsl_flat: Option<Vec<f32>>,
+    /// Optional 4×3 flattened grading wheels `[sh_h, sh_s, sh_l, mid..., hi..., glob...]`.
+    pub grading_flat: Option<Vec<f32>>,
+    pub grading_blending: Option<f32>,
+    pub grading_balance: Option<f32>,
+    /// Optional 4 parametric curve values `[shadows, darks, lights, highlights]`.
+    pub parametric: Option<Vec<f32>>,
+    pub curve_saturation: Option<f32>,
+    pub monochrome: Option<bool>,
+    /// Optional 8 gray mix channel values.
+    pub gray_mix: Option<Vec<f32>>,
+    pub lens_builtin: Option<bool>,
+    pub lens_profile: Option<bool>,
+    pub lens_ca: Option<bool>,
+    pub lens_distortion: Option<f32>,
+    pub lens_vignetting: Option<f32>,
+    pub lens_manual_distortion: Option<f32>,
+    pub defringe_purple: Option<f32>,
+    pub defringe_green: Option<f32>,
+    pub defringe_purple_low: Option<f32>,
+    pub defringe_purple_high: Option<f32>,
+    pub defringe_green_low: Option<f32>,
+    pub defringe_green_high: Option<f32>,
+    pub lens_vignette: Option<f32>,
+    pub lens_vignette_midpoint: Option<f32>,
+    pub vignette_style: Option<u8>,
+    pub vignette_roundness: Option<f32>,
+    pub vignette_highlights: Option<f32>,
+    pub profile_amount: Option<f32>,
+    pub black_point: Option<f32>,
+    pub white_point: Option<f32>,
+}
+
+pub fn apply_extended_batch(full: &mut FullRecipe, batch: &ExtendedBatchUpdate) {
+    if let Some(ref flat) = batch.hsl_flat {
+        for ch in 0..8 {
+            let base = ch * 3;
+            if base + 2 < flat.len() {
+                full.hsl[ch][0] = flat[base].clamp(-1.0, 1.0);
+                full.hsl[ch][1] = flat[base + 1].clamp(-1.0, 1.0);
+                full.hsl[ch][2] = flat[base + 2].clamp(-1.0, 1.0);
+            }
+        }
+    }
+    if let Some(ref flat) = batch.grading_flat {
+        for reg in 0..4 {
+            let base = reg * 3;
+            if base + 2 < flat.len() {
+                let g = [
+                    flat[base].rem_euclid(1.0),
+                    flat[base + 1].clamp(0.0, 1.0),
+                    flat[base + 2].clamp(-1.0, 1.0),
+                ];
+                match reg {
+                    0 => full.grading[0] = g,
+                    1 => full.grading[1] = g,
+                    2 => full.grading[2] = g,
+                    _ => full.effects.global_grade = g,
+                }
+            }
+        }
+    }
+    if let Some(v) = batch.grading_blending {
+        full.effects.blending = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = batch.grading_balance {
+        full.effects.balance = v.clamp(-1.0, 1.0);
+    }
+    if let Some(ref p) = batch.parametric {
+        for i in 0..4.min(p.len()) {
+            full.effects.parametric[i] = p[i].clamp(-1.0, 1.0);
+        }
+    }
+    if let Some(v) = batch.curve_saturation {
+        full.curve_saturation = v.clamp(0.0, 2.0);
+    }
+    if let Some(on) = batch.monochrome {
+        full.effects.monochrome = on;
+    }
+    if let Some(ref gm) = batch.gray_mix {
+        for i in 0..8.min(gm.len()) {
+            full.effects.gray_mix[i] = gm[i].clamp(-1.0, 1.0);
+        }
+    }
+    if let Some(on) = batch.lens_builtin {
+        full.lens_builtin = on;
+    }
+    if let Some(on) = batch.lens_profile {
+        full.lens_profile = on;
+    }
+    if let Some(on) = batch.lens_ca {
+        full.lens_ca = on;
+    }
+    if let Some(v) = batch.lens_distortion {
+        full.lens_distortion = v.clamp(0.0, 2.0);
+    }
+    if let Some(v) = batch.lens_vignetting {
+        full.lens_vignetting = v.clamp(0.0, 2.0);
+    }
+    if let Some(v) = batch.lens_manual_distortion {
+        full.lens_manual_distortion = v.clamp(-1.0, 1.0);
+    }
+    if let Some(v) = batch.defringe_purple {
+        full.effects.defringe[0] = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = batch.defringe_green {
+        full.effects.defringe[1] = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = batch.defringe_purple_low {
+        let hi = full.effects.defringe_ranges[0][1].clamp(0.01, 1.0);
+        full.effects.defringe_ranges[0][0] = v.clamp(0.0, hi - 0.01);
+    }
+    if let Some(v) = batch.defringe_purple_high {
+        let lo = full.effects.defringe_ranges[0][0].clamp(0.0, 0.99);
+        full.effects.defringe_ranges[0][1] = v.clamp(lo + 0.01, 1.0);
+    }
+    if let Some(v) = batch.defringe_green_low {
+        let hi = full.effects.defringe_ranges[1][1].clamp(0.01, 1.0);
+        full.effects.defringe_ranges[1][0] = v.clamp(0.0, hi - 0.01);
+    }
+    if let Some(v) = batch.defringe_green_high {
+        let lo = full.effects.defringe_ranges[1][0].clamp(0.0, 0.99);
+        full.effects.defringe_ranges[1][1] = v.clamp(lo + 0.01, 1.0);
+    }
+    if let Some(v) = batch.lens_vignette {
+        full.effects.lens_vignette = v.clamp(-1.0, 1.0);
+    }
+    if let Some(v) = batch.lens_vignette_midpoint {
+        full.effects.lens_vignette_midpoint = v.clamp(0.0, 1.0);
+    }
+    if let Some(code) = batch.vignette_style {
+        full.effects.vignette_style = vignette_style_from_code(code);
+    }
+    if let Some(v) = batch.vignette_roundness {
+        full.effects.vignette_roundness = v.clamp(-1.0, 1.0);
+    }
+    if let Some(v) = batch.vignette_highlights {
+        full.effects.vignette_highlights = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = batch.profile_amount {
+        full.profile_amount = v.clamp(0.0, 2.0);
+    }
+    if let Some(bp) = batch.black_point {
+        let bp = if bp.is_finite() { bp.clamp(0.0, 0.95) } else { 0.0 };
+        full.black_point = bp;
+        if full.white_point < bp + 0.05 {
+            full.white_point = (bp + 0.05).min(1.0);
+        }
+    }
+    if let Some(wp) = batch.white_point {
+        let bp = full.black_point.clamp(0.0, 0.95);
+        full.white_point = if wp.is_finite() { wp.clamp(bp + 0.05, 1.0) } else { 1.0 };
+    }
+}
+
 pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
     let r = decode_full(core)?;
+    Ok(extract_extended_from_full(&r))
+}
+
+pub fn extract_extended_from_full(r: &FullRecipe) -> ExtendedState {
     let hsl = HSL_NAMES
         .iter()
         .enumerate()
@@ -521,7 +715,7 @@ pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
         })
         .collect();
 
-    Ok(ExtendedState {
+    ExtendedState {
         crop: CropState {
             left: r.crop[0],
             top: r.crop[1],
@@ -583,7 +777,7 @@ pub fn extract_extended(core: &CoreRecipe) -> Result<ExtendedState> {
         spots,
         red_eyes,
         masks,
-    })
+    }
 }
 
 pub fn make_spot_op(

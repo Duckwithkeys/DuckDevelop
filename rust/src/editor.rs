@@ -1,14 +1,15 @@
 use crate::ai_models::{self, ModelPackStatus};
 use crate::extended::{
-    self, ExtendedState, MaskLocalAdjust, extract_extended, mutate_full,
+    self, ExtendedBatchUpdate, ExtendedState, MaskLocalAdjust, extract_extended_from_full,
 };
 use rawmakase_core::{
     CacheLimits, Cancel, Context, Current, Defaults, EditSession, ErrorKind, Existing,
     ExportRequest, Gesture, Gpu, Inserted, Parameter, Photo, PhotoKey, Preset, RawDefaults,
-    Recipe, Rendered, Scale, ToneCurve, View,
+    Recipe, Rendered, Renderer, Scale, ToneCurve, View,
 };
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const CURVE_SAMPLES: usize = 65;
@@ -281,14 +282,64 @@ pub struct RecipeExportFlags {
     pub uses_hdr: bool,
 }
 
+struct RendererPool {
+    ctx: Context,
+    pool: Mutex<Vec<Renderer>>,
+    max_cached: usize,
+}
+
+impl RendererPool {
+    fn new(ctx: Context, max_cached: usize) -> Self {
+        Self {
+            ctx,
+            pool: Mutex::new(Vec::with_capacity(max_cached)),
+            max_cached,
+        }
+    }
+
+    fn render(
+        &self,
+        image: &rawmakase_core::Image,
+        recipe: &Recipe,
+        view: View,
+        cancel: Cancel<'_>,
+    ) -> rawmakase_core::Result<rawmakase_core::Frame> {
+        let mut renderer = {
+            let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pop()
+        }
+        .unwrap_or_else(|| self.ctx.renderer());
+
+        let result = renderer.render(image, recipe, view, cancel);
+
+        if let Ok(mut guard) = self.pool.lock() {
+            if guard.len() < self.max_cached {
+                guard.push(renderer);
+            }
+        }
+        result
+    }
+}
+
+struct CachedFullRecipe {
+    key: u64,
+    core: Recipe,
+    full: rawmakase_model::model::recipe::Recipe,
+    fast_profile: bool,
+}
+
 #[derive(uniffi::Object)]
 pub struct Editor {
     ctx: Context,
     editor: rawmakase_core::Editor,
     defaults: Defaults,
     presets: Vec<Preset>,
+    ai_denoise: rawmakase_core::AiDenoise,
     ai_upscale: rawmakase_core::AiUpscale,
-    guide_frame_cache: std::sync::Mutex<Option<(u64, u64, Arc<Vec<u8>>, u32, u32)>>,
+    render_pool: Arc<RendererPool>,
+    full_recipe_cache: Mutex<Option<CachedFullRecipe>>,
+    metadata_cache: Mutex<Option<(u64, Arc<rawmakase_model::camera_data::Metadata>)>>,
+    guide_frame_cache: Mutex<Option<(u64, u64, Arc<Vec<u8>>, u32, u32)>>,
 }
 
 #[uniffi::export]
@@ -346,14 +397,23 @@ impl Editor {
                 message: e.to_string(),
             })?;
         let defaults = ctx.raw_defaults(&RawDefaults::default());
+        let ai_denoise = ctx.ai_denoise();
+        if rawmakase_core::AiDenoise::neural_engine_available() {
+            ai_denoise.set_neural_engine(true);
+        }
         let ai_upscale = ctx.ai_upscale();
+        let render_pool = Arc::new(RendererPool::new(ctx.clone(), 4));
         Ok(Arc::new(Self {
             ctx,
             editor,
             defaults,
             presets,
+            ai_denoise,
             ai_upscale,
-            guide_frame_cache: std::sync::Mutex::new(None),
+            render_pool,
+            full_recipe_cache: Mutex::new(None),
+            metadata_cache: Mutex::new(None),
+            guide_frame_cache: Mutex::new(None),
         }))
     }
 
@@ -383,13 +443,15 @@ impl Editor {
         if let Ok(mut guard) = self.guide_frame_cache.lock() {
             *guard = None;
         }
+        if let Ok(mut guard) = self.full_recipe_cache.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.metadata_cache.lock() {
+            *guard = None;
+        }
         let loaded_recipe = match recipe_path {
             Some(ref p) if std::path::Path::new(p).exists() => {
-                let r = Recipe::load_from(p).map_err(|e| EditorError::Library {
-                    kind: Kind::Invalid,
-                    message: format!("Failed to load sidecar recipe at {p}: {e}"),
-                })?;
-                Some(prune_missing_bitmap_masks(r))
+                Some(load_and_prune_recipe(p)?)
             }
             _ => None,
         };
@@ -420,6 +482,45 @@ impl Editor {
         })
     }
 
+    /// Sets multiple standard develop parameters in a single edit transaction & single render pass.
+    pub fn set_parameters_batch(
+        &self,
+        key: u64,
+        names: Vec<String>,
+        values: Vec<f32>,
+    ) -> Result<EditorState> {
+        let count = names.len().min(values.len());
+        let mut pairs = Vec::with_capacity(count);
+        for i in 0..count {
+            if let Ok(id) = parameter(names[i].clone()) {
+                pairs.push((id, values[i]));
+            }
+        }
+        if !pairs.is_empty() {
+            self.edit(key, false, |photo, recipe| {
+                for &(id, val) in &pairs {
+                    let _ = photo.set(recipe, id, val);
+                }
+                Ok(())
+            })?;
+        }
+        self.read(key, state)
+    }
+
+    /// Applies an entire batch of extended adjustments (HSL, Grading, Parametric, Gray Mix,
+    /// Monochrome, Lens, Vignette, Levels, etc.) in a single transaction, single JSON round-trip,
+    /// single undo step, and single render pass.
+    pub fn apply_extended_batch(
+        &self,
+        key: u64,
+        batch: ExtendedBatchUpdate,
+    ) -> Result<ExtendedState> {
+        self.mutate_extended(key, false, |full| {
+            extended::apply_extended_batch(full, &batch);
+            Ok(())
+        })
+    }
+
     pub fn reset_parameter(&self, key: u64, name: String) -> Result<Control> {
         let id = parameter(name)?;
         self.editor.reset(PhotoKey::from_u64(key), id)?;
@@ -427,10 +528,10 @@ impl Editor {
     }
 
     pub fn auto_tone(&self, key: u64) -> Result<EditorState> {
-        let next = self.read(key, |c| {
-            c.photo()
-                .auto_tone(c.session().recipe(), c.image(), Cancel::NEVER)
-        })??;
+        let snap = self.editor.snapshot(PhotoKey::from_u64(key))?;
+        let next = snap
+            .photo()
+            .auto_tone(snap.recipe(), snap.image(), Cancel::NEVER)?;
         self.edit(key, false, |_, recipe| {
             *recipe = next;
             Ok(())
@@ -439,10 +540,10 @@ impl Editor {
     }
 
     pub fn auto_white_balance(&self, key: u64) -> Result<EditorState> {
-        let next = self.read(key, |c| {
-            c.photo()
-                .auto_white_balance(c.session().recipe(), c.image(), Cancel::NEVER)
-        })??;
+        let snap = self.editor.snapshot(PhotoKey::from_u64(key))?;
+        let next = snap
+            .photo()
+            .auto_white_balance(snap.recipe(), snap.image(), Cancel::NEVER)?;
         self.edit(key, false, |_, recipe| {
             *recipe = next;
             Ok(())
@@ -466,10 +567,10 @@ impl Editor {
             .find(|p| p.id() == preset_id)
             .cloned()
             .ok_or(EditorError::UnknownPreset { id: preset_id })?;
-        let applied = self.read(key, |c| {
-            c.photo()
-                .apply_preset(c.session().recipe(), &preset, Some(c.image()))
-        })??;
+        let snap = self.editor.snapshot(PhotoKey::from_u64(key))?;
+        let applied = snap
+            .photo()
+            .apply_preset(snap.recipe(), &preset, Some(snap.image()))?;
         self.edit(key, false, |_, recipe| {
             *recipe = applied.recipe;
             Ok(())
@@ -532,26 +633,11 @@ impl Editor {
             0 => rawmakase_engine::develop::DEFAULT_LUT_SIZE,
             other => other.clamp(2, 65),
         };
-        let (full, photo_path) = self.editor.read(PhotoKey::from_u64(key), |current| {
-            let full = extended::decode_full(current.session().recipe())
-                .map_err(|e| format!("{e:?}"))?;
-            Ok::<_, String>((full, current.photo().path().to_path_buf()))
-        })?.map_err(|message| EditorError::Library {
-            kind: Kind::Invalid,
-            message,
-        })?;
-        let opened = rawmakase_decode::photo::open_by_content(
-            &photo_path,
-            &rawmakase_decode::photo::LensProfiles::none(),
-            Cancel::NEVER,
-        )
-        .map_err(|e| EditorError::Library {
-            kind: Kind::Other,
-            message: format!("Could not read photo metadata for LUT export: {e:#}"),
-        })?;
+        let (full, photo_path) = self.read_full_recipe_and_path(key)?;
+        let meta = self.cached_metadata(key, &photo_path)?;
         let text = rawmakase_engine::develop::export_cube_lut(
             &full,
-            opened.metadata(),
+            &meta,
             clamped_size,
             &title,
         )
@@ -640,8 +726,9 @@ impl Editor {
     pub fn snapshot(&self, key: u64) -> Result<Arc<Snapshot>> {
         Ok(Arc::new(Snapshot {
             snap: self.editor.snapshot(PhotoKey::from_u64(key))?,
-            ctx: self.ctx.clone(),
+            ai_denoise: self.ai_denoise.clone(),
             ai_upscale: self.ai_upscale.clone(),
+            render_pool: Arc::clone(&self.render_pool),
         }))
     }
 
@@ -654,7 +741,8 @@ impl Editor {
     // MARK: - Extended Develop State (Crop, HSL, Grading, Lens, Retouch, Red-Eye, Masks)
 
     pub fn extended_state(&self, key: u64) -> Result<ExtendedState> {
-        self.read(key, |c| extract_extended(c.session().recipe()))?
+        let full = self.read_full_recipe(key)?;
+        Ok(extract_extended_from_full(&full))
     }
 
     pub fn mask_overlay_weights(
@@ -663,24 +751,23 @@ impl Editor {
         mask_index: u32,
         max_edge: u32,
     ) -> Result<Option<MaskOverlay>> {
-        self.read(key, |c| {
-            let edge = if max_edge == 0 {
-                0
-            } else {
-                max_edge.clamp(64, 4096)
-            };
-            match c
-                .image()
-                .mask_overlay_weights(c.session().recipe(), mask_index as usize, edge)?
-            {
-                Some((width, height, alpha)) => Ok(Some(MaskOverlay {
-                    width,
-                    height,
-                    alpha,
-                })),
-                None => Ok(None),
-            }
-        })?
+        let snap = self.editor.snapshot(PhotoKey::from_u64(key))?;
+        let edge = if max_edge == 0 {
+            0
+        } else {
+            max_edge.clamp(64, 4096)
+        };
+        match snap
+            .image()
+            .mask_overlay_weights(snap.recipe(), mask_index as usize, edge)?
+        {
+            Some((width, height, alpha)) => Ok(Some(MaskOverlay {
+                width,
+                height,
+                alpha,
+            })),
+            None => Ok(None),
+        }
     }
 
     /// Warps an arbitrary uncropped `[0, 1]²` coverage mask (e.g. live SAM Object
@@ -703,70 +790,69 @@ impl Editor {
                 message: "Invalid mask dimensions for preview warp".into(),
             });
         }
-        self.read(key, |c| {
-            let recipe = c.session().recipe();
-            let edge = if max_edge == 0 {
-                640
-            } else {
-                max_edge.clamp(64, 2048)
-            };
-            let (out_w_u32, out_h_u32) = c
-                .image()
-                .size_in(recipe, View::Fit(edge))
-                .unwrap_or((width, height));
-            let ow = (out_w_u32 as usize).max(1);
-            let oh = (out_h_u32 as usize).max(1);
-            let mut alpha = vec![0u8; ow * oh];
-            let inv_ow = 1.0 / ow as f32;
-            let inv_oh = 1.0 / oh as f32;
-            let sw_f = (sw - 1) as f32;
-            let sh_f = (sh - 1) as f32;
+        let snap = self.editor.snapshot(PhotoKey::from_u64(key))?;
+        let recipe = snap.recipe();
+        let edge = if max_edge == 0 {
+            640
+        } else {
+            max_edge.clamp(64, 2048)
+        };
+        let (out_w_u32, out_h_u32) = snap
+            .image()
+            .size_in(recipe, View::Fit(edge))
+            .unwrap_or((width, height));
+        let ow = (out_w_u32 as usize).max(1);
+        let oh = (out_h_u32 as usize).max(1);
+        let mut alpha = vec![0u8; ow * oh];
+        let inv_ow = 1.0 / ow as f32;
+        let inv_oh = 1.0 / oh as f32;
+        let sw_f = (sw - 1) as f32;
+        let sh_f = (sh - 1) as f32;
 
-            // Batch-map all (u, v) pixel centers in ONE ViewMapping::new() call instead of
-            // reconstructing LensMap on every single pixel (~270k times for a 640px preview).
-            let mut points_uv = Vec::with_capacity(ow * oh * 2);
-            for oy in 0..oh {
-                let v = (oy as f32 + 0.5) * inv_oh;
-                for ox in 0..ow {
-                    let u = (ox as f32 + 0.5) * inv_ow;
-                    points_uv.push(u);
-                    points_uv.push(v);
+        // Batch-map all (u, v) pixel centers in ONE ViewMapping::new() call off-lock instead of
+        // reconstructing LensMap on every single pixel (~270k times for a 640px preview).
+        let mut points_uv = Vec::with_capacity(ow * oh * 2);
+        for oy in 0..oh {
+            let v = (oy as f32 + 0.5) * inv_oh;
+            for ox in 0..ow {
+                let u = (ox as f32 + 0.5) * inv_ow;
+                points_uv.push(u);
+                points_uv.push(v);
+            }
+        }
+        let mapped = snap.image().view_points_to_image(recipe, &points_uv);
+
+        use rayon::prelude::*;
+        alpha
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(idx, dst)| {
+                let ix = mapped[idx * 2];
+                let iy = mapped[idx * 2 + 1];
+                if !(0.0..=1.0).contains(&ix) || !(0.0..=1.0).contains(&iy) {
+                    return;
                 }
-            }
-            let mapped = c.image().view_points_to_image(recipe, &points_uv);
+                let fx = (ix * sw_f).clamp(0.0, sw_f);
+                let fy = (iy * sh_f).clamp(0.0, sh_f);
+                let x0 = fx.floor() as usize;
+                let y0 = fy.floor() as usize;
+                let x1 = (x0 + 1).min(sw - 1);
+                let y1 = (y0 + 1).min(sh - 1);
+                let wx = fx - x0 as f32;
+                let wy = fy - y0 as f32;
 
-            use rayon::prelude::*;
-            alpha
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(idx, dst)| {
-                    let ix = mapped[idx * 2];
-                    let iy = mapped[idx * 2 + 1];
-                    if !(0.0..=1.0).contains(&ix) || !(0.0..=1.0).contains(&iy) {
-                        return;
-                    }
-                    let fx = (ix * sw_f).clamp(0.0, sw_f);
-                    let fy = (iy * sh_f).clamp(0.0, sh_f);
-                    let x0 = fx.floor() as usize;
-                    let y0 = fy.floor() as usize;
-                    let x1 = (x0 + 1).min(sw - 1);
-                    let y1 = (y0 + 1).min(sh - 1);
-                    let wx = fx - x0 as f32;
-                    let wy = fy - y0 as f32;
-
-                    let v00 = coverage[y0 * sw + x0] as f32;
-                    let v10 = coverage[y0 * sw + x1] as f32;
-                    let v01 = coverage[y1 * sw + x0] as f32;
-                    let v11 = coverage[y1 * sw + x1] as f32;
-                    let top = v00 * (1.0 - wx) + v10 * wx;
-                    let bot = v01 * (1.0 - wx) + v11 * wx;
-                    *dst = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
-                });
-            MaskOverlay {
-                width: ow as u32,
-                height: oh as u32,
-                alpha,
-            }
+                let v00 = coverage[y0 * sw + x0] as f32;
+                let v10 = coverage[y0 * sw + x1] as f32;
+                let v01 = coverage[y1 * sw + x0] as f32;
+                let v11 = coverage[y1 * sw + x1] as f32;
+                let top = v00 * (1.0 - wx) + v10 * wx;
+                let bot = v01 * (1.0 - wx) + v11 * wx;
+                *dst = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+            });
+        Ok(MaskOverlay {
+            width: ow as u32,
+            height: oh as u32,
+            alpha,
         })
     }
 
@@ -782,6 +868,41 @@ impl Editor {
             let [u, v] = c.image().image_to_view(c.session().recipe(), x, y);
             MaskPoint { x: u, y: v }
         })
+    }
+
+    /// Batch version of `mask_image_to_view`: maps packed `[x0, y0, x1, y1, ...]`
+    /// image-space points to packed `[u0, v0, u1, v1, ...]` view-space coordinates
+    /// in ONE `ViewMapping` build instead of constructing `ViewMapping` per point.
+    pub fn mask_image_points_to_view(&self, key: u64, points_xy: Vec<f32>) -> Result<Vec<f32>> {
+        let pair_count = points_xy.len() / 2;
+        if pair_count == 0 {
+            return Ok(Vec::new());
+        }
+        let (full, photo_path) = self.read_full_recipe_and_path(key)?;
+        if let Ok(meta) = self.cached_metadata(key, &photo_path) {
+            // Use single ViewMapping::for_metadata whenever external Lensfun profile isn't required
+            // (or is already present on cached metadata).
+            if !full.lens_profile || meta.lens.is_some() {
+                let resolved = full.resolved(&meta);
+                let mapping =
+                    rawmakase_engine::develop::ViewMapping::for_metadata(&meta, &resolved);
+                let mut out = Vec::with_capacity(pair_count * 2);
+                for chunk in points_xy.chunks_exact(2) {
+                    let [u, v] = mapping.to_view([chunk[0], chunk[1]]);
+                    out.push(u);
+                    out.push(v);
+                }
+                return Ok(out);
+            }
+        }
+        let snap = self.editor.snapshot(PhotoKey::from_u64(key))?;
+        let mut out = Vec::with_capacity(pair_count * 2);
+        for chunk in points_xy.chunks_exact(2) {
+            let [u, v] = snap.image().image_to_view(snap.recipe(), chunk[0], chunk[1]);
+            out.push(u);
+            out.push(v);
+        }
+        Ok(out)
     }
 
     pub fn mask_view_radius(&self, key: u64, x: f32, y: f32, radius: f32) -> Result<MaskPoint> {
@@ -875,28 +996,22 @@ impl Editor {
         bottom: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                let l = sanitize_f32(left, 0.0).clamp(0.0, 0.95);
-                let t = sanitize_f32(top, 0.0).clamp(0.0, 0.95);
-                let r = sanitize_f32(right, 1.0).clamp(l + 0.05, 1.0);
-                let b = sanitize_f32(bottom, 1.0).clamp(t + 0.05, 1.0);
-                full.crop = [l, t, r, b];
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            let l = sanitize_f32(left, 0.0).clamp(0.0, 0.95);
+            let t = sanitize_f32(top, 0.0).clamp(0.0, 0.95);
+            let r = sanitize_f32(right, 1.0).clamp(l + 0.05, 1.0);
+            let b = sanitize_f32(bottom, 1.0).clamp(t + 0.05, 1.0);
+            full.crop = [l, t, r, b];
+            Ok(())
+        })
     }
 
     pub fn set_straighten(&self, key: u64, angle: f32, held: bool) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                full.straighten = angle.clamp(-45.0, 45.0);
-                full.straighten_auto = None;
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            full.straighten = angle.clamp(-45.0, 45.0);
+            full.straighten_auto = None;
+            Ok(())
+        })
     }
 
     pub fn auto_straighten_frame(
@@ -911,56 +1026,44 @@ impl Editor {
     }
 
     pub fn rotate_90(&self, key: u64, clockwise: bool) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                full.rotation = if clockwise {
-                    (full.rotation + 1) % 4
-                } else {
-                    (full.rotation + 3) % 4
-                };
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            full.rotation = if clockwise {
+                (full.rotation + 1) % 4
+            } else {
+                (full.rotation + 3) % 4
+            };
+            Ok(())
+        })
     }
 
     pub fn flip_axis(&self, key: u64, horizontal: bool) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if horizontal {
-                    full.flip_x = !full.flip_x;
-                } else {
-                    full.flip_y = !full.flip_y;
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            if horizontal {
+                full.flip_x = !full.flip_x;
+            } else {
+                full.flip_y = !full.flip_y;
+            }
+            Ok(())
+        })
     }
 
     pub fn set_constrain_crop(&self, key: u64, on: bool) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                full.constrain_crop = on;
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            full.constrain_crop = on;
+            Ok(())
+        })
     }
 
     pub fn reset_crop(&self, key: u64) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                full.crop = [0.0, 0.0, 1.0, 1.0];
-                full.straighten = 0.0;
-                full.straighten_auto = None;
-                full.rotation = 0;
-                full.flip_x = false;
-                full.flip_y = false;
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            full.crop = [0.0, 0.0, 1.0, 1.0];
+            full.straighten = 0.0;
+            full.straighten_auto = None;
+            full.rotation = 0;
+            full.flip_x = false;
+            full.flip_y = false;
+            Ok(())
+        })
     }
 
     pub fn set_parametric(
@@ -970,25 +1073,19 @@ impl Editor {
         value: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(slot) = full.effects.parametric.get_mut(index as usize) {
-                    *slot = value.clamp(-1.0, 1.0);
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            if let Some(slot) = full.effects.parametric.get_mut(index as usize) {
+                *slot = value.clamp(-1.0, 1.0);
+            }
+            Ok(())
+        })
     }
 
     pub fn set_curve_saturation(&self, key: u64, value: f32, held: bool) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                full.curve_saturation = value.clamp(0.0, 2.0);
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            full.curve_saturation = value.clamp(0.0, 2.0);
+            Ok(())
+        })
     }
 
     pub fn set_hsl(
@@ -999,17 +1096,14 @@ impl Editor {
         value: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(row) = full.hsl.get_mut(channel as usize) {
-                    if let Some(slot) = row.get_mut(component as usize) {
-                        *slot = value.clamp(-1.0, 1.0);
-                    }
+        self.mutate_extended(key, held, |full| {
+            if let Some(row) = full.hsl.get_mut(channel as usize) {
+                if let Some(slot) = row.get_mut(component as usize) {
+                    *slot = value.clamp(-1.0, 1.0);
                 }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+            }
+            Ok(())
+        })
     }
 
     pub fn set_grading_wheel(
@@ -1021,23 +1115,20 @@ impl Editor {
         luminance: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                let g = [
-                    hue.rem_euclid(1.0),
-                    saturation.clamp(0.0, 1.0),
-                    luminance.clamp(-1.0, 1.0),
-                ];
-                match region {
-                    0 => full.grading[0] = g,
-                    1 => full.grading[1] = g,
-                    2 => full.grading[2] = g,
-                    _ => full.effects.global_grade = g,
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            let g = [
+                hue.rem_euclid(1.0),
+                saturation.clamp(0.0, 1.0),
+                luminance.clamp(-1.0, 1.0),
+            ];
+            match region {
+                0 => full.grading[0] = g,
+                1 => full.grading[1] = g,
+                2 => full.grading[2] = g,
+                _ => full.effects.global_grade = g,
+            }
+            Ok(())
+        })
     }
 
     pub fn set_grading_blend_balance(
@@ -1047,29 +1138,23 @@ impl Editor {
         balance: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                full.effects.blending = blending.clamp(0.0, 1.0);
-                full.effects.balance = balance.clamp(-1.0, 1.0);
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            full.effects.blending = blending.clamp(0.0, 1.0);
+            full.effects.balance = balance.clamp(-1.0, 1.0);
+            Ok(())
+        })
     }
 
     pub fn set_lens_flag(&self, key: u64, flag: String, on: bool) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                match flag.as_str() {
-                    "builtin" => full.lens_builtin = on,
-                    "profile" => full.lens_profile = on,
-                    "ca" => full.lens_ca = on,
-                    _ => {}
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            match flag.as_str() {
+                "builtin" => full.lens_builtin = on,
+                "profile" => full.lens_profile = on,
+                "ca" => full.lens_ca = on,
+                _ => {}
+            }
+            Ok(())
+        })
     }
 
     pub fn set_lens_slider(
@@ -1079,34 +1164,28 @@ impl Editor {
         value: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                match name.as_str() {
-                    "distortion" => full.lens_distortion = value.clamp(0.0, 2.0),
-                    "vignetting" => full.lens_vignetting = value.clamp(0.0, 2.0),
-                    "manual_distortion" => full.lens_manual_distortion = value.clamp(-1.0, 1.0),
-                    "defringe_purple" => full.effects.defringe[0] = value.clamp(0.0, 1.0),
-                    "defringe_green" => full.effects.defringe[1] = value.clamp(0.0, 1.0),
-                    "lens_vignette" => full.effects.lens_vignette = value.clamp(-1.0, 1.0),
-                    "lens_vignette_midpoint" => {
-                        full.effects.lens_vignette_midpoint = value.clamp(0.0, 1.0)
-                    }
-                    _ => {}
+        self.mutate_extended(key, held, |full| {
+            match name.as_str() {
+                "distortion" => full.lens_distortion = value.clamp(0.0, 2.0),
+                "vignetting" => full.lens_vignetting = value.clamp(0.0, 2.0),
+                "manual_distortion" => full.lens_manual_distortion = value.clamp(-1.0, 1.0),
+                "defringe_purple" => full.effects.defringe[0] = value.clamp(0.0, 1.0),
+                "defringe_green" => full.effects.defringe[1] = value.clamp(0.0, 1.0),
+                "lens_vignette" => full.effects.lens_vignette = value.clamp(-1.0, 1.0),
+                "lens_vignette_midpoint" => {
+                    full.effects.lens_vignette_midpoint = value.clamp(0.0, 1.0)
                 }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+                _ => {}
+            }
+            Ok(())
+        })
     }
 
     pub fn set_vignette_style(&self, key: u64, style: u8) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                full.effects.vignette_style = extended::vignette_style_from_code(style);
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            full.effects.vignette_style = extended::vignette_style_from_code(style);
+            Ok(())
+        })
     }
 
     pub fn set_effect_extra(
@@ -1116,77 +1195,62 @@ impl Editor {
         value: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                match name.as_str() {
-                    "vignette_roundness" => full.effects.vignette_roundness = sanitize_f32(value, 0.0).clamp(-1.0, 1.0),
-                    "vignette_highlights" => full.effects.vignette_highlights = sanitize_f32(value, 0.0).clamp(0.0, 1.0),
-                    "profile_amount" => full.profile_amount = sanitize_f32(value, 1.0).clamp(0.0, 2.0),
-                    "defringe_purple_low" => {
-                        let hi = sanitize_f32(full.effects.defringe_ranges[0][1], 1.0).clamp(0.01, 1.0);
-                        full.effects.defringe_ranges[0][0] = sanitize_f32(value, 0.0).clamp(0.0, hi - 0.01);
-                    }
-                    "defringe_purple_high" => {
-                        let lo = sanitize_f32(full.effects.defringe_ranges[0][0], 0.0).clamp(0.0, 0.99);
-                        full.effects.defringe_ranges[0][1] = sanitize_f32(value, 1.0).clamp(lo + 0.01, 1.0);
-                    }
-                    "defringe_green_low" => {
-                        let hi = sanitize_f32(full.effects.defringe_ranges[1][1], 1.0).clamp(0.01, 1.0);
-                        full.effects.defringe_ranges[1][0] = sanitize_f32(value, 0.0).clamp(0.0, hi - 0.01);
-                    }
-                    "defringe_green_high" => {
-                        let lo = sanitize_f32(full.effects.defringe_ranges[1][0], 0.0).clamp(0.0, 0.99);
-                        full.effects.defringe_ranges[1][1] = sanitize_f32(value, 1.0).clamp(lo + 0.01, 1.0);
-                    }
-                    _ => {}
+        self.mutate_extended(key, held, |full| {
+            match name.as_str() {
+                "vignette_roundness" => full.effects.vignette_roundness = sanitize_f32(value, 0.0).clamp(-1.0, 1.0),
+                "vignette_highlights" => full.effects.vignette_highlights = sanitize_f32(value, 0.0).clamp(0.0, 1.0),
+                "profile_amount" => full.profile_amount = sanitize_f32(value, 1.0).clamp(0.0, 2.0),
+                "defringe_purple_low" => {
+                    let hi = sanitize_f32(full.effects.defringe_ranges[0][1], 1.0).clamp(0.01, 1.0);
+                    full.effects.defringe_ranges[0][0] = sanitize_f32(value, 0.0).clamp(0.0, hi - 0.01);
                 }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+                "defringe_purple_high" => {
+                    let lo = sanitize_f32(full.effects.defringe_ranges[0][0], 0.0).clamp(0.0, 0.99);
+                    full.effects.defringe_ranges[0][1] = sanitize_f32(value, 1.0).clamp(lo + 0.01, 1.0);
+                }
+                "defringe_green_low" => {
+                    let hi = sanitize_f32(full.effects.defringe_ranges[1][1], 1.0).clamp(0.01, 1.0);
+                    full.effects.defringe_ranges[1][0] = sanitize_f32(value, 0.0).clamp(0.0, hi - 0.01);
+                }
+                "defringe_green_high" => {
+                    let lo = sanitize_f32(full.effects.defringe_ranges[1][0], 0.0).clamp(0.0, 0.99);
+                    full.effects.defringe_ranges[1][1] = sanitize_f32(value, 1.0).clamp(lo + 0.01, 1.0);
+                }
+                _ => {}
+            }
+            Ok(())
+        })
     }
 
     pub fn reroll_grain_seed(&self, key: u64) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                full.effects.grain_seed = full.effects.grain_seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            full.effects.grain_seed = full.effects.grain_seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            Ok(())
+        })
     }
 
     pub fn set_monochrome(&self, key: u64, on: bool) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                full.effects.monochrome = on;
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            full.effects.monochrome = on;
+            Ok(())
+        })
     }
 
     pub fn set_gray_mix(&self, key: u64, channel: u8, value: f32, held: bool) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                let idx = (channel as usize).min(7);
-                full.effects.gray_mix[idx] = value.clamp(-1.0, 1.0);
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            let idx = (channel as usize).min(7);
+            full.effects.gray_mix[idx] = value.clamp(-1.0, 1.0);
+            Ok(())
+        })
     }
 
     pub fn add_point_color_rgb(&self, key: u64, r: f32, g: f32, b: f32) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if extended::can_add_point_color(full.point_colors.len()) {
-                    full.point_colors.push(extended::make_point_color_from_srgb(r, g, b));
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            if extended::can_add_point_color(full.point_colors.len()) {
+                full.point_colors.push(extended::make_point_color_from_srgb(r, g, b));
+            }
+            Ok(())
+        })
     }
 
     pub fn update_point_color(
@@ -1200,34 +1264,28 @@ impl Editor {
         variance: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(pc) = full.point_colors.get_mut(index as usize) {
-                    pc.shift = [
-                        hue_shift.clamp(-1.0, 1.0),
-                        sat_shift.clamp(-1.0, 1.0),
-                        lum_shift.clamp(-1.0, 1.0),
-                    ];
-                    pc.range = range.clamp(0.0, 1.0);
-                    pc.variance = variance.clamp(-1.0, 1.0);
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            if let Some(pc) = full.point_colors.get_mut(index as usize) {
+                pc.shift = [
+                    hue_shift.clamp(-1.0, 1.0),
+                    sat_shift.clamp(-1.0, 1.0),
+                    lum_shift.clamp(-1.0, 1.0),
+                ];
+                pc.range = range.clamp(0.0, 1.0);
+                pc.variance = variance.clamp(-1.0, 1.0);
+            }
+            Ok(())
+        })
     }
 
     pub fn delete_point_color(&self, key: u64, index: u32) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                let idx = index as usize;
-                if idx < full.point_colors.len() {
-                    full.point_colors.remove(idx);
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            let idx = index as usize;
+            if idx < full.point_colors.len() {
+                full.point_colors.remove(idx);
+            }
+            Ok(())
+        })
     }
 
     pub fn photo_lens_name(&self, key: u64) -> String {
@@ -1272,15 +1330,12 @@ impl Editor {
         feather: f32,
         opacity: f32,
     ) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                full.retouch.push(extended::make_spot_op(
-                    is_clone, cx, cy, sx, sy, radius, feather, opacity,
-                ));
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            full.retouch.push(extended::make_spot_op(
+                is_clone, cx, cy, sx, sy, radius, feather, opacity,
+            ));
+            Ok(())
+        })
     }
 
     pub fn update_spot(
@@ -1297,40 +1352,31 @@ impl Editor {
         opacity: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(slot) = full.retouch.get_mut(index as usize) {
-                    *slot = extended::make_spot_op(
-                        is_clone, cx, cy, sx, sy, radius, feather, opacity,
-                    );
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            if let Some(slot) = full.retouch.get_mut(index as usize) {
+                *slot = extended::make_spot_op(
+                    is_clone, cx, cy, sx, sy, radius, feather, opacity,
+                );
+            }
+            Ok(())
+        })
     }
 
     pub fn remove_spot(&self, key: u64, index: u32) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                let i = index as usize;
-                if i < full.retouch.len() {
-                    full.retouch.remove(i);
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            let i = index as usize;
+            if i < full.retouch.len() {
+                full.retouch.remove(i);
+            }
+            Ok(())
+        })
     }
 
     pub fn clear_spots(&self, key: u64) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                full.retouch.clear();
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            full.retouch.clear();
+            Ok(())
+        })
     }
 
     // MARK: - Red-Eye & Pet-Eye
@@ -1346,15 +1392,12 @@ impl Editor {
         pupil_size: f32,
         darken: f32,
     ) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                full.red_eye.push(extended::make_red_eye_op(
-                    is_pet, cx, cy, rx, ry, pupil_size, darken,
-                ));
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            full.red_eye.push(extended::make_red_eye_op(
+                is_pet, cx, cy, rx, ry, pupil_size, darken,
+            ));
+            Ok(())
+        })
     }
 
     pub fn update_red_eye(
@@ -1370,40 +1413,31 @@ impl Editor {
         darken: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(slot) = full.red_eye.get_mut(index as usize) {
-                    *slot = extended::make_red_eye_op(
-                        is_pet, cx, cy, rx, ry, pupil_size, darken,
-                    );
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            if let Some(slot) = full.red_eye.get_mut(index as usize) {
+                *slot = extended::make_red_eye_op(
+                    is_pet, cx, cy, rx, ry, pupil_size, darken,
+                );
+            }
+            Ok(())
+        })
     }
 
     pub fn remove_red_eye(&self, key: u64, index: u32) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                let i = index as usize;
-                if i < full.red_eye.len() {
-                    full.red_eye.remove(i);
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            let i = index as usize;
+            if i < full.red_eye.len() {
+                full.red_eye.remove(i);
+            }
+            Ok(())
+        })
     }
 
     pub fn clear_red_eyes(&self, key: u64) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                full.red_eye.clear();
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            full.red_eye.clear();
+            Ok(())
+        })
     }
 
     // MARK: - Masks & Per-Model AI Downloads
@@ -1420,16 +1454,13 @@ impl Editor {
         radius: f32,
         feather: f32,
     ) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                let group = extended::make_shape_mask_group(
-                    &kind, name, x0, y0, x1, y1, radius, feather,
-                )?;
-                full.masks.push(group);
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            let group = extended::make_shape_mask_group(
+                &kind, name, x0, y0, x1, y1, radius, feather,
+            )?;
+            full.masks.push(group);
+            Ok(())
+        })
     }
 
     pub fn add_ai_mask(
@@ -1456,15 +1487,12 @@ impl Editor {
             _ => "AI Mask",
         }
         .to_string();
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                full.masks.push(extended::make_bitmap_mask_group(
-                    name, bitmap_id, bw, bh,
-                ));
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            full.masks.push(extended::make_bitmap_mask_group(
+                name, bitmap_id, bw, bh,
+            ));
+            Ok(())
+        })
     }
 
     /// Renders the uncropped, camera-oriented RGB preview frame in `[0, 1]²`
@@ -1513,30 +1541,27 @@ impl Editor {
             message: format!("Failed to register bitmap mask: {e}"),
         })?;
 
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m_idx) = mask_index {
-                    if let Some(group) = full.masks.get_mut(m_idx as usize) {
-                        let shape = MaskShape::Bitmap(BitmapMask {
-                            id: bitmap_id,
-                            width,
-                            height,
-                            sampling: BITMAP_SAMPLING,
-                            source: None,
-                        });
-                        let mut comp = MaskComponent::new(shape);
-                        comp.op = extended::parse_mask_op(&op);
-                        group.components.push(comp);
-                        return Ok(());
-                    }
+        self.mutate_extended(key, false, |full| {
+            if let Some(m_idx) = mask_index {
+                if let Some(group) = full.masks.get_mut(m_idx as usize) {
+                    let shape = MaskShape::Bitmap(BitmapMask {
+                        id: bitmap_id,
+                        width,
+                        height,
+                        sampling: BITMAP_SAMPLING,
+                        source: None,
+                    });
+                    let mut comp = MaskComponent::new(shape);
+                    comp.op = extended::parse_mask_op(&op);
+                    group.components.push(comp);
+                    return Ok(());
                 }
-                full.masks.push(extended::make_bitmap_mask_group(
-                    name, bitmap_id, width, height,
-                ));
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+            }
+            full.masks.push(extended::make_bitmap_mask_group(
+                name, bitmap_id, width, height,
+            ));
+            Ok(())
+        })
     }
 
     /// Replaces an existing native `BitmapMask` component's coverage in-place
@@ -1574,25 +1599,22 @@ impl Editor {
             message: format!("Failed to register replacement bitmap mask: {e}"),
         })?;
 
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                let Some(group) = full.masks.get_mut(mask_index as usize) else {
-                    return Ok(());
-                };
-                if let Some(new_name) = name.clone() {
-                    group.name = new_name;
+        self.mutate_extended(key, false, |full| {
+            let Some(group) = full.masks.get_mut(mask_index as usize) else {
+                return Ok(());
+            };
+            if let Some(new_name) = name.clone() {
+                group.name = new_name;
+            }
+            if let Some(comp) = group.components.get_mut(comp_index as usize) {
+                if let MaskShape::Bitmap(bm) = &mut comp.shape {
+                    bm.id = new_id;
+                    bm.width = width;
+                    bm.height = height;
                 }
-                if let Some(comp) = group.components.get_mut(comp_index as usize) {
-                    if let MaskShape::Bitmap(bm) = &mut comp.shape {
-                        bm.id = new_id;
-                        bm.width = width;
-                        bm.height = height;
-                    }
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+            }
+            Ok(())
+        })
     }
 
     /// Reads the raw `[0..255]` coverage buffer of an existing `BitmapMask` component
@@ -1606,33 +1628,31 @@ impl Editor {
         use rawmakase_model::model::masks::MaskShape;
         use rawmakase_model::storage::mask_assets;
 
-        self.read(key, |c| {
-            let full = extended::decode_full(c.session().recipe())?;
-            let group = full.masks.get(mask_index as usize).ok_or_else(|| EditorError::Library {
+        let full = self.read_full_recipe(key)?;
+        let group = full.masks.get(mask_index as usize).ok_or_else(|| EditorError::Library {
+            kind: Kind::Missing,
+            message: "Mask index out of range".into(),
+        })?;
+        let comp = group.components.get(comp_index as usize).ok_or_else(|| EditorError::Library {
+            kind: Kind::Missing,
+            message: "Mask component index out of range".into(),
+        })?;
+        if let MaskShape::Bitmap(bm) = &comp.shape {
+            let existing = mask_assets::resolve_coverage(&bm.id).map_err(|e| EditorError::Library {
                 kind: Kind::Missing,
-                message: "Mask index out of range".into(),
+                message: format!("Could not resolve bitmap mask: {e}"),
             })?;
-            let comp = group.components.get(comp_index as usize).ok_or_else(|| EditorError::Library {
-                kind: Kind::Missing,
-                message: "Mask component index out of range".into(),
-            })?;
-            if let MaskShape::Bitmap(bm) = &comp.shape {
-                let existing = mask_assets::resolve_coverage(&bm.id).map_err(|e| EditorError::Library {
-                    kind: Kind::Missing,
-                    message: format!("Could not resolve bitmap mask: {e}"),
-                })?;
-                Ok(crate::smart_masks::MaskBuffer {
-                    width: existing.width,
-                    height: existing.height,
-                    coverage: existing.data.clone(),
-                })
-            } else {
-                Err(EditorError::Library {
-                    kind: Kind::Invalid,
-                    message: "Component is not a bitmap mask".into(),
-                })
-            }
-        })?
+            Ok(crate::smart_masks::MaskBuffer {
+                width: existing.width,
+                height: existing.height,
+                coverage: existing.data.clone(),
+            })
+        } else {
+            Err(EditorError::Library {
+                kind: Kind::Invalid,
+                message: "Component is not a bitmap mask".into(),
+            })
+        }
     }
 
     /// Refines an existing native `BitmapMask` component in-place using
@@ -1656,98 +1676,92 @@ impl Editor {
         use rawmakase_model::storage::bitmaps::Bitmap;
         use rawmakase_model::storage::mask_assets;
 
+        // Read existing bitmap ID & run all heavy morphology/guided-filter/disk work off-lock.
+        let existing_bm_id = {
+            let full = self.read_full_recipe(key)?;
+            full.masks
+                .get(mask_index as usize)
+                .and_then(|g| g.components.get(comp_index as usize))
+                .and_then(|c| match &c.shape {
+                    MaskShape::Bitmap(bm) => Some(bm.id.clone()),
+                    _ => None,
+                })
+        };
+        let Some(bm_id) = existing_bm_id else {
+            return self.extended_state(key);
+        };
+
         let guide_frame = if guided_filter {
             self.render_mask_input_frame(key).ok()
         } else {
             None
         };
 
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                let Some(group) = full.masks.get_mut(mask_index as usize) else {
-                    return Ok(());
-                };
-                let Some(comp) = group.components.get_mut(comp_index as usize) else {
-                    return Ok(());
-                };
-                if let MaskShape::Bitmap(bm) = &mut comp.shape {
-                    let (src_w, src_h, src_data) = if let Some(ref raw) = source_coverage {
-                        if source_width > 0
-                            && source_height > 0
-                            && raw.len() >= (source_width as usize) * (source_height as usize)
-                        {
-                            (
-                                source_width,
-                                source_height,
-                                raw[..(source_width as usize) * (source_height as usize)].to_vec(),
-                            )
-                        } else {
-                            let existing = mask_assets::resolve_coverage(&bm.id).map_err(|e| {
-                                EditorError::Library {
-                                    kind: Kind::Missing,
-                                    message: format!("Could not load bitmap mask for refinement: {e}"),
-                                }
-                            })?;
-                            (existing.width, existing.height, existing.data.clone())
-                        }
-                    } else {
-                        let existing = mask_assets::resolve_coverage(&bm.id).map_err(|e| {
-                            EditorError::Library {
-                                kind: Kind::Missing,
-                                message: format!("Could not load bitmap mask for refinement: {e}"),
-                            }
-                        })?;
-                        (existing.width, existing.height, existing.data.clone())
-                    };
-                    let w = src_w as usize;
-                    let h = src_h as usize;
-                    let mut refined = if expand_px == 0 && feather_px <= 0.01 {
-                        src_data
-                    } else {
-                        crate::smart_masks::morph_and_feather_mask(
-                            &src_data,
-                            w,
-                            h,
-                            expand_px,
-                            feather_px,
-                        )
-                    };
-                    if let Some((ref rgba, gw, gh)) = guide_frame {
-                        let guide_luma = crate::smart_masks::rgba_to_resized_luma(
-                            rgba,
-                            gw as usize,
-                            gh as usize,
-                            w,
-                            h,
-                        );
-                        refined = crate::smart_masks::guided_filter_mask(
-                            &refined,
-                            &guide_luma,
-                            w,
-                            h,
-                            8,
-                            1e-3,
-                        );
+        let (src_w, src_h, src_data) = if let Some(ref raw) = source_coverage {
+            if source_width > 0
+                && source_height > 0
+                && raw.len() >= (source_width as usize) * (source_height as usize)
+            {
+                (
+                    source_width,
+                    source_height,
+                    raw[..(source_width as usize) * (source_height as usize)].to_vec(),
+                )
+            } else {
+                let existing = mask_assets::resolve_coverage(&bm_id).map_err(|e| {
+                    EditorError::Library {
+                        kind: Kind::Missing,
+                        message: format!("Could not load bitmap mask for refinement: {e}"),
                     }
-                    let new_id = mask_assets::register(Bitmap {
-                        width: src_w,
-                        height: src_h,
-                        channels: 1,
-                        depth: 1,
-                        data: refined,
-                    })
-                    .map_err(|e| EditorError::Library {
-                        kind: Kind::Other,
-                        message: format!("Failed to register refined bitmap mask: {e}"),
-                    })?;
-                    bm.id = new_id;
-                    bm.width = src_w;
-                    bm.height = src_h;
+                })?;
+                (existing.width, existing.height, existing.data.clone())
+            }
+        } else {
+            let existing = mask_assets::resolve_coverage(&bm_id).map_err(|e| {
+                EditorError::Library {
+                    kind: Kind::Missing,
+                    message: format!("Could not load bitmap mask for refinement: {e}"),
                 }
-                Ok(())
-            })
+            })?;
+            (existing.width, existing.height, existing.data.clone())
+        };
+
+        let w = src_w as usize;
+        let h = src_h as usize;
+        let mut refined = if expand_px == 0 && feather_px <= 0.01 {
+            src_data
+        } else {
+            crate::smart_masks::morph_and_feather_mask(&src_data, w, h, expand_px, feather_px)
+        };
+        if let Some((ref rgba, gw, gh)) = guide_frame {
+            let guide_luma =
+                crate::smart_masks::rgba_to_resized_luma(rgba, gw as usize, gh as usize, w, h);
+            refined = crate::smart_masks::guided_filter_mask(&refined, &guide_luma, w, h, 8, 1e-3);
+        }
+        let new_id = mask_assets::register(Bitmap {
+            width: src_w,
+            height: src_h,
+            channels: 1,
+            depth: 1,
+            data: refined,
+        })
+        .map_err(|e| EditorError::Library {
+            kind: Kind::Other,
+            message: format!("Failed to register refined bitmap mask: {e}"),
         })?;
-        self.extended_state(key)
+
+        self.mutate_extended(key, false, |full| {
+            if let Some(group) = full.masks.get_mut(mask_index as usize) {
+                if let Some(comp) = group.components.get_mut(comp_index as usize) {
+                    if let MaskShape::Bitmap(bm) = &mut comp.shape {
+                        bm.id = new_id;
+                        bm.width = src_w;
+                        bm.height = src_h;
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn update_mask_meta(
@@ -1759,17 +1773,14 @@ impl Editor {
         amount: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(index as usize) {
-                    m.hidden = hidden;
-                    m.invert = invert;
-                    m.amount = amount.clamp(0.0, 2.0);
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            if let Some(m) = full.masks.get_mut(index as usize) {
+                m.hidden = hidden;
+                m.invert = invert;
+                m.amount = amount.clamp(0.0, 2.0);
+            }
+            Ok(())
+        })
     }
 
     pub fn update_mask_adjust(
@@ -1779,29 +1790,23 @@ impl Editor {
         adjust: MaskLocalAdjust,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(index as usize) {
-                    extended::apply_mask_local_adjust(&mut m.adjust, adjust);
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            if let Some(m) = full.masks.get_mut(index as usize) {
+                extended::apply_mask_local_adjust(&mut m.adjust, adjust);
+            }
+            Ok(())
+        })
     }
 
     pub fn reset_mask_adjustments(&self, key: u64, index: u32) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(index as usize) {
-                    m.amount = 1.0;
-                    m.adjust = rawmakase_model::model::masks::LocalAdjust::default();
-                    m.curves = rawmakase_model::model::masks::LocalCurves::default();
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            if let Some(m) = full.masks.get_mut(index as usize) {
+                m.amount = 1.0;
+                m.adjust = rawmakase_model::model::masks::LocalAdjust::default();
+                m.curves = rawmakase_model::model::masks::LocalCurves::default();
+            }
+            Ok(())
+        })
     }
 
     pub fn set_mask_grading_wheel(
@@ -1814,24 +1819,21 @@ impl Editor {
         luminance: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(mask_index as usize) {
-                    let h = hue.rem_euclid(1.0);
-                    let s = saturation.clamp(0.0, 1.0);
-                    let l = luminance.clamp(-1.0, 1.0);
-                    match region {
-                        0 => m.adjust.grading.shadows = [h, s, l],
-                        1 => m.adjust.grading.midtones = [h, s, l],
-                        2 => m.adjust.grading.highlights = [h, s, l],
-                        3 => m.adjust.grading.global = [h, s, l],
-                        _ => {}
-                    }
+        self.mutate_extended(key, held, |full| {
+            if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                let h = hue.rem_euclid(1.0);
+                let s = saturation.clamp(0.0, 1.0);
+                let l = luminance.clamp(-1.0, 1.0);
+                match region {
+                    0 => m.adjust.grading.shadows = [h, s, l],
+                    1 => m.adjust.grading.midtones = [h, s, l],
+                    2 => m.adjust.grading.highlights = [h, s, l],
+                    3 => m.adjust.grading.global = [h, s, l],
+                    _ => {}
                 }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+            }
+            Ok(())
+        })
     }
 
     pub fn set_mask_grading_blend_balance(
@@ -1842,16 +1844,13 @@ impl Editor {
         balance: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(mask_index as usize) {
-                    m.adjust.grading.blending = blending.clamp(0.0, 1.0);
-                    m.adjust.grading.balance = balance.clamp(-1.0, 1.0);
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                m.adjust.grading.blending = blending.clamp(0.0, 1.0);
+                m.adjust.grading.balance = balance.clamp(-1.0, 1.0);
+            }
+            Ok(())
+        })
     }
 
     pub fn mask_curve_insert(
@@ -1863,17 +1862,14 @@ impl Editor {
     ) -> Result<MaskCurveInsert> {
         let mut inserted_idx: u32 = 0;
         let mut was_added = false;
-        self.edit(key, true, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(mask_index as usize) {
-                    let inserted = m.curves.master.insert([x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]);
-                    inserted_idx = inserted.index() as u32;
-                    was_added = matches!(inserted, Inserted::Added(_));
-                }
-                Ok(())
-            })
+        let state = self.mutate_extended(key, true, |full| {
+            if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                let inserted = m.curves.master.insert([x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]);
+                inserted_idx = inserted.index() as u32;
+                was_added = matches!(inserted, Inserted::Added(_));
+            }
+            Ok(())
         })?;
-        let state = self.extended_state(key)?;
         let c = state
             .masks
             .get(mask_index as usize)
@@ -1896,15 +1892,12 @@ impl Editor {
         y: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(mask_index as usize) {
-                    m.curves.master.move_point(index as usize, [x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]);
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                m.curves.master.move_point(index as usize, [x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]);
+            }
+            Ok(())
+        })
     }
 
     pub fn mask_curve_remove(
@@ -1913,39 +1906,30 @@ impl Editor {
         mask_index: u32,
         index: u32,
     ) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(mask_index as usize) {
-                    m.curves.master.remove(index as usize);
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                m.curves.master.remove(index as usize);
+            }
+            Ok(())
+        })
     }
 
     pub fn mask_curve_reset(&self, key: u64, mask_index: u32) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(mask_index as usize) {
-                    m.curves.master = rawmakase_model::color::curve::ToneCurve::default();
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                m.curves.master = rawmakase_model::color::curve::ToneCurve::default();
+            }
+            Ok(())
+        })
     }
 
     pub fn rename_mask(&self, key: u64, index: u32, name: String) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(index as usize) {
-                    m.name = name;
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            if let Some(m) = full.masks.get_mut(index as usize) {
+                m.name = name;
+            }
+            Ok(())
+        })
     }
 
     pub fn set_component_invert(
@@ -1955,40 +1939,31 @@ impl Editor {
         comp_index: u32,
         invert: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(mask_index as usize) {
-                    if let Some(c) = m.components.get_mut(comp_index as usize) {
-                        c.invert = invert;
-                    }
+        self.mutate_extended(key, false, |full| {
+            if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                if let Some(c) = m.components.get_mut(comp_index as usize) {
+                    c.invert = invert;
                 }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+            }
+            Ok(())
+        })
     }
 
     pub fn remove_mask(&self, key: u64, index: u32) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                let i = index as usize;
-                if i < full.masks.len() {
-                    full.masks.remove(i);
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            let i = index as usize;
+            if i < full.masks.len() {
+                full.masks.remove(i);
+            }
+            Ok(())
+        })
     }
 
     pub fn clear_masks(&self, key: u64) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                full.masks.clear();
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            full.masks.clear();
+            Ok(())
+        })
     }
 
     pub fn set_levels(
@@ -1998,16 +1973,13 @@ impl Editor {
         white_point: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                let bp = sanitize_f32(black_point, 0.0).clamp(0.0, 0.95);
-                let wp = sanitize_f32(white_point, 1.0).clamp(bp + 0.05, 1.0);
-                full.black_point = bp;
-                full.white_point = wp;
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            let bp = sanitize_f32(black_point, 0.0).clamp(0.0, 0.95);
+            let wp = sanitize_f32(white_point, 1.0).clamp(bp + 0.05, 1.0);
+            full.black_point = bp;
+            full.white_point = wp;
+            Ok(())
+        })
     }
 
     pub fn update_mask_geometry(
@@ -2022,15 +1994,12 @@ impl Editor {
         angle: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(index as usize) {
-                    extended::update_mask_geometry(m, x0, y0, x1, y1, feather, angle);
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            if let Some(m) = full.masks.get_mut(index as usize) {
+                extended::update_mask_geometry(m, x0, y0, x1, y1, feather, angle);
+            }
+            Ok(())
+        })
     }
 
     pub fn add_mask_brush_stroke(
@@ -2063,25 +2032,22 @@ impl Editor {
         erase: bool,
         auto_mask: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(mask_index as usize) {
-                    extended::append_brush_stroke_to_component(
-                        m,
-                        comp_index.map(|i| i as usize),
-                        &points_xy,
-                        radius,
-                        feather,
-                        flow,
-                        density,
-                        erase,
-                        auto_mask,
-                    );
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                extended::append_brush_stroke_to_component(
+                    m,
+                    comp_index.map(|i| i as usize),
+                    &points_xy,
+                    radius,
+                    feather,
+                    flow,
+                    density,
+                    erase,
+                    auto_mask,
+                );
+            }
+            Ok(())
+        })
     }
 
     pub fn add_mask_component(
@@ -2097,16 +2063,13 @@ impl Editor {
         radius: f32,
         feather: f32,
     ) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(mask_index as usize) {
-                    let comp = extended::make_component(&op, &kind, x0, y0, x1, y1, radius, feather)?;
-                    m.components.push(comp);
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                let comp = extended::make_component(&op, &kind, x0, y0, x1, y1, radius, feather)?;
+                m.components.push(comp);
+            }
+            Ok(())
+        })
     }
 
     pub fn add_ai_mask_component(
@@ -2128,19 +2091,16 @@ impl Editor {
                     kind: Kind::Other,
                     message,
                 })?;
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(mask_index as usize) {
-                    let mut group = extended::make_bitmap_mask_group(String::new(), bitmap_id, bw, bh);
-                    if let Some(mut comp) = group.components.pop() {
-                        comp.op = extended::parse_mask_op(&op);
-                        m.components.push(comp);
-                    }
+        self.mutate_extended(key, false, |full| {
+            if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                let mut group = extended::make_bitmap_mask_group(String::new(), bitmap_id, bw, bh);
+                if let Some(mut comp) = group.components.pop() {
+                    comp.op = extended::parse_mask_op(&op);
+                    m.components.push(comp);
                 }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+            }
+            Ok(())
+        })
     }
 
     pub fn update_component_geometry(
@@ -2156,24 +2116,21 @@ impl Editor {
         angle: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(mask_index as usize) {
-                    extended::update_component_geometry(
-                        m,
-                        comp_index as usize,
-                        x0,
-                        y0,
-                        x1,
-                        y1,
-                        feather,
-                        angle,
-                    );
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                extended::update_component_geometry(
+                    m,
+                    comp_index as usize,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    feather,
+                    angle,
+                );
+            }
+            Ok(())
+        })
     }
 
     pub fn remove_mask_component(
@@ -2182,18 +2139,15 @@ impl Editor {
         mask_index: u32,
         comp_index: u32,
     ) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(m) = full.masks.get_mut(mask_index as usize) {
-                    let i = comp_index as usize;
-                    if i < m.components.len() {
-                        m.components.remove(i);
-                    }
+        self.mutate_extended(key, false, |full| {
+            if let Some(m) = full.masks.get_mut(mask_index as usize) {
+                let i = comp_index as usize;
+                if i < m.components.len() {
+                    m.components.remove(i);
                 }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+            }
+            Ok(())
+        })
     }
 
     pub fn add_color_range_mask_component(
@@ -2206,28 +2160,25 @@ impl Editor {
         b: f32,
         amount: f32,
     ) -> Result<ExtendedState> {
-        self.edit(key, false, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                let comp = extended::make_color_range_component(&op, r, g, b, amount);
-                if let Some(group) = full.masks.get_mut(mask_index as usize) {
-                    group.components.push(comp);
-                } else {
-                    full.masks.push(rawmakase_model::model::masks::MaskGroup {
-                        id: None,
-                        name: "Color Range".into(),
-                        components: vec![comp],
-                        invert: false,
-                        amount: 1.0,
-                        adjust: rawmakase_model::model::masks::LocalAdjust::default(),
-                        curves: rawmakase_model::model::masks::LocalCurves::default(),
-                        hidden: false,
-                        filters: Vec::new(),
-                    });
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, false, |full| {
+            let comp = extended::make_color_range_component(&op, r, g, b, amount);
+            if let Some(group) = full.masks.get_mut(mask_index as usize) {
+                group.components.push(comp);
+            } else {
+                full.masks.push(rawmakase_model::model::masks::MaskGroup {
+                    id: None,
+                    name: "Color Range".into(),
+                    components: vec![comp],
+                    invert: false,
+                    amount: 1.0,
+                    adjust: rawmakase_model::model::masks::LocalAdjust::default(),
+                    curves: rawmakase_model::model::masks::LocalCurves::default(),
+                    hidden: false,
+                    filters: Vec::new(),
+                });
+            }
+            Ok(())
+        })
     }
 
     pub fn update_color_range_amount(
@@ -2238,15 +2189,12 @@ impl Editor {
         amount: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(group) = full.masks.get_mut(mask_index as usize) {
-                    extended::update_color_range_amount(group, comp_index as usize, amount);
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            if let Some(group) = full.masks.get_mut(mask_index as usize) {
+                extended::update_color_range_amount(group, comp_index as usize, amount);
+            }
+            Ok(())
+        })
     }
 
     pub fn update_luminance_range(
@@ -2260,22 +2208,19 @@ impl Editor {
         falloff_high: f32,
         held: bool,
     ) -> Result<ExtendedState> {
-        self.edit(key, held, |_photo, recipe| {
-            mutate_full(recipe, |full| {
-                if let Some(group) = full.masks.get_mut(mask_index as usize) {
-                    extended::update_luminance_range(
-                        group,
-                        comp_index as usize,
-                        low,
-                        high,
-                        falloff_low,
-                        falloff_high,
-                    );
-                }
-                Ok(())
-            })
-        })?;
-        self.extended_state(key)
+        self.mutate_extended(key, held, |full| {
+            if let Some(group) = full.masks.get_mut(mask_index as usize) {
+                extended::update_luminance_range(
+                    group,
+                    comp_index as usize,
+                    low,
+                    high,
+                    falloff_low,
+                    falloff_high,
+                );
+            }
+            Ok(())
+        })
     }
 
     /// Samples an averaged sRGB color `[r, g, b]` in `0..1` around normalized `(nx, ny)`.
@@ -2300,10 +2245,8 @@ impl Editor {
         before_json: Option<String>,
     ) -> Result<Frame> {
         let started = Instant::now();
-        let (image, full_recipe) = self.read(key, |c| {
-            let full = extended::decode_full(c.session().recipe())?;
-            Ok::<_, EditorError>((c.image().clone(), full))
-        })??;
+        let snap = self.editor.snapshot(PhotoKey::from_u64(key))?;
+        let full_recipe = self.read_full_recipe(key)?;
         let base = before_json
             .as_deref()
             .and_then(|j| Recipe::from_json(j).ok())
@@ -2313,8 +2256,8 @@ impl Editor {
         let before_recipe = extended::encode_full(&before_full)?;
         let edge = max_edge.clamp(256, 2048);
         let frame = self
-            .ctx
-            .render(&image, &before_recipe, View::Fit(edge), Cancel::NEVER)?;
+            .render_pool
+            .render(snap.image(), &before_recipe, View::Fit(edge), Cancel::NEVER)?;
         let (width, height, gpu) = (frame.width(), frame.height(), frame.on_gpu());
         let rgba = frame.into_rgba8();
         Ok(Frame {
@@ -2376,56 +2319,49 @@ impl Editor {
         Ok(ai_models::all_statuses())
     }
 
-    /// Reads all export-routing flags from a sidecar `.duckdevelop` recipe in a single JSON parse.
+    /// Reads all export-routing flags from a sidecar `.duckdevelop` recipe.
+    /// Fast-paths recipes that don't mention `ai_denoise`, `ai_upscale`, or `hdr` in raw text,
+    /// avoiding a 170 KB JSON DOM parse while keeping 100% exact RAWmakase parsing when present.
     pub fn recipe_export_flags(&self, recipe_path: Option<String>) -> RecipeExportFlags {
-        match recipe_path {
-            Some(ref p) if std::path::Path::new(p).exists() => Recipe::load_from(p)
-                .map(|r| RecipeExportFlags {
-                    uses_ai_denoise: r.uses_ai_denoise(),
-                    uses_ai_upscale: r.uses_ai_upscale(),
-                    uses_hdr: r.hdr(),
-                })
-                .unwrap_or(RecipeExportFlags {
-                    uses_ai_denoise: false,
-                    uses_ai_upscale: false,
-                    uses_hdr: false,
-                }),
-            _ => RecipeExportFlags {
-                uses_ai_denoise: false,
-                uses_ai_upscale: false,
-                uses_hdr: false,
-            },
+        let empty = RecipeExportFlags {
+            uses_ai_denoise: false,
+            uses_ai_upscale: false,
+            uses_hdr: false,
+        };
+        let Some(ref p) = recipe_path else {
+            return empty;
+        };
+        let Ok(text) = std::fs::read_to_string(p) else {
+            return empty;
+        };
+        if !text.contains("\"ai_denoise\"")
+            && !text.contains("\"ai_upscale\"")
+            && !text.contains("\"hdr\"")
+        {
+            return empty;
         }
+        Recipe::from_json(&text)
+            .map(|r| RecipeExportFlags {
+                uses_ai_denoise: r.uses_ai_denoise(),
+                uses_ai_upscale: r.uses_ai_upscale(),
+                uses_hdr: r.hdr(),
+            })
+            .unwrap_or(empty)
     }
 
     /// Checks whether a sidecar `.duckdevelop` recipe enables RAWmakase's full-sensor RAW AI Denoise.
     pub fn recipe_uses_ai_denoise(&self, recipe_path: Option<String>) -> bool {
-        match recipe_path {
-            Some(ref p) if std::path::Path::new(p).exists() => Recipe::load_from(p)
-                .map(|r| r.uses_ai_denoise())
-                .unwrap_or(false),
-            _ => false,
-        }
+        self.recipe_export_flags(recipe_path).uses_ai_denoise
     }
 
     /// Checks whether a sidecar `.duckdevelop` recipe enables RAWmakase's 2× AI Upscale.
     pub fn recipe_uses_ai_upscale(&self, recipe_path: Option<String>) -> bool {
-        match recipe_path {
-            Some(ref p) if std::path::Path::new(p).exists() => Recipe::load_from(p)
-                .map(|r| r.uses_ai_upscale())
-                .unwrap_or(false),
-            _ => false,
-        }
+        self.recipe_export_flags(recipe_path).uses_ai_upscale
     }
 
     /// Checks whether a sidecar `.duckdevelop` recipe enables HDR mode.
     pub fn recipe_uses_hdr(&self, recipe_path: Option<String>) -> bool {
-        match recipe_path {
-            Some(ref p) if std::path::Path::new(p).exists() => Recipe::load_from(p)
-                .map(|r| r.hdr())
-                .unwrap_or(false),
-            _ => false,
-        }
+        self.recipe_export_flags(recipe_path).uses_hdr
     }
 
     /// Thread-safe, lock-free headless RAWmakase export directly through `Context` without
@@ -2449,7 +2385,7 @@ impl Editor {
             rawmakase_core::SdrRenditionMode::HdrOff
         };
         if recipe.uses_ai_denoise() {
-            request.set_ai_denoise(Some(self.ctx.ai_denoise()));
+            request.set_ai_denoise(Some(self.ai_denoise.clone()));
         }
         if recipe.uses_ai_upscale() {
             request.set_ai_upscale(Some(self.ai_upscale.clone()));
@@ -2469,7 +2405,9 @@ impl Editor {
     ) -> Result<crate::ai_onnx::ProcessedRgbaImage> {
         let (photo, recipe) = self.load_photo_and_recipe(&path, recipe_path.as_deref())?;
         let image = photo.decode(rawmakase_core::Decode::Full, Cancel::NEVER)?;
-        let frame = self.ctx.render(&image, &recipe, View::Full, Cancel::NEVER)?;
+        let frame = self
+            .render_pool
+            .render(&image, &recipe, View::Full, Cancel::NEVER)?;
         let width = frame.width();
         let height = frame.height();
         let rgba = frame.into_rgba8();
@@ -2484,8 +2422,9 @@ impl Editor {
 #[derive(uniffi::Object)]
 pub struct Snapshot {
     snap: rawmakase_core::Snapshot,
-    ctx: Context,
+    ai_denoise: rawmakase_core::AiDenoise,
     ai_upscale: rawmakase_core::AiUpscale,
+    render_pool: Arc<RendererPool>,
 }
 
 #[uniffi::export]
@@ -2525,7 +2464,7 @@ impl Snapshot {
             rawmakase_core::SdrRenditionMode::HdrOff
         };
         if self.snap.recipe().uses_ai_denoise() {
-            request.set_ai_denoise(Some(self.ctx.ai_denoise()));
+            request.set_ai_denoise(Some(self.ai_denoise.clone()));
         }
         if self.snap.recipe().uses_ai_upscale() {
             request.set_ai_upscale(Some(self.ai_upscale.clone()));
@@ -2550,9 +2489,9 @@ impl Snapshot {
     }
 
     /// Renders `View::Full` directly in memory on Metal from the already-decoded `Snapshot.image()`,
-    /// eliminating the 150-360 MB temp disk TIFF write + decode round-trip for HEIF and post-stage FX.
+    /// reusing a persistent `Renderer` so shaders & GPU buffers aren't rebuilt on every call.
     pub fn render_full_rgba8(&self) -> Result<crate::ai_onnx::ProcessedRgbaImage> {
-        let frame = self.ctx.render(
+        let frame = self.render_pool.render(
             self.snap.image(),
             self.snap.recipe(),
             View::Full,
@@ -2641,8 +2580,10 @@ pub fn encode_rgba8_jxl(
             message: format!("Failed to create JXL output folder: {e}"),
         })?;
     }
+    static JXL_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = JXL_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = dest.with_extension(format!(
-        "jxl.tmp.{}",
+        "jxl.tmp.{}.{seq}",
         std::process::id()
     ));
     std::fs::write(&tmp, &bytes).map_err(|e| EditorError::Library {
@@ -2666,13 +2607,7 @@ impl Editor {
         recipe_path: Option<&str>,
     ) -> Result<(Photo, Recipe)> {
         let loaded_recipe = match recipe_path {
-            Some(p) if std::path::Path::new(p).exists() => {
-                let r = Recipe::load_from(p).map_err(|e| EditorError::Library {
-                    kind: Kind::Invalid,
-                    message: format!("Failed to load sidecar recipe at {p}: {e}"),
-                })?;
-                Some(prune_missing_bitmap_masks(r))
-            }
+            Some(p) if std::path::Path::new(p).exists() => Some(load_and_prune_recipe(p)?),
             _ => None,
         };
         let photo = self.ctx.open(path, Cancel::NEVER)?;
@@ -2682,14 +2617,153 @@ impl Editor {
         };
         Ok((photo, recipe))
     }
+
+    fn read_full_recipe(&self, key: u64) -> Result<rawmakase_model::model::recipe::Recipe> {
+        let core = self.read(key, |c| c.session().recipe().clone())?;
+        if let Ok(guard) = self.full_recipe_cache.lock() {
+            if let Some(ref cached) = *guard {
+                if cached.key == key && cached.core == core {
+                    return Ok(cached.full.clone());
+                }
+            }
+        }
+        let full = extended::decode_full(&core)?;
+        if let Ok(mut guard) = self.full_recipe_cache.lock() {
+            *guard = Some(CachedFullRecipe {
+                key,
+                core,
+                full: full.clone(),
+                fast_profile: false,
+            });
+        }
+        Ok(full)
+    }
+
+    fn read_full_recipe_and_path(
+        &self,
+        key: u64,
+    ) -> Result<(rawmakase_model::model::recipe::Recipe, PathBuf)> {
+        let (core, path) = self.read(key, |c| {
+            (c.session().recipe().clone(), c.photo().path().to_path_buf())
+        })?;
+        if let Ok(guard) = self.full_recipe_cache.lock() {
+            if let Some(ref cached) = *guard {
+                if cached.key == key && cached.core == core {
+                    return Ok((cached.full.clone(), path));
+                }
+            }
+        }
+        let full = extended::decode_full(&core)?;
+        if let Ok(mut guard) = self.full_recipe_cache.lock() {
+            *guard = Some(CachedFullRecipe {
+                key,
+                core,
+                full: full.clone(),
+                fast_profile: false,
+            });
+        }
+        Ok((full, path))
+    }
+
+    fn cached_metadata(
+        &self,
+        key: u64,
+        photo_path: &PathBuf,
+    ) -> Result<Arc<rawmakase_model::camera_data::Metadata>> {
+        if let Ok(guard) = self.metadata_cache.lock() {
+            if let Some((cached_key, ref meta)) = *guard {
+                if cached_key == key {
+                    return Ok(Arc::clone(meta));
+                }
+            }
+        }
+        let opened = rawmakase_decode::photo::open_by_content(
+            photo_path,
+            &rawmakase_decode::photo::LensProfiles::none(),
+            Cancel::NEVER,
+        )
+        .map_err(|e| EditorError::Library {
+            kind: Kind::Other,
+            message: format!("Could not read photo metadata: {e:#}"),
+        })?;
+        let meta = Arc::new(opened.metadata().clone());
+        if let Ok(mut guard) = self.metadata_cache.lock() {
+            *guard = Some((key, Arc::clone(&meta)));
+        }
+        Ok(meta)
+    }
+
+    /// Mutates the open photo's `FullRecipe` using the cached decoded `FullRecipe` +
+    /// self-verified fast profile encoding, and returns `ExtendedState` directly from the
+    /// mutated struct (eliminating 2-3× 170 KB JSON round-trips on every extended edit).
+    fn mutate_extended(
+        &self,
+        key: u64,
+        held: bool,
+        f: impl FnOnce(&mut rawmakase_model::model::recipe::Recipe) -> Result<()>,
+    ) -> Result<ExtendedState> {
+        let mut f = Some(f);
+        self.edit(key, held, |photo, recipe| {
+            let (mut full, mut fast_profile) = {
+                let mut hit = None;
+                if let Ok(guard) = self.full_recipe_cache.lock() {
+                    if let Some(ref cached) = *guard {
+                        if cached.key == key && cached.core == *recipe {
+                            hit = Some((cached.full.clone(), cached.fast_profile));
+                        }
+                    }
+                }
+                match hit {
+                    Some(v) => v,
+                    None => {
+                        let mut decoded = extended::decode_full(recipe)?;
+                        // Self-verify once per photo/profile whether stripping the 168 KB embedded
+                        // profile before JSON encode + photo.set_profile produces a bit-identical
+                        // `CoreRecipe`. Only enable fast_profile when mathematically proven `==`.
+                        let can_fast = if decoded.profile.is_some()
+                            && (decoded.profile_amount - 1.0).abs() < 1e-6
+                            && !decoded.effects.monochrome
+                        {
+                            extended::encode_full_fast(photo, &mut decoded, true)
+                                .map(|rebuilt| rebuilt == *recipe)
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        (decoded, can_fast)
+                    }
+                }
+            };
+
+            if let Some(func) = f.take() {
+                func(&mut full)?;
+            }
+
+            if (full.profile_amount - 1.0).abs() >= 1e-6 || full.effects.monochrome {
+                fast_profile = false;
+            }
+
+            let new_core = extended::encode_full_fast(photo, &mut full, fast_profile)?;
+            let ext_state = extract_extended_from_full(&full);
+            *recipe = new_core.clone();
+            if let Ok(mut guard) = self.full_recipe_cache.lock() {
+                *guard = Some(CachedFullRecipe {
+                    key,
+                    core: new_core,
+                    full,
+                    fast_profile,
+                });
+            }
+            Ok(ext_state)
+        })
+    }
+
     fn render_mask_input_frame(&self, key: u64) -> Result<(Arc<Vec<u8>>, u32, u32)> {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
 
-        let (image, full_recipe) = self.read(key, |c| {
-            let full = extended::decode_full(c.session().recipe())?;
-            Ok::<_, EditorError>((c.image().clone(), full))
-        })??;
+        let snap = self.editor.snapshot(PhotoKey::from_u64(key))?;
+        let full_recipe = self.read_full_recipe(key)?;
         let sel_full = rawmakase_engine::develop::masks::selection_input_recipe(&full_recipe);
         let sel_recipe = extended::encode_full(&sel_full)?;
         let mut hasher = DefaultHasher::new();
@@ -2704,9 +2778,11 @@ impl Editor {
             }
         }
 
+        // 2048px long edge provides 4x faster GPU render + guided filter + FFI than 4096px
+        // while still exceeding all downstream AI segmentation model inputs (256-1024px).
         let frame = self
-            .ctx
-            .render(&image, &sel_recipe, View::Fit(4096), Cancel::NEVER)?;
+            .render_pool
+            .render(snap.image(), &sel_recipe, View::Fit(2048), Cancel::NEVER)?;
         let (w, h) = (frame.width(), frame.height());
         let rgba = Arc::new(frame.into_rgba8());
         if let Ok(mut guard) = self.guide_frame_cache.lock() {
@@ -2733,6 +2809,22 @@ impl Editor {
 
     fn read<T>(&self, key: u64, read: impl FnOnce(&Current<'_>) -> T) -> Result<T> {
         Ok(self.editor.read(PhotoKey::from_u64(key), read)?)
+    }
+}
+
+fn load_and_prune_recipe(p: &str) -> Result<Recipe> {
+    let text = std::fs::read_to_string(p).map_err(|e| EditorError::Library {
+        kind: Kind::Invalid,
+        message: format!("Failed to load sidecar recipe at {p}: {e}"),
+    })?;
+    let r = Recipe::from_json(&text).map_err(|e| EditorError::Library {
+        kind: Kind::Invalid,
+        message: format!("Failed to load sidecar recipe at {p}: {e}"),
+    })?;
+    if text.contains("\"Bitmap\"") {
+        Ok(prune_missing_bitmap_masks(r))
+    } else {
+        Ok(r)
     }
 }
 
@@ -3023,5 +3115,94 @@ mod tests {
         let (w1, h1) = image.output_size(&crop_r).unwrap();
         assert!((w1 as i32 - (w0 / 2) as i32).abs() <= 2);
         assert!((h1 as i32 - (h0 / 2) as i32).abs() <= 2);
+    }
+
+    #[test]
+    fn recipe_export_flags_fast_path_matches_full_load() {
+        let dir = std::env::temp_dir().join(format!("duckdevelop-flags-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        struct NoopSink;
+        impl FrameSink for NoopSink {
+            fn frame(&self, _f: Frame) {}
+            fn failed(&self, _r: u64, _m: String) {}
+        }
+        let editor = Editor::new(
+            Config {
+                data_dir: dir.to_string_lossy().into(),
+                cache_dir: dir.to_string_lossy().into(),
+                build_id: "test-flags".into(),
+                gpu: false,
+            },
+            Box::new(NoopSink),
+        )
+        .expect("editor");
+
+        // 1. Default recipe (no export flags in JSON -> fast path)
+        let plain_path = dir.join("plain.duckdevelop");
+        let plain = extended::encode_full(&rawmakase_model::model::recipe::Recipe::default()).unwrap();
+        plain.save_to(&plain_path).unwrap();
+        let f_plain = editor.recipe_export_flags(Some(plain_path.to_string_lossy().into()));
+        assert!(!f_plain.uses_ai_denoise && !f_plain.uses_ai_upscale && !f_plain.uses_hdr);
+
+        // 2. HDR + AI Denoise recipe (present in JSON -> full RAWmakase parser)
+        let hdr_path = dir.join("hdr.duckdevelop");
+        let mut hdr_r = plain.clone();
+        hdr_r.set_hdr(true);
+        hdr_r.set_ai_denoise(true);
+        hdr_r.save_to(&hdr_path).unwrap();
+        let f_hdr = editor.recipe_export_flags(Some(hdr_path.to_string_lossy().into()));
+        assert!(f_hdr.uses_hdr);
+        assert!(f_hdr.uses_ai_denoise);
+        assert!(!f_hdr.uses_ai_upscale);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batched_mask_image_points_to_view_matches_single_point_calls() {
+        let dir = std::env::temp_dir().join(format!("duckdevelop-maskpts-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        struct NoopSink;
+        impl FrameSink for NoopSink {
+            fn frame(&self, _f: Frame) {}
+            fn failed(&self, _r: u64, _m: String) {}
+        }
+        let editor = Editor::new(
+            Config {
+                data_dir: dir.to_string_lossy().into(),
+                cache_dir: dir.to_string_lossy().into(),
+                build_id: "test-maskpts".into(),
+                gpu: false,
+            },
+            Box::new(NoopSink),
+        )
+        .expect("editor");
+        let dng = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../vendor/rawmakase/tests/corpus/charts/synthetic-d65.dng");
+        let key = editor.ask();
+        editor.open(key, dng.to_string_lossy().into(), None).expect("open");
+        let _ = editor.set_crop(key, 0.1, 0.15, 0.85, 0.9, false).unwrap();
+        let _ = editor.set_straighten(key, 7.5, false).unwrap();
+
+        let pts: Vec<f32> = vec![0.2, 0.3, 0.5, 0.5, 0.75, 0.65, 0.15, 0.8];
+        let batched = editor.mask_image_points_to_view(key, pts.clone()).unwrap();
+        assert_eq!(batched.len(), pts.len());
+        for i in 0..(pts.len() / 2) {
+            let single = editor.mask_image_to_view(key, pts[i * 2], pts[i * 2 + 1]).unwrap();
+            assert!((batched[i * 2] - single.x).abs() < 1e-4, "x mismatch at {i}");
+            assert!((batched[i * 2 + 1] - single.y).abs() < 1e-4, "y mismatch at {i}");
+        }
+
+        // Also test apply_extended_batch round-trip
+        let mut batch = extended::ExtendedBatchUpdate::default();
+        batch.hsl_flat = Some(vec![0.25; 24]);
+        batch.parametric = Some(vec![0.1, -0.2, 0.3, -0.4]);
+        batch.monochrome = Some(true);
+        let ext = editor.apply_extended_batch(key, batch).unwrap();
+        assert!((ext.hsl[0].hue - 0.25).abs() < 1e-5);
+        assert!((ext.parametric[2] - 0.3).abs() < 1e-5);
+        assert!(ext.monochrome);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
