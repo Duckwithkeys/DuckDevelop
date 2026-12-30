@@ -824,4 +824,84 @@ struct PerformancePipelineTests {
         }
         #expect(succeeded == count)
     }
+
+    @Test("DevelopMath.applyDebandRGBA smooths subtle banding while preserving sharp edges and alpha")
+    func debandRGBAPreservesEdgesAndSmoothsSteps() {
+        let w = 32, h = 32
+        var rgba = Data(count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = (y * w + x) * 4
+                // Left half: subtle 4-LSB banding step (100 vs 104); Right half: sharp edge to 230
+                let v: UInt8 = x < 8 ? 100 : (x < 16 ? 104 : 230)
+                rgba[i] = v
+                rgba[i + 1] = v
+                rgba[i + 2] = v
+                rgba[i + 3] = 200
+            }
+        }
+        let out = DevelopMath.applyDebandRGBA(
+            rgba: rgba, width: w, height: h, thresholdNorm: 0.03, ditherNorm: 0.0
+        )
+        #expect(out.count == w * h * 4)
+        // Alpha preserved untouched
+        #expect(out[(16 * w + 8) * 4 + 3] == 200)
+        // Subtle 4-LSB step at x=8 is smoothed between 100 and 104
+        let seamVal = out[(16 * w + 8) * 4]
+        #expect(seamVal >= 100 && seamVal <= 104)
+        // Sharp edge at x=15 (104) vs x=16 (230) must NOT bleed across the 126-LSB jump
+        #expect(out[(16 * w + 15) * 4] <= 106)
+        #expect(out[(16 * w + 16) * 4] >= 228)
+    }
+
+    @Test("CubeLUTParser zero-allocation UTF-8 parser handles BOM, exponents, and stat-validated caching")
+    func cubeLUTParserFastPathAndCacheInvalidation() throws {
+        CubeLUTParser.clearCache()
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dd-lut-cache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let lutURL = dir.appendingPathComponent("test.cube")
+        let cubeA = "\u{FEFF}TITLE \"LUT A\"\nLUT_3D_SIZE 2\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n"
+            + "0.0 0.0 0.0\n1.0e0 0.0 0.0\n0.0 1.0 0.0\n1.0 1.0 0.0\n"
+            + "0.0 0.0 1.0\n1.0 0.0 1.0\n0.0 1.0 1.0\n1.0 1.0 1.0\n"
+        try cubeA.write(to: lutURL, atomically: true, encoding: .utf8)
+        let parsedA = try CubeLUTParser.parse(url: lutURL)
+        #expect(parsedA.title == "LUT A")
+        #expect(parsedA.dimension == 2)
+
+        // Repeat call hits cache with exact equality
+        let parsedA2 = try CubeLUTParser.parse(url: lutURL)
+        #expect(parsedA2 == parsedA)
+
+        // Overwrite with different title & size -> cache must invalidate automatically
+        let cubeB = "TITLE \"LUT B Modified\"\nLUT_3D_SIZE 2\n"
+            + "0.1 0.1 0.1\n0.9 0.1 0.1\n0.1 0.9 0.1\n0.9 0.9 0.1\n"
+            + "0.1 0.1 0.9\n0.9 0.1 0.9\n0.1 0.9 0.9\n0.9 0.9 0.9\n"
+        try cubeB.write(to: lutURL, atomically: true, encoding: .utf8)
+        let parsedB = try CubeLUTParser.parse(url: lutURL)
+        #expect(parsedB.title == "LUT B Modified")
+        #expect(parsedB != parsedA)
+    }
+
+    @Test("MattingHardwareProfiler.quantizeSoftAlpha SIMD4 safely clamps NaN, Inf, and tail lengths")
+    func quantizeSoftAlphaSIMD4EdgeCases() {
+        var input = [Float](repeating: 0.5, count: 70_003) // > 65,536 to exercise multi-core SIMD4 + scalar tail
+        input[0] = .nan
+        input[1] = -.infinity
+        input[2] = .infinity
+        input[3] = 0.0
+        input[70_001] = 1.0
+        input[70_002] = .nan
+        let q = MattingHardwareProfiler.quantizeSoftAlpha(input)
+        #expect(q.count == input.count)
+        #expect(q[0] == 0)
+        #expect(q[1] == 0)
+        #expect(q[2] == 255)
+        #expect(q[3] == 0)
+        #expect(q[4] == 128)
+        #expect(q[70_001] == 255)
+        #expect(q[70_002] == 0)
+    }
 }

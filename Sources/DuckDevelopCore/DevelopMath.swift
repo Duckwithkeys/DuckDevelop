@@ -194,15 +194,143 @@ public extension DevelopMath {
     }
 
     /// Normalized 4×4 Bayer ordered-dither threshold in `[-0.5, 0.5]`.
+    /// Uses a zero-allocation switch/constant lookup so inner pixel loops never heap-allocate.
+    @inlinable
     static func bayer4x4(x: Int, y: Int) -> Float {
-        let matrix: [Float] = [
-             0,  8,  2, 10,
-            12,  4, 14,  6,
-             3, 11,  1,  9,
-            15,  7, 13,  5
-        ]
-        let idx = ((y & 3) << 2) | (x & 3)
-        return (matrix[idx] + 0.5) / 16.0 - 0.5
+        switch ((y & 3) << 2) | (x & 3) {
+        case 0:  return ( 0.5) / 16.0 - 0.5
+        case 1:  return ( 8.5) / 16.0 - 0.5
+        case 2:  return ( 2.5) / 16.0 - 0.5
+        case 3:  return (10.5) / 16.0 - 0.5
+        case 4:  return (12.5) / 16.0 - 0.5
+        case 5:  return ( 4.5) / 16.0 - 0.5
+        case 6:  return (14.5) / 16.0 - 0.5
+        case 7:  return ( 6.5) / 16.0 - 0.5
+        case 8:  return ( 3.5) / 16.0 - 0.5
+        case 9:  return (11.5) / 16.0 - 0.5
+        case 10: return ( 1.5) / 16.0 - 0.5
+        case 11: return ( 9.5) / 16.0 - 0.5
+        case 12: return (15.5) / 16.0 - 0.5
+        case 13: return ( 7.5) / 16.0 - 0.5
+        case 14: return (13.5) / 16.0 - 0.5
+        default: return ( 5.5) / 16.0 - 0.5
+        }
+    }
+
+    /// Multi-core edge-preserving deband + 4×4 Bayer ordered dither directly on RGBA8 bytes.
+    /// Uses pure Int32 fixed-point math inside the unrolled 8-tap loop (zero float conversions
+    /// or per-pixel heap allocations) and an unclamped interior fast path.
+    static func applyDebandRGBA(
+        rgba: Data,
+        width w: Int,
+        height h: Int,
+        thresholdNorm: Float,
+        ditherNorm: Float
+    ) -> Data {
+        let total = w * h * 4
+        guard w > 2, h > 2, rgba.count >= total else { return rgba }
+        var dst = Data(count: total)
+        let bytesPerRow = w * 4
+        let threshInt = max(Int32(1), Int32((thresholdNorm * 255.0).rounded()))
+        let dither = ditherNorm * 255.0
+
+        rgba.withUnsafeBytes { srcRaw in
+            dst.withUnsafeMutableBytes { dstRaw in
+                guard let srcBase = srcRaw.bindMemory(to: UInt8.self).baseAddress,
+                      let dstBase = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return }
+                nonisolated(unsafe) let srcPtr = srcBase
+                nonisolated(unsafe) let dstPtr = dstBase
+
+                DispatchQueue.concurrentPerform(iterations: h) { y in
+                    let rowOff = y * bytesPerRow
+                    let yM2 = max(0, y - 2) * bytesPerRow
+                    let yM1 = max(0, y - 1) * bytesPerRow
+                    let yP1 = min(h - 1, y + 1) * bytesPerRow
+                    let yP2 = min(h - 1, y + 2) * bytesPerRow
+
+                    // Pre-scale Bayer row thresholds to fixed-point * 256 for fast integer rounding
+                    let d0 = Int32((bayer4x4(x: 0, y: y) * dither * 256.0).rounded())
+                    let d1 = Int32((bayer4x4(x: 1, y: y) * dither * 256.0).rounded())
+                    let d2 = Int32((bayer4x4(x: 2, y: y) * dither * 256.0).rounded())
+                    let d3 = Int32((bayer4x4(x: 3, y: y) * dither * 256.0).rounded())
+
+                    @inline(__always)
+                    func accum(
+                        _ j: Int,
+                        r0: Int32, g0: Int32, b0: Int32,
+                        sumR: inout Int32, sumG: inout Int32, sumB: inout Int32, weight: inout Int32
+                    ) {
+                        let nr = Int32(srcPtr[j])
+                        let ng = Int32(srcPtr[j &+ 1])
+                        let nb = Int32(srcPtr[j &+ 2])
+                        let dr = nr >= r0 ? (nr &- r0) : (r0 &- nr)
+                        let dg = ng >= g0 ? (ng &- g0) : (g0 &- ng)
+                        let db = nb >= b0 ? (nb &- b0) : (b0 &- nb)
+                        let diff = max(dr, max(dg, db))
+                        if diff <= threshInt {
+                            let wgt = threshInt &- diff
+                            sumR &+= nr &* wgt
+                            sumG &+= ng &* wgt
+                            sumB &+= nb &* wgt
+                            weight &+= wgt
+                        }
+                    }
+
+                    for x in 0..<w {
+                        let x4 = x &* 4
+                        let i = rowOff &+ x4
+                        let r0 = Int32(srcPtr[i])
+                        let g0 = Int32(srcPtr[i &+ 1])
+                        let b0 = Int32(srcPtr[i &+ 2])
+
+                        var sumR = r0 &* threshInt
+                        var sumG = g0 &* threshInt
+                        var sumB = b0 &* threshInt
+                        var weight = threshInt
+
+                        if x >= 2 && x < w &- 2 {
+                            accum(i &- 8, r0: r0, g0: g0, b0: b0, sumR: &sumR, sumG: &sumG, sumB: &sumB, weight: &weight)
+                            accum(i &+ 8, r0: r0, g0: g0, b0: b0, sumR: &sumR, sumG: &sumG, sumB: &sumB, weight: &weight)
+                            accum(yM2 &+ x4, r0: r0, g0: g0, b0: b0, sumR: &sumR, sumG: &sumG, sumB: &sumB, weight: &weight)
+                            accum(yP2 &+ x4, r0: r0, g0: g0, b0: b0, sumR: &sumR, sumG: &sumG, sumB: &sumB, weight: &weight)
+                            accum(yM1 &+ x4 &- 4, r0: r0, g0: g0, b0: b0, sumR: &sumR, sumG: &sumG, sumB: &sumB, weight: &weight)
+                            accum(yM1 &+ x4 &+ 4, r0: r0, g0: g0, b0: b0, sumR: &sumR, sumG: &sumG, sumB: &sumB, weight: &weight)
+                            accum(yP1 &+ x4 &- 4, r0: r0, g0: g0, b0: b0, sumR: &sumR, sumG: &sumG, sumB: &sumB, weight: &weight)
+                            accum(yP1 &+ x4 &+ 4, r0: r0, g0: g0, b0: b0, sumR: &sumR, sumG: &sumG, sumB: &sumB, weight: &weight)
+                        } else {
+                            let xM2 = max(0, x - 2) * 4
+                            let xM1 = max(0, x - 1) * 4
+                            let xP1 = min(w - 1, x + 1) * 4
+                            let xP2 = min(w - 1, x + 2) * 4
+                            accum(rowOff &+ xM2, r0: r0, g0: g0, b0: b0, sumR: &sumR, sumG: &sumG, sumB: &sumB, weight: &weight)
+                            accum(rowOff &+ xP2, r0: r0, g0: g0, b0: b0, sumR: &sumR, sumG: &sumG, sumB: &sumB, weight: &weight)
+                            accum(yM2 &+ x4, r0: r0, g0: g0, b0: b0, sumR: &sumR, sumG: &sumG, sumB: &sumB, weight: &weight)
+                            accum(yP2 &+ x4, r0: r0, g0: g0, b0: b0, sumR: &sumR, sumG: &sumG, sumB: &sumB, weight: &weight)
+                            accum(yM1 &+ xM1, r0: r0, g0: g0, b0: b0, sumR: &sumR, sumG: &sumG, sumB: &sumB, weight: &weight)
+                            accum(yM1 &+ xP1, r0: r0, g0: g0, b0: b0, sumR: &sumR, sumG: &sumG, sumB: &sumB, weight: &weight)
+                            accum(yP1 &+ xM1, r0: r0, g0: g0, b0: b0, sumR: &sumR, sumG: &sumG, sumB: &sumB, weight: &weight)
+                            accum(yP1 &+ xP1, r0: r0, g0: g0, b0: b0, sumR: &sumR, sumG: &sumG, sumB: &sumB, weight: &weight)
+                        }
+
+                        let d: Int32
+                        switch x & 3 {
+                        case 0: d = d0
+                        case 1: d = d1
+                        case 2: d = d2
+                        default: d = d3
+                        }
+                        let rOut = ((sumR << 8) / weight &+ d &+ 128) >> 8
+                        let gOut = ((sumG << 8) / weight &+ d &+ 128) >> 8
+                        let bOut = ((sumB << 8) / weight &+ d &+ 128) >> 8
+                        dstPtr[i]     = UInt8(clamping: rOut)
+                        dstPtr[i &+ 1] = UInt8(clamping: gOut)
+                        dstPtr[i &+ 2] = UInt8(clamping: bOut)
+                        dstPtr[i &+ 3] = srcPtr[i &+ 3]
+                    }
+                }
+            }
+        }
+        return dst
     }
 
     /// Computes a safe max-edge pixel size for previewing oversized (>150 MP) raster photos

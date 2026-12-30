@@ -108,12 +108,13 @@ public enum CatalogDirectoryIndexer {
             var renderedByStem: [String: URL] = [:]
             var xmpByStem: [String: URL] = [:]
             var allLowerFileNames: Set<String> = []
+            /// Matched RAW + rendered photo URLs in deterministic order (populated during single scan).
+            var matchedPhotos: [URL] = []
         }
 
         var dirCache: [String: DirSnapshot] = [:]
 
-        func snapshot(for dirURL: URL) -> DirSnapshot {
-            let dirKey = dirURL.standardizedFileURL.path
+        func populateSnapshot(dirURL: URL, dirKey: String) -> DirSnapshot {
             if let existing = dirCache[dirKey] {
                 return existing
             }
@@ -123,67 +124,117 @@ public enum CatalogDirectoryIndexer {
                 includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles]
             ) {
-                // Sort once deterministically so pairing picks consistent siblings across runs
-                let sorted = siblings.sorted {
-                    $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
-                }
-                for sib in sorted {
-                    let fileNameLower = sib.lastPathComponent.lowercased()
+                snap.allLowerFileNames.reserveCapacity(siblings.count)
+                var rawHits: [URL] = []
+                var renderedHits: [URL] = []
+                var xmpHits: [URL] = []
+                rawHits.reserveCapacity(siblings.count / 2)
+                renderedHits.reserveCapacity(siblings.count / 2)
+
+                // Single O(N) partition pass without sorting sidecars (.duckdevelop / .duckdevelop-fx).
+                for sib in siblings {
+                    let name = sib.lastPathComponent
+                    let fileNameLower = name.lowercased()
                     snap.allLowerFileNames.insert(fileNameLower)
                     let ext = sib.pathExtension.lowercased()
-                    let stemLower = sib.deletingPathExtension().lastPathComponent.lowercased()
                     if rawExtensions.contains(ext) {
-                        if snap.rawByStem[stemLower] == nil {
-                            snap.rawByStem[stemLower] = sib
-                        }
+                        rawHits.append(sib)
                     } else if renderedExtensions.contains(ext) {
-                        if snap.renderedByStem[stemLower] == nil {
-                            snap.renderedByStem[stemLower] = sib
-                        }
+                        renderedHits.append(sib)
                     } else if ext == "xmp" {
-                        if snap.xmpByStem[stemLower] == nil {
-                            snap.xmpByStem[stemLower] = sib
-                        }
+                        xmpHits.append(sib)
                     }
                 }
+
+                // Deterministic ASCII-fast / locale-consistent sort only on actual photo/XMP hits.
+                let compareURL: (URL, URL) -> Bool = {
+                    $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+                }
+                rawHits.sort(by: compareURL)
+                renderedHits.sort(by: compareURL)
+                xmpHits.sort(by: compareURL)
+
+                for sib in rawHits {
+                    let stemLower = sib.deletingPathExtension().lastPathComponent.lowercased()
+                    if snap.rawByStem[stemLower] == nil {
+                        snap.rawByStem[stemLower] = sib
+                    }
+                }
+                for sib in renderedHits {
+                    let stemLower = sib.deletingPathExtension().lastPathComponent.lowercased()
+                    if snap.renderedByStem[stemLower] == nil {
+                        snap.renderedByStem[stemLower] = sib
+                    }
+                }
+                for sib in xmpHits {
+                    let stemLower = sib.deletingPathExtension().lastPathComponent.lowercased()
+                    if snap.xmpByStem[stemLower] == nil {
+                        snap.xmpByStem[stemLower] = sib
+                    }
+                }
+
+                // Merge sorted RAW + rendered lists for directory-expansion callers (no second scan!).
+                var combined: [URL] = []
+                combined.reserveCapacity(rawHits.count + renderedHits.count)
+                var i = 0, j = 0
+                while i < rawHits.count && j < renderedHits.count {
+                    if compareURL(rawHits[i], renderedHits[j]) {
+                        combined.append(rawHits[i]); i += 1
+                    } else {
+                        combined.append(renderedHits[j]); j += 1
+                    }
+                }
+                if i < rawHits.count { combined.append(contentsOf: rawHits[i...]) }
+                if j < renderedHits.count { combined.append(contentsOf: renderedHits[j...]) }
+                snap.matchedPhotos = combined
             }
             dirCache[dirKey] = snap
             return snap
         }
 
-        // Expand input folders & files while preserving user order
-        var candidateFiles: [URL] = []
+        // Expand input folders & files while preserving user order, carrying the canonical dirKey
+        // so we never re-call `standardizedFileURL` or re-scan any directory.
+        var candidateFiles: [(url: URL, dirKey: String, dirKeyLower: String)] = []
+        var dirKeyCache: [String: (String, String)] = [:]
+
+        func canonicalDirKeys(for dirURL: URL) -> (String, String) {
+            let rawPath = dirURL.path
+            if let hit = dirKeyCache[rawPath] { return hit }
+            let std = dirURL.standardizedFileURL.path
+            let pair = (std, std.lowercased())
+            dirKeyCache[rawPath] = pair
+            return pair
+        }
+
         for url in inputURLs {
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
             if isDir.boolValue {
-                if let entries = try? fm.contentsOfDirectory(
-                    at: url,
-                    includingPropertiesForKeys: [.isRegularFileKey],
-                    options: [.skipsHiddenFiles]
-                ) {
-                    let matching = entries
-                        .filter { supported.contains($0.pathExtension.lowercased()) }
-                        .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-                    candidateFiles.append(contentsOf: matching)
+                let (dirKey, dirKeyLower) = canonicalDirKeys(for: url)
+                let snap = populateSnapshot(dirURL: url, dirKey: dirKey)
+                candidateFiles.reserveCapacity(candidateFiles.count + snap.matchedPhotos.count)
+                for photoURL in snap.matchedPhotos {
+                    candidateFiles.append((photoURL, dirKey, dirKeyLower))
                 }
             } else if supported.contains(url.pathExtension.lowercased()) {
-                candidateFiles.append(url)
+                let dirURL = url.deletingLastPathComponent()
+                let (dirKey, dirKeyLower) = canonicalDirKeys(for: dirURL)
+                _ = populateSnapshot(dirURL: dirURL, dirKey: dirKey)
+                candidateFiles.append((url, dirKey, dirKeyLower))
             }
         }
 
         var seenGlobalStems = Set<String>()
+        seenGlobalStems.reserveCapacity(candidateFiles.count)
         var results: [PairedCatalogEntry] = []
         results.reserveCapacity(candidateFiles.count)
 
-        for fileURL in candidateFiles {
-            let dirURL = fileURL.deletingLastPathComponent()
-            let dirPathLower = dirURL.standardizedFileURL.path.lowercased()
+        for (fileURL, dirKey, dirPathLower) in candidateFiles {
             let stemLower = fileURL.deletingPathExtension().lastPathComponent.lowercased()
             let globalKey = "\(dirPathLower)/\(stemLower)"
             guard seenGlobalStems.insert(globalKey).inserted else { continue }
 
-            let snap = snapshot(for: dirURL)
+            guard let snap = dirCache[dirKey] else { continue }
             let ext = fileURL.pathExtension.lowercased()
             let rawURL = snap.rawByStem[stemLower] ?? (rawExtensions.contains(ext) ? fileURL : nil)
             let renderedURL = snap.renderedByStem[stemLower] ?? (renderedExtensions.contains(ext) ? fileURL : nil)
@@ -194,7 +245,6 @@ public enum CatalogDirectoryIndexer {
             let xmpURL = snap.xmpByStem[primaryStemLower]
 
             let recipeNameLower = "\(primaryStemLower).duckdevelop"
-            // DevelopFXSidecar swaps extension to `.duckdevelop-fx` (`deletingPathExtension().appendingPathExtension("duckdevelop-fx")`)
             let fxNameLower = "\(primaryStemLower).duckdevelop-fx"
             let hasEdit = snap.allLowerFileNames.contains(recipeNameLower)
                 || snap.allLowerFileNames.contains(fxNameLower)
