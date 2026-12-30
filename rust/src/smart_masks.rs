@@ -11,7 +11,7 @@ use half::f16;
 use ort::session::Session as OrtSession;
 use ort::value::{TensorElementType, TensorRef};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct MaskBuffer {
@@ -48,20 +48,30 @@ fn err(kind: Kind, msg: impl Into<String>) -> EditorError {
 
 // MARK: - Fast Separable Box Filter, Guided Filter & Morphology
 
-/// O(N) separable sliding-window box filter over a 2D `f32` plane (parallelized with Rayon on large planes).
-pub fn box_filter_f32(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
-    if radius == 0 || w == 0 || h == 0 || src.len() < w * h {
-        return src.to_vec();
-    }
+/// O(N) separable sliding-window box filter over a 2D `f32` plane into caller-provided buffers.
+/// Uses a zero-transpose, row-band-parallel, 64-column strip vertical pass so every memory
+/// access is sequential and NEON-vectorizable with zero temporary transpose allocations.
+pub fn box_filter_f32_into(
+    src: &[f32],
+    tmp: &mut [f32],
+    dst: &mut [f32],
+    w: usize,
+    h: usize,
+    radius: usize,
+) {
     let n = w * h;
-    let mut tmp = vec![0.0f32; n];
-    let mut dst = vec![0.0f32; n];
+    if radius == 0 || w == 0 || h == 0 || src.len() < n || tmp.len() < n || dst.len() < n {
+        if n > 0 && src.len() >= n && dst.len() >= n {
+            dst[..n].copy_from_slice(&src[..n]);
+        }
+        return;
+    }
 
     let horiz_row = |src_row: &[f32], dst_row: &mut [f32], width: usize, r: usize| {
         let mut sum = 0.0f64;
         let mut count = 0usize;
-        for x in 0..=r.min(width - 1) {
-            sum += src_row[x] as f64;
+        for &v in &src_row[..=r.min(width - 1)] {
+            sum += v as f64;
             count += 1;
         }
         for x in 0..width {
@@ -78,54 +88,85 @@ pub fn box_filter_f32(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32
         }
     };
 
+    let vert_band = |tmp_buf: &[f32], dst_band: &mut [f32], y_start: usize, band_h: usize, width: usize, height: usize, r: usize| {
+        const STRIP: usize = 64;
+        let mut sums = [0.0f64; STRIP];
+        let mut x0 = 0usize;
+        while x0 < width {
+            let len = (width - x0).min(STRIP);
+            let init_lo = y_start.saturating_sub(r);
+            let init_hi = (y_start + r).min(height - 1);
+            sums[..len].fill(0.0);
+            for yy in init_lo..=init_hi {
+                let row = &tmp_buf[yy * width + x0..yy * width + x0 + len];
+                for k in 0..len {
+                    sums[k] += row[k] as f64;
+                }
+            }
+            let mut count = init_hi - init_lo + 1;
+            for by in 0..band_h {
+                let y = y_start + by;
+                let inv_c = 1.0 / (count.max(1) as f64);
+                let out_slice = &mut dst_band[by * width + x0..by * width + x0 + len];
+                for k in 0..len {
+                    out_slice[k] = (sums[k] * inv_c) as f32;
+                }
+                let next_add = y + r + 1;
+                if next_add < height {
+                    let add_row = &tmp_buf[next_add * width + x0..next_add * width + x0 + len];
+                    for k in 0..len {
+                        sums[k] += add_row[k] as f64;
+                    }
+                    count += 1;
+                }
+                if y >= r {
+                    let sub_row = &tmp_buf[(y - r) * width + x0..(y - r) * width + x0 + len];
+                    for k in 0..len {
+                        sums[k] -= sub_row[k] as f64;
+                    }
+                    count -= 1;
+                }
+            }
+            x0 += len;
+        }
+    };
+
     if n >= 8192 {
         use rayon::prelude::*;
-        // Parallel horizontal pass
-        tmp.par_chunks_mut(w).enumerate().for_each(|(y, tmp_row)| {
-            horiz_row(&src[y * w..(y + 1) * w], tmp_row, w, radius);
-        });
-        // Cache-friendly transpose [h x w] -> [w x h], parallel horizontal pass across columns, transpose back
-        let mut tmp_t = vec![0.0f32; n];
-        tmp_t.par_chunks_mut(h).enumerate().for_each(|(x, col_buf)| {
-            for y in 0..h {
-                col_buf[y] = tmp[y * w + x];
-            }
-        });
-        let mut dst_t = vec![0.0f32; n];
-        dst_t.par_chunks_mut(h).enumerate().for_each(|(x, out_col)| {
-            horiz_row(&tmp_t[x * h..(x + 1) * h], out_col, h, radius);
-        });
-        dst.par_chunks_mut(w).enumerate().for_each(|(y, dst_row)| {
-            for x in 0..w {
-                dst_row[x] = dst_t[x * h + y];
-            }
-        });
+        tmp[..n]
+            .par_chunks_mut(w)
+            .enumerate()
+            .for_each(|(y, tmp_row)| {
+                horiz_row(&src[y * w..(y + 1) * w], tmp_row, w, radius);
+            });
+        // Row-band parallel vertical pass: each band owns disjoint rows of `dst` and sweeps
+        // 64-column strips sequentially row-by-row (zero transposes, hot L1 cache, NEON SIMD).
+        let band_rows = (h / (rayon::current_num_threads() * 2).max(1)).clamp(64, 256);
+        dst[..n]
+            .par_chunks_mut(band_rows * w)
+            .enumerate()
+            .for_each(|(bi, dst_band)| {
+                let y_start = bi * band_rows;
+                let band_h = dst_band.len() / w;
+                vert_band(&tmp[..n], dst_band, y_start, band_h, w, h, radius);
+            });
     } else {
         for y in 0..h {
             horiz_row(&src[y * w..(y + 1) * w], &mut tmp[y * w..(y + 1) * w], w, radius);
         }
-        for x in 0..w {
-            let mut sum = 0.0f64;
-            let mut count = 0usize;
-            for y in 0..=radius.min(h - 1) {
-                sum += tmp[y * w + x] as f64;
-                count += 1;
-            }
-            for y in 0..h {
-                dst[y * w + x] = (sum / count.max(1) as f64) as f32;
-                let next_add = y + radius + 1;
-                if next_add < h {
-                    sum += tmp[next_add * w + x] as f64;
-                    count += 1;
-                }
-                if y >= radius {
-                    sum -= tmp[(y - radius) * w + x] as f64;
-                    count -= 1;
-                }
-            }
-        }
+        vert_band(&tmp[..n], &mut dst[..n], 0, h, w, h, radius);
     }
+}
 
+/// O(N) separable sliding-window box filter over a 2D `f32` plane (parallelized with Rayon on large planes).
+pub fn box_filter_f32(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+    if radius == 0 || w == 0 || h == 0 || src.len() < w * h {
+        return src.to_vec();
+    }
+    let n = w * h;
+    let mut tmp = vec![0.0f32; n];
+    let mut dst = vec![0.0f32; n];
+    box_filter_f32_into(src, &mut tmp, &mut dst, w, h, radius);
     dst
 }
 
@@ -206,27 +247,33 @@ pub fn guided_filter_mask(
             }
         });
 
-    let mean_i = box_filter_f32(&i_crop, cw, ch, radius);
-    let mean_p = box_filter_f32(&p, cw, ch, radius);
+    // Reuse a single scratch buffer across all 6 box filters and reuse intermediate planes
+    // so peak memory drops from 24+ full-frame allocations to 6.
+    let mut scratch = vec![0.0f32; cn];
+    let mut mean_i = vec![0.0f32; cn];
+    let mut mean_p = vec![0.0f32; cn];
+    box_filter_f32_into(&i_crop, &mut scratch, &mut mean_i, cw, ch, radius);
+    box_filter_f32_into(&p, &mut scratch, &mut mean_p, cw, ch, radius);
 
+    // Compute ii and ip in-place using p (no longer needed after mean_p) and one extra buffer.
     let mut ii = vec![0.0f32; cn];
-    let mut ip = vec![0.0f32; cn];
     ii.par_iter_mut()
-        .zip(ip.par_iter_mut())
+        .zip(p.par_iter_mut())
         .enumerate()
         .for_each(|(idx, (ii_v, ip_v))| {
             let iv = i_crop[idx];
             *ii_v = iv * iv;
-            *ip_v = iv * p[idx];
+            *ip_v = iv * *ip_v;
         });
-    let corr_i = box_filter_f32(&ii, cw, ch, radius);
-    let corr_ip = box_filter_f32(&ip, cw, ch, radius);
+    let mut corr_i = vec![0.0f32; cn];
+    let mut corr_ip = vec![0.0f32; cn];
+    box_filter_f32_into(&ii, &mut scratch, &mut corr_i, cw, ch, radius);
+    box_filter_f32_into(&p, &mut scratch, &mut corr_ip, cw, ch, radius);
 
     let eps_safe = eps.max(1e-6);
-    let mut a = vec![0.0f32; cn];
-    let mut b = vec![0.0f32; cn];
-    a.par_iter_mut()
-        .zip(b.par_iter_mut())
+    // Reuse `ii` as `a` and `p` as `b` to avoid two more full-frame allocations.
+    ii.par_iter_mut()
+        .zip(p.par_iter_mut())
         .enumerate()
         .for_each(|(idx, (a_v, b_v))| {
             let mi = mean_i[idx];
@@ -238,8 +285,9 @@ pub fn guided_filter_mask(
             *b_v = mp - av * mi;
         });
 
-    let mean_a = box_filter_f32(&a, cw, ch, radius);
-    let mean_b = box_filter_f32(&b, cw, ch, radius);
+    // Reuse `mean_i` as `mean_a` and `mean_p` as `mean_b`.
+    box_filter_f32_into(&ii, &mut scratch, &mut mean_i, cw, ch, radius);
+    box_filter_f32_into(&p, &mut scratch, &mut mean_p, cw, ch, radius);
 
     let mut out = mask_u8[..n].to_vec();
     out[y0 * w..y1 * w]
@@ -249,7 +297,7 @@ pub fn guided_filter_mask(
             let crow = cy * cw;
             for cx in 0..cw {
                 let idx = crow + cx;
-                let q = (mean_a[idx] * i_crop[idx] + mean_b[idx]).clamp(0.0, 1.0);
+                let q = (mean_i[idx] * i_crop[idx] + mean_p[idx]).clamp(0.0, 1.0);
                 dst_row[x0 + cx] = (q * 255.0).round() as u8;
             }
         });
@@ -335,18 +383,31 @@ pub fn morph_and_feather_mask(
                 },
             );
 
-        // Transpose tmp (w×h) -> tmp_t (h×w) for cache-contiguous parallel O(N) vertical pass
+        // 32x32 L1-cache-blocked parallel transpose tmp (w×h) -> tmp_t (h×w)
+        const TILE: usize = 32;
         let mut tmp_t = vec![0u8; n];
-        tmp_t.par_chunks_mut(h)
+        tmp_t
+            .par_chunks_mut(TILE * h)
             .enumerate()
-            .for_each(|(x, col)| {
-                for y in 0..h {
-                    col[y] = tmp[y * w + x];
+            .for_each(|(bx, chunk)| {
+                let x0 = bx * TILE;
+                let cols = chunk.len() / h;
+                let mut y0 = 0usize;
+                while y0 < h {
+                    let y1 = (y0 + TILE).min(h);
+                    for y in y0..y1 {
+                        let src_row = &tmp[y * w + x0..y * w + x0 + cols];
+                        for dx in 0..cols {
+                            chunk[dx * h + y] = src_row[dx];
+                        }
+                    }
+                    y0 = y1;
                 }
             });
 
         let mut out_t = vec![0u8; n];
-        out_t.par_chunks_mut(h)
+        out_t
+            .par_chunks_mut(h)
             .enumerate()
             .for_each_init(
                 || std::collections::VecDeque::with_capacity(2 * r + 2),
@@ -356,23 +417,35 @@ pub fn morph_and_feather_mask(
                 },
             );
 
-        // Transpose back (h×w -> w×h) in parallel
-        cur.par_chunks_mut(w)
+        // 32x32 L1-cache-blocked parallel transpose back out_t (h×w) -> cur (w×h)
+        cur.par_chunks_mut(TILE * w)
             .enumerate()
-            .for_each(|(y, dst_row)| {
-                for x in 0..w {
-                    dst_row[x] = out_t[x * h + y];
+            .for_each(|(by, chunk)| {
+                let y0 = by * TILE;
+                let rows = chunk.len() / w;
+                let mut x0 = 0usize;
+                while x0 < w {
+                    let x1 = (x0 + TILE).min(w);
+                    for x in x0..x1 {
+                        let src_col = &out_t[x * h + y0..x * h + y0 + rows];
+                        for dy in 0..rows {
+                            chunk[dy * w + x] = src_col[dy];
+                        }
+                    }
+                    x0 = x1;
                 }
             });
     }
 
     let fr = feather_px.round().max(0.0).min(48.0) as usize;
     if fr > 0 {
-        let f: Vec<f32> = cur.par_iter().map(|&v| v as f32 * (1.0 / 255.0)).collect();
-        let b1 = box_filter_f32(&f, w, h, fr);
-        let b2 = box_filter_f32(&b1, w, h, fr);
+        let mut f: Vec<f32> = cur.par_iter().map(|&v| v as f32 * (1.0 / 255.0)).collect();
+        let mut tmp = vec![0.0f32; n];
+        let mut b1 = vec![0.0f32; n];
+        box_filter_f32_into(&f, &mut tmp, &mut b1, w, h, fr);
+        box_filter_f32_into(&b1, &mut tmp, &mut f, w, h, fr);
         cur.par_iter_mut()
-            .zip(b2.par_iter())
+            .zip(f.par_iter())
             .for_each(|(dst, &v)| {
                 *dst = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
             });
@@ -429,35 +502,50 @@ pub(crate) fn resize_rgba_bilinear_nchw(
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || rgba.len() < src_w.saturating_mul(src_h).saturating_mul(4) {
         return out;
     }
-    for y in 0..dst_h {
-        let fy = (y as f32 + 0.5) * (src_h as f32 / dst_h as f32) - 0.5;
-        let y0 = fy.floor().clamp(0.0, (src_h - 1) as f32) as usize;
-        let y1 = (y0 + 1).min(src_h - 1);
-        let wy = (fy - y0 as f32).clamp(0.0, 1.0);
-        for x in 0..dst_w {
-            let fx = (x as f32 + 0.5) * (src_w as f32 / dst_w as f32) - 0.5;
-            let x0 = fx.floor().clamp(0.0, (src_w - 1) as f32) as usize;
-            let x1 = (x0 + 1).min(src_w - 1);
-            let wx = (fx - x0 as f32).clamp(0.0, 1.0);
+    use rayon::prelude::*;
+    let (ch_r, rest) = out.split_at_mut(plane);
+    let (ch_g, ch_b) = rest.split_at_mut(plane);
+    let inv_std = [1.0 / std[0], 1.0 / std[1], 1.0 / std[2]];
+    let sy_scale = src_h as f32 / dst_h as f32;
+    let sx_scale = src_w as f32 / dst_w as f32;
+    let max_sy = (src_h - 1) as f32;
+    let max_sx = (src_w - 1) as f32;
+    ch_r.par_chunks_mut(dst_w)
+        .zip(ch_g.par_chunks_mut(dst_w))
+        .zip(ch_b.par_chunks_mut(dst_w))
+        .enumerate()
+        .for_each(|(y, ((r_row, g_row), b_row))| {
+            let fy = (y as f32 + 0.5) * sy_scale - 0.5;
+            let y0 = fy.floor().clamp(0.0, max_sy) as usize;
+            let y1 = (y0 + 1).min(src_h - 1);
+            let wy = (fy - y0 as f32).clamp(0.0, 1.0);
+            let row0 = y0 * src_w;
+            let row1 = y1 * src_w;
+            for x in 0..dst_w {
+                let fx = (x as f32 + 0.5) * sx_scale - 0.5;
+                let x0 = fx.floor().clamp(0.0, max_sx) as usize;
+                let x1 = (x0 + 1).min(src_w - 1);
+                let wx = (fx - x0 as f32).clamp(0.0, 1.0);
 
-            let i00 = (y0 * src_w + x0) * 4;
-            let i10 = (y0 * src_w + x1) * 4;
-            let i01 = (y1 * src_w + x0) * 4;
-            let i11 = (y1 * src_w + x1) * 4;
+                let i00 = (row0 + x0) * 4;
+                let i10 = (row0 + x1) * 4;
+                let i01 = (row1 + x0) * 4;
+                let i11 = (row1 + x1) * 4;
 
-            let dst_idx = y * dst_w + x;
-            for c in 0..3 {
-                let v00 = rgba[i00 + c] as f32 / 255.0;
-                let v10 = rgba[i10 + c] as f32 / 255.0;
-                let v01 = rgba[i01 + c] as f32 / 255.0;
-                let v11 = rgba[i11 + c] as f32 / 255.0;
-                let top = v00 + (v10 - v00) * wx;
-                let bot = v01 + (v11 - v01) * wx;
-                let val = top + (bot - top) * wy;
-                out[c * plane + dst_idx] = (val - mean[c]) / std[c];
+                let interp = |c: usize| -> f32 {
+                    let v00 = rgba[i00 + c] as f32 * (1.0 / 255.0);
+                    let v10 = rgba[i10 + c] as f32 * (1.0 / 255.0);
+                    let v01 = rgba[i01 + c] as f32 * (1.0 / 255.0);
+                    let v11 = rgba[i11 + c] as f32 * (1.0 / 255.0);
+                    let top = v00 + (v10 - v00) * wx;
+                    let bot = v01 + (v11 - v01) * wx;
+                    (top + (bot - top) * wy - mean[c]) * inv_std[c]
+                };
+                r_row[x] = interp(0);
+                g_row[x] = interp(1);
+                b_row[x] = interp(2);
             }
-        }
-    }
+        });
     out
 }
 
@@ -626,8 +714,8 @@ struct CachedSamState {
     scaled_w: usize,
     scaled_h: usize,
     embedding_shape: Vec<usize>,
-    embedding_data: Vec<f32>,
-    guide_luma: Vec<f32>,
+    embedding_data: Arc<Vec<f32>>,
+    guide_luma: Arc<Vec<f32>>,
 }
 
 fn sam_cache() -> &'static Mutex<Option<CachedSamState>> {
@@ -741,7 +829,7 @@ pub fn sam_encode_image(
         }
     };
 
-    let guide_luma = rgba_to_resized_luma(&rgba, w, h, w, h);
+    let guide_luma = Arc::new(rgba_to_resized_luma(&rgba, w, h, w, h));
     let mut guard = sam_cache()
         .lock()
         .map_err(|_| err(Kind::Other, "SAM cache lock poisoned"))?;
@@ -751,7 +839,7 @@ pub fn sam_encode_image(
         scaled_w,
         scaled_h,
         embedding_shape: emb_shape.into_iter().map(|d| d.max(1) as usize).collect(),
-        embedding_data: emb_data,
+        embedding_data: Arc::new(emb_data),
         guide_luma,
     });
     Ok(())
@@ -780,8 +868,8 @@ pub fn sam_predict_mask(
             state.scaled_w,
             state.scaled_h,
             state.embedding_shape.clone(),
-            state.embedding_data.clone(),
-            state.guide_luma.clone(),
+            Arc::clone(&state.embedding_data),
+            Arc::clone(&state.guide_luma),
         )
     };
 

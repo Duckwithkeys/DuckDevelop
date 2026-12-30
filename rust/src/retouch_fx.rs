@@ -56,8 +56,8 @@ pub fn apply_skin_retouch_strokes(
     let n = w * h;
     let min_dim = w.min(h) as f32;
 
-    // 1. Rasterize combined soft brush weight mask + bounding box of painted pixels
-    let mut mask = vec![0.0f32; n];
+    // 1. Precompute tight stroke bounding box before allocating any mask buffer
+    //    (avoids allocating a 96-240 MB full-frame f32 mask for small local portrait strokes).
     let mut tex_preserve_sum = 0.0f32;
     let mut active_strokes = 0usize;
     let mut bbox_min_x = w;
@@ -74,6 +74,46 @@ pub fn apply_skin_retouch_strokes(
         let tex_p = if stroke.texture_preserve.is_finite() { stroke.texture_preserve } else { 0.5 };
         active_strokes += 1;
         tex_preserve_sum += tex_p.clamp(0.0, 1.0);
+        let rad = (rad_frac.clamp(0.004, 0.25) * min_dim).max(2.0);
+        for p in 0..n_pts {
+            let px_n = stroke.points_xy[p * 2];
+            let py_n = stroke.points_xy[p * 2 + 1];
+            if !px_n.is_finite() || !py_n.is_finite() {
+                continue;
+            }
+            let cx = px_n * w as f32;
+            let cy = py_n * h as f32;
+            let min_x = (cx - rad).floor().max(0.0).min((w - 1) as f32) as usize;
+            let max_x = (cx + rad).ceil().max(0.0).min((w - 1) as f32) as usize;
+            let min_y = (cy - rad).floor().max(0.0).min((h - 1) as f32) as usize;
+            let max_y = (cy + rad).ceil().max(0.0).min((h - 1) as f32) as usize;
+            if min_x <= max_x && min_y <= max_y {
+                bbox_min_x = bbox_min_x.min(min_x);
+                bbox_min_y = bbox_min_y.min(min_y);
+                bbox_max_x = bbox_max_x.max(max_x);
+                bbox_max_y = bbox_max_y.max(max_y);
+            }
+        }
+    }
+
+    if active_strokes == 0 || bbox_min_x > bbox_max_x || bbox_min_y > bbox_max_y {
+        return Ok(ProcessedRgbaImage {
+            width,
+            height,
+            rgba,
+        });
+    }
+
+    let active_w = bbox_max_x - bbox_min_x + 1;
+    let active_h = bbox_max_y - bbox_min_y + 1;
+    let mut mask = vec![0.0f32; active_w * active_h];
+
+    for stroke in &strokes {
+        let n_pts = stroke.points_xy.len() / 2;
+        if n_pts == 0 || !stroke.strength.is_finite() || stroke.strength <= 0.001 {
+            continue;
+        }
+        let rad_frac = if stroke.radius.is_finite() { stroke.radius } else { 0.03 };
         let rad = (rad_frac.clamp(0.004, 0.25) * min_dim).max(2.0);
         let rad_sq = rad * rad;
         let strength = stroke.strength.clamp(0.0, 1.0);
@@ -93,14 +133,9 @@ pub fn apply_skin_retouch_strokes(
             if min_x > max_x || min_y > max_y {
                 continue;
             }
-            bbox_min_x = bbox_min_x.min(min_x);
-            bbox_min_y = bbox_min_y.min(min_y);
-            bbox_max_x = bbox_max_x.max(max_x);
-            bbox_max_y = bbox_max_y.max(max_y);
-
             for y in min_y..=max_y {
                 let dy = y as f32 - cy;
-                let row = y * w;
+                let m_row = (y - bbox_min_y) * active_w;
                 for x in min_x..=max_x {
                     let dx = x as f32 - cx;
                     let d2 = dx * dx + dy * dy;
@@ -109,20 +144,13 @@ pub fn apply_skin_retouch_strokes(
                     }
                     let t = 1.0 - (d2 / rad_sq).sqrt();
                     let w_dab = t * t * (3.0 - 2.0 * t) * strength;
-                    if w_dab > mask[row + x] {
-                        mask[row + x] = w_dab;
+                    let slot = &mut mask[m_row + (x - bbox_min_x)];
+                    if w_dab > *slot {
+                        *slot = w_dab;
                     }
                 }
             }
         }
-    }
-
-    if active_strokes == 0 || bbox_min_x > bbox_max_x || bbox_min_y > bbox_max_y {
-        return Ok(ProcessedRgbaImage {
-            width,
-            height,
-            rgba,
-        });
     }
 
     let tex_preserve = (tex_preserve_sum / active_strokes as f32).clamp(0.0, 1.0);
@@ -137,9 +165,6 @@ pub fn apply_skin_retouch_strokes(
     let ry1 = (bbox_max_y + pad).min(h - 1);
     let rw = rx1 - rx0 + 1;
     let rh = ry1 - ry0 + 1;
-
-    let active_w = bbox_max_x - bbox_min_x + 1;
-    let active_h = bbox_max_y - bbox_min_y + 1;
 
     use rayon::prelude::*;
     let channel_patches: Vec<Vec<u8>> = (0..3usize)
@@ -165,7 +190,7 @@ pub fn apply_skin_retouch_strokes(
                 let patch_row = (sy - bbox_min_y) * active_w;
                 for sx in bbox_min_x..=bbox_max_x {
                     let px = sx - bbox_min_x;
-                    let m = mask[full_row + sx];
+                    let m = mask[patch_row + px];
                     if m <= 0.001 {
                         patch[patch_row + px] = rgba[(full_row + sx) * 4 + c];
                         continue;
@@ -186,7 +211,9 @@ pub fn apply_skin_retouch_strokes(
         })
         .collect();
 
-    let mut out = rgba[..n * 4].to_vec();
+    // Mutate owned `rgba` in-place instead of cloning the full image buffer (~96-240 MB saved).
+    let mut out = rgba;
+    out.truncate(n * 4);
     for sy in bbox_min_y..=bbox_max_y {
         let full_row = sy * w;
         let patch_row = (sy - bbox_min_y) * active_w;

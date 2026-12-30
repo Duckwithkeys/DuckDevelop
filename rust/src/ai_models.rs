@@ -15,7 +15,7 @@ use rawmakase_model::storage::bitmaps::Bitmap;
 use rawmakase_model::storage::mask_assets;
 use rawmakase_pack::{PinnedFile, is_installed};
 use rawmakase_selection::manifest::{all_files as subject_files, sky_files};
-use rawmakase_selection::{RgbImage, SKY, SUBJECT, Sky, Subject};
+use rawmakase_selection::{RgbImage, SKY, SUBJECT, Session as SubjectSession, Sky, SkySession, Subject};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -98,6 +98,16 @@ struct ActiveDownload {
 fn active_downloads() -> &'static Mutex<HashMap<String, ActiveDownload>> {
     static MAP: OnceLock<Mutex<HashMap<String, ActiveDownload>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_subject_session() -> &'static Mutex<Option<SubjectSession>> {
+    static SLOT: OnceLock<Mutex<Option<SubjectSession>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn cached_sky_session() -> &'static Mutex<Option<SkySession>> {
+    static SLOT: OnceLock<Mutex<Option<SkySession>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
 }
 
 pub fn is_pack_installed(id: &str) -> bool {
@@ -248,11 +258,21 @@ pub fn generate_mask_bitmap(
     if width == 0 || height == 0 || rgba.len() < expected {
         return Err("Invalid frame dimensions for AI mask".into());
     }
-    let mut rgb_bytes = Vec::with_capacity((width as usize) * (height as usize) * 3);
-    for px in rgba[..expected].chunks_exact(4) {
-        rgb_bytes.push(px[0]);
-        rgb_bytes.push(px[1]);
-        rgb_bytes.push(px[2]);
+    let px_count = (width as usize) * (height as usize);
+    let mut rgb_bytes = vec![0u8; px_count * 3];
+    {
+        use rayon::prelude::*;
+        rgb_bytes
+            .par_chunks_mut((width as usize) * 3)
+            .enumerate()
+            .for_each(|(y, dst_row)| {
+                let src_row = &rgba[y * (width as usize) * 4..(y + 1) * (width as usize) * 4];
+                for x in 0..width as usize {
+                    dst_row[x * 3] = src_row[x * 4];
+                    dst_row[x * 3 + 1] = src_row[x * 4 + 1];
+                    dst_row[x * 3 + 2] = src_row[x * 4 + 2];
+                }
+            });
     }
     let rgb = RgbImage {
         width: width as usize,
@@ -267,7 +287,13 @@ pub fn generate_mask_bitmap(
             if !is_pack_installed("subject") {
                 return Err("Subject model is not downloaded yet.".into());
             }
-            let mut session = Subject::load_with(&dir, &opts).map_err(|e| e.to_string())?;
+            let mut guard = cached_subject_session()
+                .lock()
+                .map_err(|_| "Subject session lock poisoned".to_string())?;
+            if guard.is_none() {
+                *guard = Some(Subject::load_with(&dir, &opts).map_err(|e| e.to_string())?);
+            }
+            let session = guard.as_mut().unwrap();
             let analysis = session
                 .analyze(&rgb, Cancel::NEVER)
                 .map_err(|e| e.to_string())?;
@@ -279,7 +305,13 @@ pub fn generate_mask_bitmap(
             if !is_pack_installed("sky") {
                 return Err("Sky model is not downloaded yet.".into());
             }
-            let mut session = Sky::load_on_gpu(&dir, &opts).map_err(|e| e.to_string())?;
+            let mut guard = cached_sky_session()
+                .lock()
+                .map_err(|_| "Sky session lock poisoned".to_string())?;
+            if guard.is_none() {
+                *guard = Some(Sky::load_on_gpu(&dir, &opts).map_err(|e| e.to_string())?);
+            }
+            let session = guard.as_mut().unwrap();
             let cov = session
                 .select(&rgb, Cancel::NEVER)
                 .map_err(|e| e.to_string())?;

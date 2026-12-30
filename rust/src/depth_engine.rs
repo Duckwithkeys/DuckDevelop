@@ -123,14 +123,16 @@ pub fn estimate_depth_map(
         return Err(err(Kind::Other, "Depth model returned empty output"));
     }
 
-    // Robust 1st..99th percentile normalization so outliers don't compress depth range
-    let mut sorted: Vec<f32> = raw_out[..n].iter().copied().filter(|v| v.is_finite()).collect();
-    if sorted.is_empty() {
+    // Robust 1st..99th percentile normalization using O(N) quickselect instead of O(N log N) sort.
+    let mut vals: Vec<f32> = raw_out[..n].iter().copied().filter(|v| v.is_finite()).collect();
+    if vals.is_empty() {
         return Err(err(Kind::Other, "Depth model returned non-finite output"));
     }
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let lo = sorted[(sorted.len() as f32 * 0.01) as usize];
-    let hi = sorted[((sorted.len() - 1) as f32 * 0.99) as usize];
+    let lo_idx = ((vals.len() as f32) * 0.01) as usize;
+    let hi_idx = (((vals.len() - 1) as f32) * 0.99) as usize;
+    let cmp = |a: &f32, b: &f32| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+    let lo = *vals.select_nth_unstable_by(lo_idx, cmp).1;
+    let hi = *vals.select_nth_unstable_by(hi_idx, cmp).1;
     let span = (hi - lo).max(1e-5);
 
     let mut depth_small = vec![0u8; out_w * out_h];
@@ -239,12 +241,15 @@ pub fn apply_depth_effects(
     }
 
     let depth_full = if dw == w && dh == h {
-        depth[..w * h].to_vec()
+        let mut d = depth;
+        d.truncate(w * h);
+        d
     } else {
         resize_mask_bilinear(&depth, dw, dh, w, h)
     };
 
-    let mut work = rgba[..w * h * 4].to_vec();
+    let mut work = rgba;
+    work.truncate(w * h * 4);
 
     // 1. Optical Depth-of-Field Lens Blur (Golden-Angle Vogel Disc Bokeh)
     if params.blur_enabled && params.blur_radius > 0.25 {
@@ -294,18 +299,26 @@ fn run_lens_blur(
         offsets[i] = (r * theta.cos(), r * theta.sin());
     }
 
+    // Precompute 256-entry CoC LUT so the 24-tap inner loop avoids per-sample divisions/clamps.
+    let inv_band_span = 1.0 / (1.0 - band).max(0.05);
+    let mut coc_lut = [0.0f32; 256];
+    for (i, slot) in coc_lut.iter_mut().enumerate() {
+        let d = i as f32 * (1.0 / 255.0);
+        *slot = (((d - focal).abs() - band) * inv_band_span).clamp(0.0, 1.0);
+    }
+
     let mut out = vec![255u8; w * h * 4];
-    let wm1 = (w - 1) as f32;
-    let hm1 = (h - 1) as f32;
+    let wm1 = (w - 1) as i32;
+    let hm1 = (h - 1) as i32;
 
     use rayon::prelude::*;
     out.par_chunks_mut(w * 4).enumerate().for_each(|(y, out_row)| {
         let row = y * w;
+        let yf = y as f32;
         for x in 0..w {
             let idx = row + x;
-            let center_d = depth[idx] as f32 / 255.0;
-            let dist_from_focus = (center_d - focal).abs();
-            let coc = ((dist_from_focus - band) / (1.0 - band).max(0.05)).clamp(0.0, 1.0);
+            let center_d_u8 = depth[idx];
+            let coc = coc_lut[center_d_u8 as usize];
             let ro = x * 4;
             let c4 = idx * 4;
 
@@ -315,29 +328,24 @@ fn run_lens_blur(
             }
 
             let radius = coc * max_rad;
-            let mut r_acc = 0.0f32;
-            let mut g_acc = 0.0f32;
-            let mut b_acc = 0.0f32;
-            let mut w_acc = 0.0f32;
-
-            // Include center pixel with small anchor weight
-            let cr = src[c4] as f32;
-            let cg = src[c4 + 1] as f32;
-            let cb = src[c4 + 2] as f32;
-            r_acc += cr;
-            g_acc += cg;
-            b_acc += cb;
-            w_acc += 1.0;
+            let xf = x as f32;
+            let guard_d_thresh = center_d_u8.saturating_add(20); // ~0.08 * 255
+            let guard_coc_thresh = coc * 0.5;
+            let mut r_acc = src[c4] as f32;
+            let mut g_acc = src[c4 + 1] as f32;
+            let mut b_acc = src[c4 + 2] as f32;
+            let mut w_acc = 1.0f32;
 
             for &(ox, oy) in &offsets {
-                let sx = (x as f32 + ox * radius).clamp(0.0, wm1) as usize;
-                let sy = (y as f32 + oy * radius).clamp(0.0, hm1) as usize;
+                let sx = ((xf + ox * radius) as i32).clamp(0, wm1) as usize;
+                let sy = ((yf + oy * radius) as i32).clamp(0, hm1) as usize;
                 let sidx = sy * w + sx;
-                let sample_d = depth[sidx] as f32 / 255.0;
+                let sample_d_u8 = depth[sidx];
 
                 // Foreground occlusion guard: if sample is much closer & sharper than center, reject bleed
-                let sample_coc = (((sample_d - focal).abs() - band) / (1.0 - band).max(0.05)).clamp(0.0, 1.0);
-                let mut weight = if sample_d > center_d + 0.08 && sample_coc < coc * 0.5 {
+                let mut weight = if sample_d_u8 > guard_d_thresh
+                    && coc_lut[sample_d_u8 as usize] < guard_coc_thresh
+                {
                     0.08
                 } else {
                     1.0
@@ -349,7 +357,7 @@ fn run_lens_blur(
                 let sb = src[s4 + 2] as f32;
 
                 if bokeh_boost > 0.01 {
-                    let luma = (0.2126 * sr + 0.7152 * sg + 0.0722 * sb) / 255.0;
+                    let luma = (0.2126 * sr + 0.7152 * sg + 0.0722 * sb) * (1.0 / 255.0);
                     if luma > 0.72 {
                         weight *= 1.0 + bokeh_boost * 4.5 * (luma - 0.72);
                     }

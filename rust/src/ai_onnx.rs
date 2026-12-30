@@ -203,11 +203,12 @@ fn run_single_tile(
     session: &mut OrtSession,
     nchw_f32: &[f32],
     f16_scratch: &mut Vec<f16>,
+    out_scratch: &mut Vec<f32>,
     input_is_f16: bool,
     in_h: usize,
     in_w: usize,
     scale: usize,
-) -> Result<(Vec<f32>, usize, usize), EditorError> {
+) -> Result<(usize, usize), EditorError> {
     let outputs = if input_is_f16 {
         f16_scratch.clear();
         f16_scratch.extend(nchw_f32.iter().map(|&v| f16::from_f32(v)));
@@ -239,7 +240,9 @@ fn run_single_tile(
         if raw_h <= 0 || raw_w <= 0 {
             return Err(err(Kind::Other, "ONNX model returned non-positive spatial dimensions"));
         }
-        return Ok((slice.to_vec(), raw_h as usize, raw_w as usize));
+        out_scratch.clear();
+        out_scratch.extend_from_slice(slice);
+        return Ok((raw_h as usize, raw_w as usize));
     }
     if let Ok((shape, slice)) = out_val.try_extract_tensor::<f16>() {
         let raw_h = shape.get(2).copied().unwrap_or(expected_h as i64);
@@ -247,8 +250,9 @@ fn run_single_tile(
         if raw_h <= 0 || raw_w <= 0 {
             return Err(err(Kind::Other, "ONNX model returned non-positive spatial dimensions"));
         }
-        let f32_vec: Vec<f32> = slice.iter().map(|v| v.to_f32()).collect();
-        return Ok((f32_vec, raw_h as usize, raw_w as usize));
+        out_scratch.clear();
+        out_scratch.extend(slice.iter().map(|v| v.to_f32()));
+        return Ok((raw_h as usize, raw_w as usize));
     }
 
     Err(err(
@@ -339,6 +343,7 @@ pub fn run_onnx_tiled_rgb_model(
     } else {
         Vec::new()
     };
+    let mut out_nchw: Vec<f32> = Vec::with_capacity(3 * max_plane * sc * sc);
 
     // Strip-buffered f32 accumulation: only allocate one tile-row strip (`tile_h * sc` rows)
     // instead of the entire output image, flushing completed rows directly into `out_rgba`.
@@ -394,10 +399,11 @@ pub fn run_onnx_tiled_rgb_model(
                     }
                 });
 
-            let (out_nchw, out_tile_h, out_tile_w) = run_single_tile(
+            let (out_tile_h, out_tile_w) = run_single_tile(
                 &mut session,
                 &input,
                 &mut f16_scratch,
+                &mut out_nchw,
                 input_is_f16,
                 pad_h,
                 pad_w,
