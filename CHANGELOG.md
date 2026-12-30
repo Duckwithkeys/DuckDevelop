@@ -2,6 +2,13 @@
 
 All notable changes to **DuckDevelop** are documented in this file.
 
+## [0.4.2] — 2026-12-29
+
+- **70× Faster Extended Sliders & Instant Copy/Paste Adjustments** — cached decoded camera-profile recipes in memory with a bit-exact fast-encode path (preserving 100% byte-for-byte `.duckdevelop` RAWmakase parity) and batched Paste Adjustments into a single edit transaction (129 ms → 0.02 ms), eliminating 170 KB profile JSON round-trips on every HSL, Color Grading, Tone Curve, Lens, and Mask slider tick.
+- **120× Faster Radial Mask Overlays & Smoother Mask Refinement** — batched all Radial and Linear Gradient overlay points into a single `ViewMapping` pass (30.6 ms/frame → 0.25 ms/frame), capped smart-mask proxy renders at 2048px with zero-transpose parallel Guided Filter (6.7× faster) and cache-blocked morphology (13× faster), cached Subject/Sky AI sessions, and removed main-thread Metal/disk stalls on every mask slider drag.
+- **26× Faster `.cube` 3D LUT Loading (4,400× Faster on Repeat Switches & Batch Exports)** — replaced `CubeLUTParser` with a zero-allocation UTF-8 byte scanner and stat-validated cache (466 ms → 17.8 ms cold, 0.5 ms warm).
+- **Smoother 60 FPS Canvas, Faster Exports & Lower Memory** — isolated `@Observable` canvas size, Before/After overlay, Histogram HUD, Repair stroke canvas, and Tone Curve histogram from high-frequency updates; reused persistent Metal renderers across Before/After and full-res renders; cached AI Denoise with Apple Neural Engine support; unified the RAW `DecodeCache` across interactive, batch, and DuckSort headless exports; switched Deband to zero-allocation integer math (2.7× faster) and Clone Stamp / Skin Retouch to bounding-box in-place patching; accelerated Depth Effects (2.9×), SIMD4 alpha quantization (3.2×), and single-scan folder indexing (2.7×); and fixed hidden-scope compute, triple resize draws, and bounded filmstrip thumbnail prefetching.
+
 ## [0.4.1] — 2026-12-26
 
 - **Upgraded Tone Curve UX** — added live photo Luminance + RGB histogram backdrop inside `InteractiveToneCurveView`, dark-to-bright Input/Output tonal axis strips, hover & drag tonal zone highlighting with ghost preview dot, live `Zone • In XX% → Out YY% (+/-Z%)` readout, evenly spaced 4-column tonal zone labels (fixing truncation), `Shift`-drag fine precision (`0.25×`), double-click interior point deletion, and replaced the cryptic icon-only preset button with a native labeled Preset pop-up picker (`Linear`, `Medium Contrast`, `Strong S-Curve`, `Matte / Faded Blacks`, `Soft Highlights`, `Lift Shadows`, or `Custom`) while removing the duplicate Reset button from the main Tone Curve panel.

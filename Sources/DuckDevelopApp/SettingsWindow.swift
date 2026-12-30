@@ -585,8 +585,8 @@ private struct SettingsPluginsPane: View {
 
 private struct SettingsAboutPane: View {
     private var versionString: String {
-        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.6"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.4.2"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "44"
         return "v\(short) (Build \(build))"
     }
 
@@ -604,7 +604,7 @@ private struct SettingsAboutPane: View {
                 }
 
                 LabeledContent("Engine Compatibility") {
-                    Text("RAWmakase 0.14.0 (schema 11)")
+                    Text("RAWmakase 0.15.0 (schema 11+)")
                         .font(.callout.monospaced())
                         .foregroundStyle(.secondary)
                 }

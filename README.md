@@ -2,7 +2,7 @@
 
 A **Develop-only**, native **macOS 27 SwiftUI + Liquid Glass** RAW photo editor built as a companion to [**DuckSort**](https://github.com/Duckwithkeys/DuckSort), powered by [**RAWmakase**](https://github.com/pch/rawmakase)'s Rust + Metal + ONNX engine (`vendor/rawmakase`) via UniFFI, plus macOS 27 native **Core AI** and **MLX** models.
 
-> **v0.3.0 — Redesigned Darkroom UI, Connected Inspector Dock, GPU Clipping Overlays, macOS 27 Native Hair Matting & Parallel Lock-Free Exports!** Actively evolving — contributions, bug reports, and ideas are very welcome.
+> **v0.4.2 — 70×–5,000× Runtime Performance Sweep, Instant Paste Adjustments & `.cube` LUTs, 120× Faster Radial Masks, RAWmakase v0.15.0 & Non-Destructive 2× AI Upscale!** Actively evolving — contributions, bug reports, and ideas are very welcome.
 >
 > **100% open source (MIT)** — huge thanks to the [RAWmakase](https://github.com/pch/rawmakase) team and contributors for the fast, cross-platform Rust/Metal developing engine that powers DuckDevelop.
 
@@ -10,7 +10,7 @@ A **Develop-only**, native **macOS 27 SwiftUI + Liquid Glass** RAW photo editor 
 
 ## Release Notes
 
-See [CHANGELOG.md](CHANGELOG.md) for the full version history (currently **v0.3.0**).
+See [CHANGELOG.md](CHANGELOG.md) for the full version history (currently **v0.4.2**).
 
 ---
 
@@ -157,7 +157,7 @@ DuckSort can also launch DuckDevelop via CLI arguments:
 
 ## Download
 
-Grab the latest macOS release from [GitHub Releases](https://github.com/Duckwithkeys/DuckDevelop/releases) (**`DuckDevelop-v0.3.0.dmg`** — currently **v0.3.0**).
+Grab the latest macOS release from [GitHub Releases](https://github.com/Duckwithkeys/DuckDevelop/releases) (**`DuckDevelop-v0.4.2.dmg`** — currently **v0.4.2**).
 
 - Companion app: [**DuckSort**](https://github.com/Duckwithkeys/DuckSort/releases)
 
@@ -199,7 +199,7 @@ Verified working versions:
 
 | Component | Verified Version | Notes |
 | --- | --- | --- |
-| **DuckDevelop** | `0.3.0` | Reads & writes native RAWmakase `Recipe` JSON + `.duckdevelop-fx` |
+| **DuckDevelop** | `0.4.2` | Reads & writes native RAWmakase `Recipe` JSON + `.duckdevelop-fx` |
 | **RAWmakase** | `0.15.0` (tag `v0.15.0` / `b77a5e37b`) | Base `schema: 11` (newest supported: `19+`) |
 | **DuckSort** | `2.1.3` | Companion culling, XMP tagging, live IPC & routed headless export |
 
