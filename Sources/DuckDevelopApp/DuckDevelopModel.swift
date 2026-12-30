@@ -4042,19 +4042,21 @@ final class DuckDevelopModel {
         struct ThumbJob: Sendable {
             let idx: Int
             let id: UUID
-            let url: URL
+            let primaryURL: URL
+            let fallbackURL: URL?
         }
 
         var jobs: [ThumbJob] = []
         jobs.reserveCapacity(order.count)
         for idx in order {
             if filmstrip[idx].thumbnail != nil { continue }
-            guard let url = filmstrip[idx].source.jpegURL ?? filmstrip[idx].source.rawURL else { continue }
-            if let cached = Self.thumbnailCache.object(forKey: url.path as NSString) {
+            guard let primaryURL = filmstrip[idx].source.jpegURL ?? filmstrip[idx].source.rawURL else { continue }
+            if let cached = Self.thumbnailCache.object(forKey: primaryURL.path as NSString) {
                 filmstrip[idx].thumbnail = cached
                 continue
             }
-            jobs.append(ThumbJob(idx: idx, id: filmstrip[idx].id, url: url))
+            let fallbackURL: URL? = (filmstrip[idx].source.jpegURL != nil) ? filmstrip[idx].source.rawURL : nil
+            jobs.append(ThumbJob(idx: idx, id: filmstrip[idx].id, primaryURL: primaryURL, fallbackURL: fallbackURL))
         }
         guard !jobs.isEmpty else { return }
 
@@ -4103,10 +4105,14 @@ final class DuckDevelopModel {
                     inFlight += 1
                     group.addTask {
                         guard !Task.isCancelled,
-                              let cg = Self.makeFastThumbnailCG(url: job.url, maxPixel: 140) else {
+                              let cg = FilmstripThumbnailLoader.makeThumbnailCG(
+                                  primaryURL: job.primaryURL,
+                                  fallbackURL: job.fallbackURL,
+                                  maxPixel: 140
+                              ) else {
                             return nil
                         }
-                        return (job.idx, job.id, job.url.path, cg)
+                        return (job.idx, job.id, job.primaryURL.path, cg)
                     }
                 }
                 while inFlight > 0 {
@@ -4115,26 +4121,6 @@ final class DuckDevelopModel {
                 await flushBatch()
             }
         }
-    }
-
-    private nonisolated static func makeFastThumbnailCG(url: URL, maxPixel: Int) -> CGImage? {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        // First try embedded JPEG preview ONLY (IfAbsent: false -> ~1–3 ms, zero CPU RAW demosaic),
-        // falling back to full decode only when no embedded preview exists in the file.
-        let embeddedOpts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-        ]
-        if let fast = CGImageSourceCreateThumbnailAtIndex(src, 0, embeddedOpts as CFDictionary) {
-            return fast
-        }
-        let fallbackOpts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-        ]
-        return CGImageSourceCreateThumbnailAtIndex(src, 0, fallbackOpts as CFDictionary)
     }
 
     func switchSourceKind(_ kind: PairedPhotoSource.ActiveKind) {
