@@ -2575,6 +2575,13 @@ final class DuckDevelopModel {
     private var latestFrameHeight: UInt32 = 0
     nonisolated(unsafe) private var downloadPollTimer: Timer?
     nonisolated(unsafe) private var duckSortObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var duckSortExportObserver: NSObjectProtocol?
+    var duckSortExportStatus: DuckSortExportStatus?
+    var isCancellingDuckSortExport: Bool = false
+    @ObservationIgnored private var duckSortExportWatchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var duckSortExportDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var dismissedDuckSortExportJobID: UUID?
+    @ObservationIgnored private var surfacedDuckSortExportJobID: UUID?
     private var autoSaveTask: Task<Void, Never>?
     private var pendingResetSidecarDeletion = false
     var isCurrentPhotoResetToClean = false
@@ -2633,13 +2640,159 @@ final class DuckDevelopModel {
         setupEngine()
         loadInitialCLIArguments()
         registerDuckSortCommandListener()
+        registerDuckSortExportListener()
     }
 
     deinit {
         if let observer = duckSortObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
         }
+        if let observer = duckSortExportObserver {
+            DistributedNotificationCenter.default().removeObserver(observer)
+        }
         downloadPollTimer?.invalidate()
+    }
+
+    private func registerDuckSortExportListener() {
+        refreshDuckSortExportStatus(fromNotification: false)
+        duckSortExportObserver = DistributedNotificationCenter.default().addObserver(
+            forName: DuckSortExportStatusStore.notificationName,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshDuckSortExportStatus(fromNotification: true)
+            }
+        }
+    }
+
+    func refreshDuckSortExportStatus(fromNotification: Bool) {
+        guard let url = DuckSortExportStatusStore.defaultStatusFileURL() else { return }
+        let status = DuckSortExportStatusStore.readValidated(
+            from: url,
+            maxTerminalAge: fromNotification ? 60 : 15
+        )
+        guard let status else {
+            duckSortExportWatchdogTask?.cancel()
+            duckSortExportWatchdogTask = nil
+            isCancellingDuckSortExport = false
+            if duckSortExportStatus != nil {
+                duckSortExportStatus = nil
+            }
+            return
+        }
+
+        if status.jobID == dismissedDuckSortExportJobID && status.state != .running {
+            return
+        }
+
+        duckSortExportStatus = status
+
+        switch status.state {
+        case .running:
+            duckSortExportDismissTask?.cancel()
+            duckSortExportDismissTask = nil
+            if surfacedDuckSortExportJobID != status.jobID {
+                surfacedDuckSortExportJobID = status.jobID
+                isCancellingDuckSortExport = false
+                if fromNotification && pairedSource == nil {
+                    surfaceMainWindowIfAvailable()
+                }
+            }
+            startDuckSortExportWatchdogIfNeeded()
+
+        case .completed, .cancelled, .failed:
+            duckSortExportWatchdogTask?.cancel()
+            duckSortExportWatchdogTask = nil
+            isCancellingDuckSortExport = false
+            scheduleDuckSortExportAutoDismiss(for: status)
+        }
+    }
+
+    private func surfaceMainWindowIfAvailable() {
+        NSApp.unhide(nil)
+        for win in NSApp.windows where win.canBecomeMain {
+            if win.isMiniaturized { win.deminiaturize(nil) }
+            win.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func startDuckSortExportWatchdogIfNeeded() {
+        guard duckSortExportWatchdogTask == nil else { return }
+        duckSortExportWatchdogTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard let self, !Task.isCancelled else { break }
+                self.refreshDuckSortExportStatus(fromNotification: false)
+                if self.duckSortExportStatus?.state != .running {
+                    break
+                }
+            }
+            self?.duckSortExportWatchdogTask = nil
+        }
+    }
+
+    private func scheduleDuckSortExportAutoDismiss(for status: DuckSortExportStatus) {
+        duckSortExportDismissTask?.cancel()
+        let jobID = status.jobID
+        let delaySeconds: UInt64 = {
+            switch status.state {
+            case .completed: return 6
+            case .cancelled: return 5
+            case .failed: return 10
+            case .running: return 0
+            }
+        }()
+        guard delaySeconds > 0 else { return }
+        duckSortExportDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            guard self.duckSortExportStatus?.jobID == jobID,
+                  self.duckSortExportStatus?.state != .running else { return }
+            self.duckSortExportStatus = nil
+            if let url = DuckSortExportStatusStore.defaultStatusFileURL(),
+               let onDisk = DuckSortExportStatusStore.readValidated(from: url, maxTerminalAge: nil, removeIfStale: false),
+               onDisk.jobID == jobID,
+               onDisk.state != .running {
+                DuckSortExportStatusStore.remove(at: url)
+            }
+        }
+    }
+
+    func cancelDuckSortExport() {
+        guard let status = duckSortExportStatus,
+              status.state == .running,
+              status.pid > 0,
+              status.pid != ProcessInfo.processInfo.processIdentifier else {
+            return
+        }
+        isCancellingDuckSortExport = true
+        let rc = kill(status.pid, SIGTERM)
+        if rc != 0 && errno == ESRCH {
+            isCancellingDuckSortExport = false
+            duckSortExportWatchdogTask?.cancel()
+            duckSortExportWatchdogTask = nil
+            duckSortExportStatus = nil
+            if let url = DuckSortExportStatusStore.defaultStatusFileURL() {
+                DuckSortExportStatusStore.remove(at: url)
+            }
+        }
+    }
+
+    func dismissDuckSortExportStatus() {
+        if let status = duckSortExportStatus {
+            dismissedDuckSortExportJobID = status.jobID
+            if status.state != .running,
+               let url = DuckSortExportStatusStore.defaultStatusFileURL(),
+               let onDisk = DuckSortExportStatusStore.readValidated(from: url, maxTerminalAge: nil, removeIfStale: false),
+               onDisk.jobID == status.jobID {
+                DuckSortExportStatusStore.remove(at: url)
+            }
+        }
+        duckSortExportDismissTask?.cancel()
+        duckSortExportDismissTask = nil
+        duckSortExportStatus = nil
     }
 
     private func registerDuckSortCommandListener() {

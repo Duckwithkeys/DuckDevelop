@@ -109,8 +109,13 @@ struct DuckDevelopView: View {
                             }
                         }
 
-                        // Transient Status Toast (isolated child view so banner updates don't re-diff canvas/inspector)
-                        StatusToastHostView(model: model)
+                        // Persistent DuckSort Export Banner (when a photo is open) + Transient Status Toast
+                        VStack(spacing: 8) {
+                            DuckSortExportBannerHostView(model: model)
+                            StatusToastHostView(model: model)
+                        }
+                        .padding(.top, 12)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -976,6 +981,9 @@ struct DuckDevelopView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 420)
+
+            DuckSortExportCardHostView(model: model)
+                .padding(.vertical, 4)
 
             HStack(spacing: 10) {
                 Button {
@@ -2359,31 +2367,27 @@ private struct StatusToastHostView: View {
 
     var body: some View {
         if let msg = model.statusBanner {
-            VStack {
-                HStack(spacing: 8) {
-                    Text(msg)
-                        .font(.callout.weight(.medium))
-                        .lineLimit(2)
-                    Button {
-                        model.statusBanner = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 22, height: 22)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss status message")
+            HStack(spacing: 8) {
+                Text(msg)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(2)
+                Button {
+                    model.statusBanner = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Circle())
                 }
-                .padding(.leading, 14)
-                .padding(.trailing, 6)
-                .padding(.vertical, 4)
-                .duckGlassCapsule()
-                .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
-                .padding(.top, 12)
-                Spacer()
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss status message")
             }
+            .padding(.leading, 14)
+            .padding(.trailing, 6)
+            .padding(.vertical, 4)
+            .duckGlassCapsule()
+            .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
         }
     }
 }
