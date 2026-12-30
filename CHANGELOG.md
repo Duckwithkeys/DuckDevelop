@@ -2,6 +2,11 @@
 
 All notable changes to **DuckDevelop** are documented in this file.
 
+## [0.4.3] — 2026-12-29
+
+- **Live DuckSort Export Progress UI & NDJSON Sync** — whenever DuckSort runs an export via `--export-job`, DuckDevelop automatically opens (or surfaces) and displays a live Liquid Glass progress card on the starting screen (plus a compact persistent banner when a photo is open) with progress bar, photo count/percentage, current filename, live elapsed time & ETA, and a **Cancel** button (`SIGTERM`). Writes atomic status to `~/Library/Application Support/DuckDevelop/active-export.json` with stale-PID cleanup, posts `com.duckdevelop.exportStatusChanged`, and flushes per-photo NDJSON progress events to `stdout` while keeping `stderr` strictly for errors.
+- **Fixed Blank Black Filmstrip Thumbnails on Fujifilm 10-bit `.HIF` + `.RAF` Shoots** — added `FilmstripThumbnailLoader` to detect visually blank/all-zero embedded thumbnails returned by macOS ImageIO for 10-bit `.HIF` files and automatically fall back to the paired RAW's fast embedded JPEG preview (~20 ms) or primary-image decode for standalone `.HIF`/`.HEIC` files.
+
 ## [0.4.2] — 2026-12-29
 
 - **70× Faster Extended Sliders & Instant Copy/Paste Adjustments** — cached decoded camera-profile recipes in memory with a bit-exact fast-encode path (preserving 100% byte-for-byte `.duckdevelop` RAWmakase parity) and batched Paste Adjustments into a single edit transaction (129 ms → 0.02 ms), eliminating 170 KB profile JSON round-trips on every HSL, Color Grading, Tone Curve, Lens, and Mask slider tick.
