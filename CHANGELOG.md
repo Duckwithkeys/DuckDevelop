@@ -2,6 +2,12 @@
 
 All notable changes to **DuckDevelop** are documented in this file.
 
+## [0.4.4] — 2026-12-31
+
+- **8.8× Faster 40+ MP HEIF, JPEG XL & Post-FX Exports (`ExportBackend` Metal GPU)** — routed high-megapixel HEIF, JXL, and `.duckdevelop-fx` renders through RAWmakase's banded Metal GPU export pipeline instead of the ~24.4 MP CPU fallback (3.62 s → 0.41 s on 40 MP RAW; headless DuckSort HEIC 4.21 s / 33.4 s CPU → 2.14 s / 0.37 s user CPU; direct JPEG 1.33 s → 0.68 s; JXL 1.24 s → 0.97 s), preserving exact RAWmakase `.duckdevelop` and direct export parity plus EXIF/XMP metadata without polluting disk `DecodeCache`.
+- **Zero-Copy Rust FFI & Up to 8.7× Faster AI Restoration & Smart Masks** — replaced full-frame `Vec<u8>` buffer copies with borrowed `&[u8]` and in-place `&mut [u8]` slices across 18 export, depth, FX, and mask FFI entry points (275.7 ms → 0.77 ms on 159 MB pass-through, 358× faster). Configured cached CoreML `MLProgram` static shapes for NIND Denoise (8.7× faster warm, 655 ms), SPAN 2× Super-Resolution (2.7× faster, 2.18 s), MediaPipe Portrait (8.2× faster cold, 208 ms), and Depth Anything V2 (1.35× faster warm, 417 ms), while running BiRefNet Lite (3.52 s cold / 2.62 s warm) and SAM Encoder (1.51 s cold / 1.36 s warm) on optimized ORT CPU sessions without CoreML graph fragmentation.
+- **Faster Hair-Preserving Subject Matting & Mask Refinement** — added CoreAI prewarming, Accelerate `vImage` planar RGB extraction, bit-exact GPU `fastPreprocessToNHWC` for MLX BiRefNet (1024² full 1.69 s → 1.14 s, 1.48× faster), O(N) row-band-parallel separable hair foreground decontamination (20.66 ms → 7.26 ms, 2.8× faster), O(1) structural guide-frame cache checks (2.4×–6.5× faster), fixed-point RGBA blending, `UInt64` bitwise mask invert, and parallel mask overlays (64.8 ms → 46.0 ms).
+
 ## [0.4.3] — 2026-12-29
 
 - **Live DuckSort Export Progress UI & NDJSON Sync** — whenever DuckSort runs an export via `--export-job`, DuckDevelop automatically opens (or surfaces) and displays a live Liquid Glass progress card on the starting screen (plus a compact persistent banner when a photo is open) with progress bar, photo count/percentage, current filename, live elapsed time & ETA, and a **Cancel** button (`SIGTERM`). Writes atomic status to `~/Library/Application Support/DuckDevelop/active-export.json` with stale-PID cleanup, posts `com.duckdevelop.exportStatusChanged`, and flushes per-photo NDJSON progress events to `stdout` while keeping `stderr` strictly for errors.
