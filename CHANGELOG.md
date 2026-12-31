@@ -2,6 +2,10 @@
 
 All notable changes to **DuckDevelop** are documented in this file.
 
+## [0.4.5] — 2026-12-31
+
+- **Built-in GitHub Releases Auto-Updater (matching DuckSort)** — added a native zero-dependency updater (`AppUpdateCore` + `AppUpdateService`) with a new **Settings → Updates** tab and **DuckDevelop → Check for Updates…** menu bar item (automatically switching to **Update Available (`vX.Y.Z`)…** when a newer release is found). Checks GitHub Releases once on launch when enabled (skipped during unit tests and headless `--export-job` runs), displays release notes and DMG size, verifies GitHub's SHA-256 DMG digest before mounting, validates code signatures off the main actor, and installs updates in place with automatic rollback and relaunch (falling back to atomic `~/Downloads` save + Finder open when not running from a writable `.app`).
+
 ## [0.4.4] — 2026-12-31
 
 - **8.8× Faster 40+ MP HEIF, JPEG XL & Post-FX Exports (`ExportBackend` Metal GPU)** — routed high-megapixel HEIF, JXL, and `.duckdevelop-fx` renders through RAWmakase's banded Metal GPU export pipeline instead of the ~24.4 MP CPU fallback (3.62 s → 0.41 s on 40 MP RAW; headless DuckSort HEIC 4.21 s / 33.4 s CPU → 2.14 s / 0.37 s user CPU; direct JPEG 1.33 s → 0.68 s; JXL 1.24 s → 0.97 s), preserving exact RAWmakase `.duckdevelop` and direct export parity plus EXIF/XMP metadata without polluting disk `DecodeCache`.
