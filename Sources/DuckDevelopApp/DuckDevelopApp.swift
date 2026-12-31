@@ -12,6 +12,7 @@ import SwiftUI
 @main
 struct DuckDevelopApp: App {
     @State private var model: DuckDevelopModel
+    @ObservedObject private var updater = AppUpdateService.shared
 
     init() {
         _ = HeadlessExportRunner.runIfRequested()
@@ -27,10 +28,19 @@ struct DuckDevelopApp: App {
                     NSApp.setActivationPolicy(.regular)
                     Self.applyDockIcon()
                     NSApp.activate(ignoringOtherApps: true)
+                    updater.checkOnLaunchIfEnabled()
                 }
         }
         .windowToolbarStyle(.unified)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button(updater.availableUpdateVersion.map { "Update Available (\($0))…" } ?? "Check for Updates…") {
+                    DuckDevelopSettingsWindowController.shared.show(model: model, initialTab: .updates)
+                    Task {
+                        await AppUpdateService.shared.checkForUpdates(userInitiated: true)
+                    }
+                }
+            }
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") {
                     DuckDevelopSettingsWindowController.shared.show(model: model, initialTab: .general)
