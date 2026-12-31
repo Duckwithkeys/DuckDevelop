@@ -597,10 +597,13 @@ fn extract_f32_tensor(val: &ort::value::DynValue) -> Result<(Vec<i64>, Vec<f32>)
         return Ok((shape.iter().copied().collect(), slice.to_vec()));
     }
     if let Ok((shape, slice)) = val.try_extract_tensor::<f16>() {
-        return Ok((
-            shape.iter().copied().collect(),
-            slice.iter().map(|v| v.to_f32()).collect(),
-        ));
+        let out = if slice.len() >= 65_536 {
+            use rayon::prelude::*;
+            slice.par_iter().map(|v| v.to_f32()).collect()
+        } else {
+            slice.iter().map(|v| v.to_f32()).collect()
+        };
+        return Ok((shape.iter().copied().collect(), out));
     }
     Err(err(Kind::Unsupported, "Unsupported ONNX output tensor dtype"))
 }
@@ -643,7 +646,7 @@ pub(crate) fn run_single_image_session(
 #[uniffi::export]
 pub fn run_birefnet_mask(
     model_path: String,
-    rgba: Vec<u8>,
+    rgba: &[u8],
     width: u32,
     height: u32,
     invert: bool,
@@ -671,7 +674,9 @@ pub fn run_birefnet_mask(
     );
 
     let (shape, raw_out) = {
-        let session_arc = get_or_load_session(Path::new(&model_path), false)?;
+        // BiRefNet Lite fragments into 100+ CoreML MLProgram subgraphs on Apple Silicon;
+        // ORT CPU (arena=false, no memory pattern) is faster both to load and execute.
+        let session_arc = get_or_load_session(Path::new(&model_path), true)?;
         let mut session = session_arc
             .lock()
             .map_err(|_| err(Kind::Other, "BiRefNet session lock poisoned"))?;
@@ -685,12 +690,25 @@ pub fn run_birefnet_mask(
     }
     let out_h = raw_out_h as usize;
     let out_w = raw_out_w as usize;
+    let count = (out_w * out_h).min(raw_out.len());
     let mut mask_small = vec![0u8; out_w * out_h];
-    for i in 0..(out_w * out_h).min(raw_out.len()) {
-        let logit = raw_out[i];
-        let prob = 1.0 / (1.0 + (-logit).exp());
-        let v = if invert { 1.0 - prob } else { prob };
-        mask_small[i] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if count >= 16_384 {
+        use rayon::prelude::*;
+        mask_small[..count]
+            .par_iter_mut()
+            .zip(raw_out[..count].par_iter())
+            .for_each(|(dst, &logit)| {
+                let prob = 1.0 / (1.0 + (-logit).exp());
+                let v = if invert { 1.0 - prob } else { prob };
+                *dst = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            });
+    } else {
+        for i in 0..count {
+            let logit = raw_out[i];
+            let prob = 1.0 / (1.0 + (-logit).exp());
+            let v = if invert { 1.0 - prob } else { prob };
+            mask_small[i] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
     }
 
     let mut mask = resize_mask_bilinear(&mask_small, out_w, out_h, w, h);
@@ -733,7 +751,7 @@ pub fn sam_clear_cache() {
 #[uniffi::export]
 pub fn sam_encode_image(
     encoder_path: String,
-    rgba: Vec<u8>,
+    rgba: &[u8],
     width: u32,
     height: u32,
 ) -> Result<(), EditorError> {
@@ -762,37 +780,51 @@ pub fn sam_encode_image(
 
         if input_dtype == TensorElementType::Uint8 {
             // Quantized SAM ViT-B encoder expects uint8 NCHW [1, 3, 1024, 1024] in [0..255]
+            use rayon::prelude::*;
             let mut nchw_u8 = vec![0u8; 3 * in_size * in_size];
             let plane = in_size * in_size;
+            let (ch_r, rest) = nchw_u8.split_at_mut(plane);
+            let (ch_g, ch_b) = rest.split_at_mut(plane);
             let sx = w as f32 / scaled_w as f32;
             let sy = h as f32 / scaled_h as f32;
-            for dy in 0..scaled_h {
-                let fy = ((dy as f32 + 0.5) * sy - 0.5).clamp(0.0, (h - 1) as f32);
-                let y0 = fy.floor() as usize;
-                let y1 = (y0 + 1).min(h - 1);
-                let wy = fy - y0 as f32;
-                for dx in 0..scaled_w {
-                    let fx = ((dx as f32 + 0.5) * sx - 0.5).clamp(0.0, (w - 1) as f32);
-                    let x0 = fx.floor() as usize;
-                    let x1 = (x0 + 1).min(w - 1);
-                    let wx = fx - x0 as f32;
+            let max_y = (h - 1) as f32;
+            let max_x = (w - 1) as f32;
+            ch_r[..scaled_h * in_size]
+                .par_chunks_mut(in_size)
+                .zip(ch_g[..scaled_h * in_size].par_chunks_mut(in_size))
+                .zip(ch_b[..scaled_h * in_size].par_chunks_mut(in_size))
+                .enumerate()
+                .for_each(|(dy, ((r_row, g_row), b_row))| {
+                    let fy = ((dy as f32 + 0.5) * sy - 0.5).clamp(0.0, max_y);
+                    let y0 = fy.floor() as usize;
+                    let y1 = (y0 + 1).min(h - 1);
+                    let wy = fy - y0 as f32;
+                    let inv_wy = 1.0 - wy;
+                    let row0 = y0 * w;
+                    let row1 = y1 * w;
+                    for dx in 0..scaled_w {
+                        let fx = ((dx as f32 + 0.5) * sx - 0.5).clamp(0.0, max_x);
+                        let x0 = fx.floor() as usize;
+                        let x1 = (x0 + 1).min(w - 1);
+                        let wx = fx - x0 as f32;
+                        let inv_wx = 1.0 - wx;
 
-                    let i00 = (y0 * w + x0) * 4;
-                    let i10 = (y0 * w + x1) * 4;
-                    let i01 = (y1 * w + x0) * 4;
-                    let i11 = (y1 * w + x1) * 4;
-                    let dst = dy * in_size + dx;
-                    for c in 0..3 {
-                        let v00 = rgba[i00 + c] as f32;
-                        let v10 = rgba[i10 + c] as f32;
-                        let v01 = rgba[i01 + c] as f32;
-                        let v11 = rgba[i11 + c] as f32;
-                        let v = (v00 * (1.0 - wx) + v10 * wx) * (1.0 - wy)
-                            + (v01 * (1.0 - wx) + v11 * wx) * wy;
-                        nchw_u8[c * plane + dst] = v.round().clamp(0.0, 255.0) as u8;
+                        let i00 = (row0 + x0) * 4;
+                        let i10 = (row0 + x1) * 4;
+                        let i01 = (row1 + x0) * 4;
+                        let i11 = (row1 + x1) * 4;
+
+                        let r = (rgba[i00] as f32 * inv_wx + rgba[i10] as f32 * wx) * inv_wy
+                            + (rgba[i01] as f32 * inv_wx + rgba[i11] as f32 * wx) * wy;
+                        let g = (rgba[i00 + 1] as f32 * inv_wx + rgba[i10 + 1] as f32 * wx) * inv_wy
+                            + (rgba[i01 + 1] as f32 * inv_wx + rgba[i11 + 1] as f32 * wx) * wy;
+                        let b = (rgba[i00 + 2] as f32 * inv_wx + rgba[i10 + 2] as f32 * wx) * inv_wy
+                            + (rgba[i01 + 2] as f32 * inv_wx + rgba[i11 + 2] as f32 * wx) * wy;
+                        r_row[dx] = r.round().clamp(0.0, 255.0) as u8;
+                        g_row[dx] = g.round().clamp(0.0, 255.0) as u8;
+                        b_row[dx] = b.round().clamp(0.0, 255.0) as u8;
                     }
-                }
-            }
+                });
             let tensor = TensorRef::from_array_view(([1usize, 3, in_size, in_size], nchw_u8.as_slice()))
                 .map_err(|e| err(Kind::Other, format!("SAM uint8 tensor error: {e}")))?;
             let outputs = session
@@ -966,9 +998,20 @@ pub fn sam_predict_mask(
     };
 
     let mut raw_mask = vec![0u8; plane];
-    for i in 0..chosen.len() {
-        let prob = 1.0 / (1.0 + (-chosen[i]).exp());
-        raw_mask[i] = (prob.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if chosen.len() >= 16_384 {
+        use rayon::prelude::*;
+        raw_mask[..chosen.len()]
+            .par_iter_mut()
+            .zip(chosen.par_iter())
+            .for_each(|(dst, &logit)| {
+                let prob = 1.0 / (1.0 + (-logit).exp());
+                *dst = (prob.clamp(0.0, 1.0) * 255.0).round() as u8;
+            });
+    } else {
+        for i in 0..chosen.len() {
+            let prob = 1.0 / (1.0 + (-chosen[i]).exp());
+            raw_mask[i] = (prob.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
     }
 
     let mut mask = resize_mask_bilinear(&raw_mask, out_w, out_h, w, h);
@@ -988,7 +1031,7 @@ pub fn sam_predict_mask(
 #[uniffi::export]
 pub fn run_portrait_parts_mask(
     selfie_model_path: String,
-    rgba: Vec<u8>,
+    rgba: &[u8],
     width: u32,
     height: u32,
     parts: PortraitPartSelection,
@@ -1075,8 +1118,7 @@ pub fn run_portrait_parts_mask(
     let out_w = raw_out_w as usize;
     let plane = out_w * out_h;
     let mut small = vec![0u8; plane];
-
-    for idx in 0..plane {
+    let softmax_px = |idx: usize| -> u8 {
         let mut logits = [0.0f32; 6];
         let mut max_l = f32::NEG_INFINITY;
         for c in 0..6 {
@@ -1088,7 +1130,6 @@ pub fn run_portrait_parts_mask(
             logits[c] = v;
             max_l = max_l.max(v);
         }
-        // Softmax over the 6 classes, then sum probabilities of all selected parts
         let mut denom = 0.0f32;
         let mut exps = [0.0f32; 6];
         for c in 0..6 {
@@ -1102,7 +1143,19 @@ pub fn run_portrait_parts_mask(
                 prob_sum += exps[c] / denom.max(1e-6);
             }
         }
-        small[idx] = (prob_sum.clamp(0.0, 1.0) * 255.0).round() as u8;
+        (prob_sum.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+
+    if plane >= 16_384 {
+        use rayon::prelude::*;
+        small
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(idx, dst)| *dst = softmax_px(idx));
+    } else {
+        for idx in 0..plane {
+            small[idx] = softmax_px(idx);
+        }
     }
 
     let mut mask = resize_mask_bilinear(&small, out_w, out_h, w, h);
@@ -1189,7 +1242,7 @@ mod tests {
                 rgba[i + 3] = 255;
             }
         }
-        sam_encode_image(enc, rgba, w, h).expect("sam_encode_image failed");
+        sam_encode_image(enc, &rgba, w, h).expect("sam_encode_image failed");
         let buf = sam_predict_mask(
             dec,
             vec![SamPromptPoint { x: 0.5, y: 0.5, positive: true }],
@@ -1220,14 +1273,14 @@ mod tests {
                 rgba[i + 3] = 255;
             }
         }
-        let b_buf = run_birefnet_mask(biref, rgba.clone(), w, h, false, true).expect("birefnet failed");
+        let b_buf = run_birefnet_mask(biref, &rgba, w, h, false, true).expect("birefnet failed");
         let b_nz = b_buf.coverage.iter().filter(|&&v| v > 127).count();
         let b_max = b_buf.coverage.iter().copied().max().unwrap_or(0);
         println!("BiRefNet smoke: {}x{}, nonzero(>127)={}, max={}", b_buf.width, b_buf.height, b_nz, b_max);
 
         let p_buf = run_portrait_parts_mask(
             mp,
-            rgba,
+            &rgba,
             w,
             h,
             PortraitPartSelection {

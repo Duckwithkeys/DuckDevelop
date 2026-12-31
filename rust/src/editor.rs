@@ -328,6 +328,15 @@ struct CachedFullRecipe {
     fast_profile: bool,
 }
 
+struct CachedGuideFrame {
+    key: u64,
+    core: Recipe,
+    sel_full: rawmakase_model::model::recipe::Recipe,
+    rgba: Arc<Vec<u8>>,
+    width: u32,
+    height: u32,
+}
+
 #[derive(uniffi::Object)]
 pub struct Editor {
     ctx: Context,
@@ -337,9 +346,12 @@ pub struct Editor {
     ai_denoise: rawmakase_core::AiDenoise,
     ai_upscale: rawmakase_core::AiUpscale,
     render_pool: Arc<RendererPool>,
+    export_backend: Arc<rawmakase_engine::develop::ExportBackend>,
+    lenses: Arc<rawmakase_decode::photo::LensProfiles>,
+    decode_cache: rawmakase_decode::decode_cache::DecodeCache,
     full_recipe_cache: Mutex<Option<CachedFullRecipe>>,
     metadata_cache: Mutex<Option<(u64, Arc<rawmakase_model::camera_data::Metadata>)>>,
-    guide_frame_cache: Mutex<Option<(u64, u64, Arc<Vec<u8>>, u32, u32)>>,
+    guide_frame_cache: Mutex<Option<CachedGuideFrame>>,
 }
 
 #[uniffi::export]
@@ -348,17 +360,19 @@ impl Editor {
     pub fn new(config: Config, sink: Box<dyn FrameSink>) -> Result<Arc<Self>> {
         let local_data = rawmakase_protocol::paths::local_data_dir();
         let ort_candidates = ai_models::load_options().runtime;
+        let data_dirs = [PathBuf::from(&config.data_dir), local_data.clone()];
+        let decoded_limit = 1536 * 1024 * 1024; // 1.5 GiB so 45-61 MP full-res RAW decodes fit without thrashing
         let ctx = Context::builder()
-            .data_dirs([PathBuf::from(config.data_dir), local_data.clone()])
+            .data_dirs(data_dirs.clone())
             .local_data_dir(local_data)
             .onnx_runtimes(ort_candidates)
             .cache(
-                config.cache_dir,
+                &config.cache_dir,
                 CacheLimits {
-                    decoded: 1536 * 1024 * 1024,    // 1.5 GiB so 45-61 MP full-res RAW decodes fit without thrashing
+                    decoded: decoded_limit,
                     ai_denoise: 1024 * 1024 * 1024, // 1 GiB (down from 10 GiB default)
                 },
-                config.build_id,
+                &config.build_id,
             )
             .gpu(if config.gpu { Gpu::default() } else { Gpu::Off })
             .gpu_exports(config.gpu)
@@ -403,6 +417,17 @@ impl Editor {
         }
         let ai_upscale = ctx.ai_upscale();
         let render_pool = Arc::new(RendererPool::new(ctx.clone(), 4));
+        let export_backend = Arc::new(if config.gpu {
+            rawmakase_engine::develop::ExportBackend::auto()
+        } else {
+            rawmakase_engine::develop::ExportBackend::cpu_only()
+        });
+        let lenses = Arc::new(rawmakase_decode::photo::LensProfiles::in_data_dirs(&data_dirs));
+        let decode_cache = rawmakase_decode::decode_cache::DecodeCache::under(
+            std::path::Path::new(&config.cache_dir),
+            decoded_limit,
+            &config.build_id,
+        );
         Ok(Arc::new(Self {
             ctx,
             editor,
@@ -411,6 +436,9 @@ impl Editor {
             ai_denoise,
             ai_upscale,
             render_pool,
+            export_backend,
+            lenses,
+            decode_cache,
             full_recipe_cache: Mutex::new(None),
             metadata_cache: Mutex::new(None),
             guide_frame_cache: Mutex::new(None),
@@ -729,6 +757,9 @@ impl Editor {
             ai_denoise: self.ai_denoise.clone(),
             ai_upscale: self.ai_upscale.clone(),
             render_pool: Arc::clone(&self.render_pool),
+            export_backend: Arc::clone(&self.export_backend),
+            lenses: Arc::clone(&self.lenses),
+            decode_cache: self.decode_cache.clone(),
         }))
     }
 
@@ -779,7 +810,7 @@ impl Editor {
         key: u64,
         width: u32,
         height: u32,
-        coverage: Vec<u8>,
+        coverage: &[u8],
         max_edge: u32,
     ) -> Result<MaskOverlay> {
         let sw = width as usize;
@@ -1017,11 +1048,11 @@ impl Editor {
     pub fn auto_straighten_frame(
         &self,
         key: u64,
-        rgba: Vec<u8>,
+        rgba: &[u8],
         width: u32,
         height: u32,
     ) -> Result<ExtendedState> {
-        let angle = extended::estimate_straighten_angle(&rgba, width, height);
+        let angle = extended::estimate_straighten_angle(rgba, width, height);
         self.set_straighten(key, angle, false)
     }
 
@@ -1467,13 +1498,13 @@ impl Editor {
         &self,
         key: u64,
         kind: String,
-        rgba: Vec<u8>,
+        rgba: &[u8],
         width: u32,
         height: u32,
     ) -> Result<ExtendedState> {
         let (src_rgba, src_w, src_h) = self
             .render_mask_input_frame(key)
-            .unwrap_or_else(|_| (Arc::new(rgba), width, height));
+            .unwrap_or_else(|_| (Arc::new(rgba.to_vec()), width, height));
         let (bitmap_id, bw, bh) =
             ai_models::generate_mask_bitmap(&kind, &src_rgba, src_w, src_h, [0.0, 0.0, 1.0, 1.0])
                 .map_err(|message| EditorError::Library {
@@ -1517,7 +1548,7 @@ impl Editor {
         op: String,
         width: u32,
         height: u32,
-        coverage: Vec<u8>,
+        coverage: &[u8],
     ) -> Result<ExtendedState> {
         use rawmakase_model::model::masks::{BITMAP_SAMPLING, BitmapMask, MaskComponent, MaskShape};
         use rawmakase_model::storage::bitmaps::Bitmap;
@@ -1575,7 +1606,7 @@ impl Editor {
         name: Option<String>,
         width: u32,
         height: u32,
-        coverage: Vec<u8>,
+        coverage: &[u8],
     ) -> Result<ExtendedState> {
         use rawmakase_model::model::masks::MaskShape;
         use rawmakase_model::storage::bitmaps::Bitmap;
@@ -1668,7 +1699,7 @@ impl Editor {
         expand_px: i32,
         feather_px: f32,
         guided_filter: bool,
-        source_coverage: Option<Vec<u8>>,
+        source_coverage: &[u8],
         source_width: u32,
         source_height: u32,
     ) -> Result<ExtendedState> {
@@ -1697,25 +1728,16 @@ impl Editor {
             None
         };
 
-        let (src_w, src_h, src_data) = if let Some(ref raw) = source_coverage {
-            if source_width > 0
-                && source_height > 0
-                && raw.len() >= (source_width as usize) * (source_height as usize)
-            {
-                (
-                    source_width,
-                    source_height,
-                    raw[..(source_width as usize) * (source_height as usize)].to_vec(),
-                )
-            } else {
-                let existing = mask_assets::resolve_coverage(&bm_id).map_err(|e| {
-                    EditorError::Library {
-                        kind: Kind::Missing,
-                        message: format!("Could not load bitmap mask for refinement: {e}"),
-                    }
-                })?;
-                (existing.width, existing.height, existing.data.clone())
-            }
+        let (src_w, src_h, src_data) = if !source_coverage.is_empty()
+            && source_width > 0
+            && source_height > 0
+            && source_coverage.len() >= (source_width as usize) * (source_height as usize)
+        {
+            (
+                source_width,
+                source_height,
+                source_coverage[..(source_width as usize) * (source_height as usize)].to_vec(),
+            )
         } else {
             let existing = mask_assets::resolve_coverage(&bm_id).map_err(|e| {
                 EditorError::Library {
@@ -2078,13 +2100,13 @@ impl Editor {
         mask_index: u32,
         op: String,
         kind: String,
-        rgba: Vec<u8>,
+        rgba: &[u8],
         width: u32,
         height: u32,
     ) -> Result<ExtendedState> {
         let (src_rgba, src_w, src_h) = self
             .render_mask_input_frame(key)
-            .unwrap_or_else(|_| (Arc::new(rgba), width, height));
+            .unwrap_or_else(|_| (Arc::new(rgba.to_vec()), width, height));
         let (bitmap_id, bw, bh) =
             ai_models::generate_mask_bitmap(&kind, &src_rgba, src_w, src_h, [0.0, 0.0, 1.0, 1.0])
                 .map_err(|message| EditorError::Library {
@@ -2226,14 +2248,14 @@ impl Editor {
     /// Samples an averaged sRGB color `[r, g, b]` in `0..1` around normalized `(nx, ny)`.
     pub fn sample_rgb_from_frame(
         &self,
-        rgba: Vec<u8>,
+        rgba: &[u8],
         width: u32,
         height: u32,
         nx: f32,
         ny: f32,
         radius: u32,
     ) -> Option<Vec<f32>> {
-        sample_rgb_slice(&rgba, width, height, nx, ny, radius).map(|c| c.to_vec())
+        sample_rgb_slice(rgba, width, height, nx, ny, radius).map(|c| c.to_vec())
     }
 
     /// Renders the Before photo (either unedited default or a saved custom JSON snapshot)
@@ -2397,25 +2419,32 @@ impl Editor {
 
     /// Thread-safe direct in-memory `View::Full` render for batch/headless photos that require
     /// post-stage `.duckdevelop-fx` or HEIF encoding — avoids both `Editor::open` preview renders
-    /// and 200+ MB temporary disk TIFF round-trips.
+    /// and 200+ MB temporary disk TIFF round-trips. Uses `ExportBackend`'s banded Metal GPU path
+    /// so >24.4 MP photos (e.g., 40–61 MP RAW) never fall back to CPU, and reads `DecodeCache`
+    /// without writing 320 MB entries back to disk during batch runs.
     pub fn render_photo_direct_rgba8(
         &self,
         path: String,
         recipe_path: Option<String>,
     ) -> Result<crate::ai_onnx::ProcessedRgbaImage> {
-        let (photo, recipe) = self.load_photo_and_recipe(&path, recipe_path.as_deref())?;
-        let image = photo.decode(rawmakase_core::Decode::Full, Cancel::NEVER)?;
-        let frame = self
-            .render_pool
-            .render(&image, &recipe, View::Full, Cancel::NEVER)?;
-        let width = frame.width();
-        let height = frame.height();
-        let rgba = frame.into_rgba8();
-        Ok(crate::ai_onnx::ProcessedRgbaImage {
-            width,
-            height,
-            rgba,
-        })
+        let core_recipe = match recipe_path {
+            Some(ref p) if std::path::Path::new(p).exists() => Some(load_and_prune_recipe(p)?),
+            _ => None,
+        };
+        let recipe = match core_recipe {
+            Some(r) => r,
+            None => {
+                let photo = self.ctx.open(&path, Cancel::NEVER)?;
+                photo.starting_recipe(&self.defaults)?.recipe
+            }
+        };
+        render_full_with_export_backend(
+            std::path::Path::new(&path),
+            &recipe,
+            &self.export_backend,
+            &self.lenses,
+            &self.decode_cache,
+        )
     }
 }
 
@@ -2425,6 +2454,9 @@ pub struct Snapshot {
     ai_denoise: rawmakase_core::AiDenoise,
     ai_upscale: rawmakase_core::AiUpscale,
     render_pool: Arc<RendererPool>,
+    export_backend: Arc<rawmakase_engine::develop::ExportBackend>,
+    lenses: Arc<rawmakase_decode::photo::LensProfiles>,
+    decode_cache: rawmakase_decode::decode_cache::DecodeCache,
 }
 
 #[uniffi::export]
@@ -2488,9 +2520,24 @@ impl Snapshot {
         Ok((!notices.is_empty()).then(|| notices.join("\n")))
     }
 
-    /// Renders `View::Full` directly in memory on Metal from the already-decoded `Snapshot.image()`,
-    /// reusing a persistent `Renderer` so shaders & GPU buffers aren't rebuilt on every call.
+    /// Renders `View::Full` directly in memory on Metal. Images <=20 MP use the already-decoded
+    /// `Snapshot.image()` through the persistent `RendererPool`; larger photos (e.g., 40–61 MP
+    /// RAW) route through `ExportBackend`'s 6 MP banded Metal GPU compute pipeline so they never
+    /// hit `PreviewRenderer`'s 24.4 MP CPU fallback.
     pub fn render_full_rgba8(&self) -> Result<crate::ai_onnx::ProcessedRgbaImage> {
+        if let Ok((out_w, out_h)) = self.snap.image().output_size(self.snap.recipe()) {
+            if (out_w as u64).saturating_mul(out_h as u64) > 20_000_000 {
+                if let Ok(img) = render_full_with_export_backend(
+                    self.snap.photo().path(),
+                    self.snap.recipe(),
+                    &self.export_backend,
+                    &self.lenses,
+                    &self.decode_cache,
+                ) {
+                    return Ok(img);
+                }
+            }
+        }
         let frame = self.render_pool.render(
             self.snap.image(),
             self.snap.recipe(),
@@ -2512,7 +2559,7 @@ impl Snapshot {
 /// encoder (matching `cjxl`'s quality-to-distance curve and atomic sibling temp-file replacement).
 #[uniffi::export]
 pub fn encode_rgba8_jxl(
-    rgba: Vec<u8>,
+    rgba: &[u8],
     width: u32,
     height: u32,
     path: String,
@@ -2598,6 +2645,91 @@ pub fn encode_rgba8_jxl(
         });
     }
     Ok(())
+}
+
+fn rgb8_to_rgba8(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
+    use rayon::prelude::*;
+    let w = width as usize;
+    let h = height as usize;
+    let mut rgba = vec![255u8; w * h * 4];
+    rgba.par_chunks_mut(w * 4)
+        .enumerate()
+        .for_each(|(y, dst_row)| {
+            let src_row = &rgb[y * w * 3..(y + 1) * w * 3];
+            for x in 0..w {
+                let s = x * 3;
+                let d = x * 4;
+                dst_row[d] = src_row[s];
+                dst_row[d + 1] = src_row[s + 1];
+                dst_row[d + 2] = src_row[s + 2];
+                dst_row[d + 3] = 255;
+            }
+        });
+    rgba
+}
+
+fn render_full_with_export_backend(
+    path: &std::path::Path,
+    recipe: &Recipe,
+    export_backend: &rawmakase_engine::develop::ExportBackend,
+    lenses: &rawmakase_decode::photo::LensProfiles,
+    decode_cache: &rawmakase_decode::decode_cache::DecodeCache,
+) -> Result<crate::ai_onnx::ProcessedRgbaImage> {
+    use rawmakase_decode::decode::FullSize;
+    use rawmakase_decode::photo::{Opened, open_by_content};
+    use rawmakase_engine::develop::ExportFormat;
+    use rawmakase_model::camera_data::Demosaic;
+    use rawmakase_model::color::OutputSpace;
+    use rawmakase_model::storage::Identity;
+
+    let identity = Identity::read(path).ok();
+    let opened = open_by_content(path, lenses, Cancel::NEVER).map_err(|e| EditorError::Library {
+        kind: Kind::Other,
+        message: format!("Failed to open photo for export render: {e:#}"),
+    })?;
+    let camera_image = match opened {
+        Opened::Rendered(img) => img,
+        Opened::Raw(raw) => {
+            let full_size =
+                FullSize::of_version(identity.as_ref(), Demosaic::default(), decode_cache.clone());
+            // Read cache if present, never write back during batch/headless export renders.
+            full_size
+                .recovered(raw, false, Cancel::NEVER)
+                .map_err(|e| EditorError::Library {
+                    kind: Kind::Other,
+                    message: format!("Failed to decode RAW for export render: {e:#}"),
+                })?
+        }
+    };
+
+    let mut full = extended::decode_full(recipe)?;
+    let _ = rawmakase_engine::develop::upright::complete(&mut full, &camera_image);
+    let valid = full.checked().map_err(|e| EditorError::Library {
+        kind: Kind::Invalid,
+        message: format!("Invalid develop recipe: {e:#}"),
+    })?;
+    let exported = export_backend
+        .render_export(
+            &camera_image,
+            &valid,
+            None,
+            0,
+            OutputSpace::Srgb,
+            ExportFormat::Rgb8,
+            Cancel::NEVER,
+        )
+        .map_err(|e| EditorError::Library {
+            kind: Kind::Other,
+            message: format!("ExportBackend render failed: {e:#}"),
+        })?;
+    let (width, height) = (exported.width(), exported.height());
+    let rgb = exported.into_rgb8();
+    let rgba = rgb8_to_rgba8(&rgb, width, height);
+    Ok(crate::ai_onnx::ProcessedRgbaImage {
+        width,
+        height,
+        rgba,
+    })
 }
 
 impl Editor {
@@ -2759,25 +2891,30 @@ impl Editor {
     }
 
     fn render_mask_input_frame(&self, key: u64) -> Result<(Arc<Vec<u8>>, u32, u32)> {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
         let snap = self.editor.snapshot(PhotoKey::from_u64(key))?;
-        let full_recipe = self.read_full_recipe(key)?;
-        let sel_full = rawmakase_engine::develop::masks::selection_input_recipe(&full_recipe);
-        let sel_recipe = extended::encode_full(&sel_full)?;
-        let mut hasher = DefaultHasher::new();
-        sel_recipe.to_json().hash(&mut hasher);
-        let recipe_hash = hasher.finish();
+        let core_now = snap.recipe();
 
+        // Fast O(1) structural cache check before decoding/encoding any 170 KB recipe JSON.
         if let Ok(guard) = self.guide_frame_cache.lock() {
-            if let Some((cached_key, cached_hash, ref rgba, w, h)) = *guard {
-                if cached_key == key && cached_hash == recipe_hash {
-                    return Ok((Arc::clone(rgba), w, h));
+            if let Some(ref cached) = *guard {
+                if cached.key == key && cached.core == *core_now {
+                    return Ok((Arc::clone(&cached.rgba), cached.width, cached.height));
                 }
             }
         }
 
+        let full_recipe = self.read_full_recipe(key)?;
+        let sel_full = rawmakase_engine::develop::masks::selection_input_recipe(&full_recipe);
+
+        if let Ok(guard) = self.guide_frame_cache.lock() {
+            if let Some(ref cached) = *guard {
+                if cached.key == key && cached.sel_full == sel_full {
+                    return Ok((Arc::clone(&cached.rgba), cached.width, cached.height));
+                }
+            }
+        }
+
+        let sel_recipe = extended::encode_full(&sel_full)?;
         // 2048px long edge provides 4x faster GPU render + guided filter + FFI than 4096px
         // while still exceeding all downstream AI segmentation model inputs (256-1024px).
         let frame = self
@@ -2786,7 +2923,14 @@ impl Editor {
         let (w, h) = (frame.width(), frame.height());
         let rgba = Arc::new(frame.into_rgba8());
         if let Ok(mut guard) = self.guide_frame_cache.lock() {
-            *guard = Some((key, recipe_hash, Arc::clone(&rgba), w, h));
+            *guard = Some(CachedGuideFrame {
+                key,
+                core: core_now.clone(),
+                sel_full,
+                rgba: Arc::clone(&rgba),
+                width: w,
+                height: h,
+            });
         }
         Ok((rgba, w, h))
     }
@@ -3202,6 +3346,84 @@ mod tests {
         assert!((ext.hsl[0].hue - 0.25).abs() < 1e-5);
         assert!((ext.parametric[2] - 0.3).abs() < 1e-5);
         assert!(ext.monochrome);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_photo_direct_rgba8_matches_full_ctx_render_and_export_dims() {
+        let dir = std::env::temp_dir().join(format!("duckdevelop-direct-parity-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        struct NoopSink;
+        impl FrameSink for NoopSink {
+            fn frame(&self, _f: Frame) {}
+            fn failed(&self, _r: u64, _m: String) {}
+        }
+        let editor = Editor::new(
+            Config {
+                data_dir: dir.to_string_lossy().into(),
+                cache_dir: dir.to_string_lossy().into(),
+                build_id: "test-direct-parity".into(),
+                gpu: false,
+            },
+            Box::new(NoopSink),
+        )
+        .expect("editor");
+
+        let dng = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../vendor/rawmakase/tests/corpus/charts/synthetic-d65.dng");
+        let recipe_path = dir.join("parity.duckdevelop");
+        let mut full = rawmakase_model::model::recipe::Recipe::default();
+        full.exposure = 0.35;
+        let recipe = extended::encode_full(&full).unwrap();
+        recipe.save_to(&recipe_path).unwrap();
+
+        let direct = editor
+            .render_photo_direct_rgba8(
+                dng.to_string_lossy().into(),
+                Some(recipe_path.to_string_lossy().into()),
+            )
+            .expect("render_photo_direct_rgba8");
+
+        let photo = editor.ctx.open(&dng, Cancel::NEVER).expect("open dng");
+        let image = photo
+            .decode(rawmakase_core::Decode::Full, Cancel::NEVER)
+            .expect("decode full");
+        let ref_frame = editor
+            .ctx
+            .render(&image, &recipe, View::Full, Cancel::NEVER)
+            .expect("ctx render full");
+        let ref_w = ref_frame.width();
+        let ref_h = ref_frame.height();
+        let ref_rgba = ref_frame.into_rgba8();
+
+        assert_eq!(direct.width, ref_w);
+        assert_eq!(direct.height, ref_h);
+        assert_eq!(direct.rgba.len(), ref_rgba.len());
+
+        let mut max_diff = 0i32;
+        for (a, b) in direct.rgba.iter().zip(ref_rgba.iter()) {
+            let d = (*a as i32 - *b as i32).abs();
+            if d > max_diff {
+                max_diff = d;
+            }
+        }
+        assert!(
+            max_diff <= 2,
+            "render_photo_direct_rgba8 differed from ctx.render(View::Full) by {max_diff} LSB (max allowed 2)"
+        );
+
+        let tif_path = dir.join("direct-parity.tif");
+        let _ = editor
+            .export_photo_direct(
+                dng.to_string_lossy().into(),
+                Some(recipe_path.to_string_lossy().into()),
+                tif_path.to_string_lossy().into(),
+                95,
+                0,
+            )
+            .expect("export_photo_direct tif");
+        assert!(tif_path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

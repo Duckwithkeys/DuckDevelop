@@ -740,8 +740,9 @@ final class DuckDevelopModel {
                     )
                 }
                 if Task.isCancelled { return }
-                let processed = try applyDepthEffects(
-                    rgba: baseRGBA,
+                var workRGBA = baseRGBA
+                try applyDepthEffects(
+                    rgba: &workRGBA,
                     depth: depthMap.depth,
                     width: baseW,
                     height: baseH,
@@ -750,9 +751,9 @@ final class DuckDevelopModel {
                     params: rustParams
                 )
                 if Task.isCancelled { return }
-                let outW = Int(processed.width)
-                let outH = Int(processed.height)
-                let outRGBA = processed.rgba
+                let outW = Int(baseW)
+                let outH = Int(baseH)
+                let outRGBA = workRGBA
                 let outCG: CGImage? = needsCG
                     ? OnnxImageHelpers.makeCGImage(rgba: outRGBA, width: outW, height: outH)
                     : nil
@@ -1235,11 +1236,12 @@ final class DuckDevelopModel {
 
         retouchFXTask = Task.detached(priority: .userInitiated) {
             do {
-                let res = try applySkinRetouchStrokes(rgba: baseRGBA, width: bw, height: bh, strokes: skin)
+                var workRGBA = baseRGBA
+                try applySkinRetouchStrokes(rgba: &workRGBA, width: bw, height: bh, strokes: skin)
                 if Task.isCancelled { return }
                 let outW = Int(bw)
                 let outH = Int(bh)
-                let outRGBA = res.rgba
+                let outRGBA = workRGBA
                 let outCG: CGImage? = needsCG
                     ? OnnxImageHelpers.makeCGImage(rgba: outRGBA, width: outW, height: outH)
                     : nil
@@ -2162,10 +2164,25 @@ final class DuckDevelopModel {
 
                 self.setAIMaskProgress(0.94, label: "Applying \(label) mask…")
 
-                var coverage = matte.alpha
-                if invert {
-                    coverage = Data(coverage.map { 255 &- $0 })
-                }
+                let coverage: Data = {
+                    var buf = matte.alpha
+                    if invert {
+                        buf.withUnsafeMutableBytes { raw in
+                            guard let base = raw.baseAddress else { return }
+                            let count = raw.count
+                            let u64Count = count / 8
+                            let u64Ptr = base.assumingMemoryBound(to: UInt64.self)
+                            for i in 0..<u64Count {
+                                u64Ptr[i] = ~u64Ptr[i]
+                            }
+                            let u8Ptr = base.assumingMemoryBound(to: UInt8.self)
+                            for i in (u64Count * 8)..<count {
+                                u8Ptr[i] = ~u8Ptr[i]
+                            }
+                        }
+                    }
+                    return buf
+                }()
                 let maskW = UInt32(matte.width)
                 let maskH = UInt32(matte.height)
                 let ext = try await Task.detached(priority: .userInitiated) {
@@ -5691,32 +5708,62 @@ final class DuckDevelopModel {
                     }
                 }
             case .green:
-                for i in 0..<(width * height) {
-                    let rawA = Int(ptr[i])
-                    guard rawA > 0 else { continue }
-                    let a = (rawA * 140) / 255
-                    rgba[i * 4] = UInt8((a * 38) / 255)
-                    rgba[i * 4 + 1] = UInt8((a * 214) / 255)
-                    rgba[i * 4 + 2] = UInt8((a * 96) / 255)
-                    rgba[i * 4 + 3] = UInt8(a)
+                rgba.withUnsafeMutableBufferPointer { dstBuf in
+                    guard let dPtr = dstBuf.baseAddress else { return }
+                    nonisolated(unsafe) let sSafe = ptr
+                    nonisolated(unsafe) let dSafe = dPtr
+                    DispatchQueue.concurrentPerform(iterations: height) { y in
+                        let row = y * width
+                        for x in 0..<width {
+                            let i = row + x
+                            let rawA = Int(sSafe[i])
+                            guard rawA > 0 else { continue }
+                            let a = (rawA * 140) / 255
+                            let o = i * 4
+                            dSafe[o] = UInt8((a * 38) / 255)
+                            dSafe[o + 1] = UInt8((a * 214) / 255)
+                            dSafe[o + 2] = UInt8((a * 96) / 255)
+                            dSafe[o + 3] = UInt8(a)
+                        }
+                    }
                 }
             case .white:
-                for i in 0..<(width * height) {
-                    let rawA = Int(ptr[i])
-                    guard rawA > 0 else { continue }
-                    let a = (rawA * 166) / 255
-                    rgba[i * 4] = UInt8(a)
-                    rgba[i * 4 + 1] = UInt8(a)
-                    rgba[i * 4 + 2] = UInt8(a)
-                    rgba[i * 4 + 3] = UInt8(a)
+                rgba.withUnsafeMutableBufferPointer { dstBuf in
+                    guard let dPtr = dstBuf.baseAddress else { return }
+                    nonisolated(unsafe) let sSafe = ptr
+                    nonisolated(unsafe) let dSafe = dPtr
+                    DispatchQueue.concurrentPerform(iterations: height) { y in
+                        let row = y * width
+                        for x in 0..<width {
+                            let i = row + x
+                            let rawA = Int(sSafe[i])
+                            guard rawA > 0 else { continue }
+                            let a = UInt8((rawA * 166) / 255)
+                            let o = i * 4
+                            dSafe[o] = a
+                            dSafe[o + 1] = a
+                            dSafe[o + 2] = a
+                            dSafe[o + 3] = a
+                        }
+                    }
                 }
             case .bw:
-                for i in 0..<(width * height) {
-                    let v = ptr[i]
-                    rgba[i * 4] = v
-                    rgba[i * 4 + 1] = v
-                    rgba[i * 4 + 2] = v
-                    rgba[i * 4 + 3] = 255
+                rgba.withUnsafeMutableBufferPointer { dstBuf in
+                    guard let dPtr = dstBuf.baseAddress else { return }
+                    nonisolated(unsafe) let sSafe = ptr
+                    nonisolated(unsafe) let dSafe = dPtr
+                    DispatchQueue.concurrentPerform(iterations: height) { y in
+                        let row = y * width
+                        for x in 0..<width {
+                            let i = row + x
+                            let v = sSafe[i]
+                            let o = i * 4
+                            dSafe[o] = v
+                            dSafe[o + 1] = v
+                            dSafe[o + 2] = v
+                            dSafe[o + 3] = 255
+                        }
+                    }
                 }
             }
         }
@@ -6664,15 +6711,12 @@ final class DuckDevelopModel {
                     await MainActor.run { [weak self] in
                         self?.statusBanner = "Applying Skin Smooth at full resolution..."
                     }
-                    let res = try applySkinRetouchStrokes(
-                        rgba: workRGBA,
+                    try applySkinRetouchStrokes(
+                        rgba: &workRGBA,
                         width: UInt32(workW),
                         height: UInt32(workH),
                         strokes: exportSkin
                     )
-                    workRGBA = res.rgba
-                    workW = Int(res.width)
-                    workH = Int(res.height)
                 }
                 if runJPEGDenoise {
                     await MainActor.run { [weak self] in
@@ -6700,8 +6744,8 @@ final class DuckDevelopModel {
                             height: UInt32(workH)
                         )
                     }
-                    let res = try applyDepthEffects(
-                        rgba: workRGBA,
+                    try applyDepthEffects(
+                        rgba: &workRGBA,
                         depth: depthMap.depth,
                         width: UInt32(workW),
                         height: UInt32(workH),
@@ -6709,9 +6753,6 @@ final class DuckDevelopModel {
                         depthHeight: depthMap.height,
                         params: exportDepthParams
                     )
-                    workRGBA = res.rgba
-                    workW = Int(res.width)
-                    workH = Int(res.height)
                 }
                 if let lut, lutStr > 0.001 {
                     workRGBA = CubeLUTFilter.applyToRGBA(
@@ -7031,15 +7072,12 @@ final class DuckDevelopModel {
         }
 
         if !skinStrokes.isEmpty {
-            let res = try applySkinRetouchStrokes(
-                rgba: workRGBA,
+            try applySkinRetouchStrokes(
+                rgba: &workRGBA,
                 width: UInt32(workW),
                 height: UInt32(workH),
                 strokes: skinStrokes
             )
-            workRGBA = res.rgba
-            workW = Int(res.width)
-            workH = Int(res.height)
         }
         if runJPEGDenoise {
             workRGBA = try await JPEGDenoiseService.denoiseRGBA(
@@ -7056,8 +7094,8 @@ final class DuckDevelopModel {
                 width: UInt32(workW),
                 height: UInt32(workH)
             )
-            let res = try applyDepthEffects(
-                rgba: workRGBA,
+            try applyDepthEffects(
+                rgba: &workRGBA,
                 depth: depthMap.depth,
                 width: UInt32(workW),
                 height: UInt32(workH),
@@ -7065,9 +7103,6 @@ final class DuckDevelopModel {
                 depthHeight: depthMap.height,
                 params: Self.makeRustDepthParams(depthFX)
             )
-            workRGBA = res.rgba
-            workW = Int(res.width)
-            workH = Int(res.height)
         }
         if let lut, lutStr > 0.001 {
             workRGBA = CubeLUTFilter.applyToRGBA(

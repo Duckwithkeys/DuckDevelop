@@ -64,8 +64,9 @@ struct PerformancePipelineTests {
             fogTintB: 1.00
         )
 
-        let out = try applyDepthEffects(
-            rgba: rgba,
+        var out = rgba
+        try applyDepthEffects(
+            rgba: &out,
             depth: depth,
             width: w,
             height: h,
@@ -73,25 +74,23 @@ struct PerformancePipelineTests {
             depthHeight: h,
             params: params
         )
-        #expect(out.width == w)
-        #expect(out.height == h)
-        #expect(out.rgba.count == n * 4)
+        #expect(out.count == n * 4)
 
         // Foreground checkerboard contrast (left side, away from boundary) must stay crisp
-        let fgA = Int(out.rgba[(48 * Int(w) + 20) * 4])
-        let fgB = Int(out.rgba[(48 * Int(w) + 21) * 4])
+        let fgA = Int(out[(48 * Int(w) + 20) * 4])
+        let fgB = Int(out[(48 * Int(w) + 21) * 4])
         let fgContrast = abs(fgA - fgB)
         #expect(fgContrast > 120, "Foreground at focal plane must stay crisp (got contrast \(fgContrast))")
 
         // Far background checkerboard contrast (right side) must be strongly smoothed by Lens Blur + Fog
-        let bgA = Int(out.rgba[(48 * Int(w) + 96) * 4])
-        let bgB = Int(out.rgba[(48 * Int(w) + 97) * 4])
+        let bgA = Int(out[(48 * Int(w) + 96) * 4])
+        let bgB = Int(out[(48 * Int(w) + 97) * 4])
         let bgContrast = abs(bgA - bgB)
         #expect(bgContrast < 35, "Background away from focal plane must blur cleanly (got contrast \(bgContrast))")
 
         // Alpha channel must remain 255 everywhere
-        for idx in stride(from: 3, to: out.rgba.count, by: 4) {
-            #expect(out.rgba[idx] == 255)
+        for idx in stride(from: 3, to: out.count, by: 4) {
+            #expect(out[idx] == 255)
         }
     }
 
@@ -121,28 +120,29 @@ struct PerformancePipelineTests {
             pointsXy: [0.5, 0.5]
         )
 
-        let out = try applySkinRetouchStrokes(rgba: rgba, width: w, height: h, strokes: [stroke])
-        #expect(out.rgba.count == n * 4)
+        var out = rgba
+        try applySkinRetouchStrokes(rgba: &out, width: w, height: h, strokes: [stroke])
+        #expect(out.count == n * 4)
 
         // Top-left corner (outside stroke + outside padding) must be byte-for-byte untouched
         let corner = (2 * Int(w) + 2) * 4
-        #expect(out.rgba[corner] == rgba[corner])
-        #expect(out.rgba[corner + 1] == rgba[corner + 1])
-        #expect(out.rgba[corner + 2] == rgba[corner + 2])
-        #expect(out.rgba[corner + 3] == 255)
+        #expect(out[corner] == rgba[corner])
+        #expect(out[corner + 1] == rgba[corner + 1])
+        #expect(out[corner + 2] == rgba[corner + 2])
+        #expect(out[corner + 3] == 255)
 
         // Center pixel (64, 64) must move closer to local mean across all 3 RGB channels
         let center = (64 * Int(w) + 64) * 4
         let origR = Int(rgba[center])
-        let newR = Int(out.rgba[center])
+        let newR = Int(out[center])
         #expect(abs(newR - 165) < abs(origR - 165), "Red channel blotch should smooth toward 165 (was \(origR), got \(newR))")
 
         let origG = Int(rgba[center + 1])
-        let newG = Int(out.rgba[center + 1])
+        let newG = Int(out[center + 1])
         #expect(abs(newG - 140) < abs(origG - 140), "Green channel blotch should smooth toward 140 (was \(origG), got \(newG))")
 
         let origB = Int(rgba[center + 2])
-        let newB = Int(out.rgba[center + 2])
+        let newB = Int(out[center + 2])
         #expect(abs(newB - 120) < abs(origB - 120), "Blue channel blotch should smooth toward 120 (was \(origB), got \(newB))")
     }
 

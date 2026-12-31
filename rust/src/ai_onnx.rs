@@ -15,6 +15,7 @@
 use crate::ai_models;
 use crate::editor::{EditorError, Kind};
 use half::f16;
+use ort::ep;
 use ort::session::Session as OrtSession;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::value::{TensorElementType, TensorRef};
@@ -59,6 +60,137 @@ fn err(kind: Kind, msg: impl Into<String>) -> EditorError {
     }
 }
 
+fn build_cpu_session(
+    env: &ort::environment::Environment,
+    path: &Path,
+    threads: usize,
+) -> Result<OrtSession, EditorError> {
+    let mut builder = OrtSession::builder(env)
+        .map_err(|e| err(Kind::Other, format!("ORT session builder error: {e}")))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| err(Kind::Other, format!("ORT opt level error: {e}")))?
+        .with_intra_threads(threads)
+        .map_err(|e| err(Kind::Other, format!("ORT intra threads error: {e}")))?
+        .with_inter_threads(1)
+        .map_err(|e| err(Kind::Other, format!("ORT inter threads error: {e}")))?
+        .with_intra_op_spinning(false)
+        .map_err(|e| err(Kind::Other, format!("ORT spinning error: {e}")))?
+        .with_memory_pattern(false)
+        .map_err(|e| err(Kind::Other, format!("ORT memory pattern error: {e}")))?
+        .with_execution_providers([ep::CPU::default().with_arena_allocator(false).build()])
+        .map_err(|e| err(Kind::Other, format!("ORT CPU EP error: {e}")))?;
+    builder
+        .commit_from_file(path)
+        .map_err(|e| err(Kind::Other, format!("Failed to load CPU ONNX model: {e}")))
+}
+
+#[cfg(target_vendor = "apple")]
+fn try_coreml_session(
+    env: &ort::environment::Environment,
+    path: &Path,
+    threads: usize,
+    format: ep::coreml::ModelFormat,
+    units: ep::coreml::ComputeUnits,
+    static_shapes: bool,
+    cache_dir: Option<&Path>,
+) -> Result<OrtSession, String> {
+    let mut coreml = ep::CoreML::default()
+        .with_model_format(format)
+        .with_compute_units(units)
+        .with_static_input_shapes(static_shapes)
+        .with_specialization_strategy(ep::coreml::SpecializationStrategy::FastPrediction);
+    if let Some(dir) = cache_dir {
+        coreml = coreml.with_model_cache_dir(dir.to_string_lossy().into_owned());
+    }
+    let providers = [
+        coreml.build().error_on_failure(),
+        ep::CPU::default().with_arena_allocator(true).build(),
+    ];
+    let mut builder = OrtSession::builder(env)
+        .map_err(|e| e.to_string())?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| e.to_string())?
+        .with_intra_threads(threads)
+        .map_err(|e| e.to_string())?
+        .with_inter_threads(1)
+        .map_err(|e| e.to_string())?
+        .with_intra_op_spinning(false)
+        .map_err(|e| e.to_string())?
+        .with_memory_pattern(true)
+        .map_err(|e| e.to_string())?
+        .with_execution_providers(providers)
+        .map_err(|e| e.to_string())?;
+    builder.commit_from_file(path).map_err(|e| e.to_string())
+}
+
+fn build_optimized_session(
+    env: &ort::environment::Environment,
+    path: &Path,
+    threads: usize,
+    cpu_only: bool,
+    preferred: Option<Provider>,
+) -> Result<OrtSession, EditorError> {
+    if cpu_only {
+        return build_cpu_session(env, path, threads);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    {
+        if matches!(preferred, None | Some(Provider::CoreML) | Some(Provider::NeuralEngine)) {
+            let cache_dir = rawmakase_protocol::paths::local_data_dir().join("coreml-cache");
+            let cache_opt = std::fs::create_dir_all(&cache_dir)
+                .ok()
+                .map(|_| cache_dir.as_path());
+            let units = if preferred == Some(Provider::NeuralEngine) {
+                ep::coreml::ComputeUnits::CPUAndNeuralEngine
+            } else {
+                ep::coreml::ComputeUnits::CPUAndGPU
+            };
+            // Prefer MLProgram + static shapes + persistent cache (matching RAWmakase's proven
+            // Denoiser/Upscaler configuration), cascading cleanly to dynamic MLProgram,
+            // legacy NeuralNetwork, and finally arena-enabled CPU.
+            if let Ok(s) = try_coreml_session(
+                env,
+                path,
+                threads,
+                ep::coreml::ModelFormat::MLProgram,
+                units,
+                true,
+                cache_opt,
+            ) {
+                return Ok(s);
+            }
+            if let Ok(s) = try_coreml_session(
+                env,
+                path,
+                threads,
+                ep::coreml::ModelFormat::MLProgram,
+                units,
+                false,
+                cache_opt,
+            ) {
+                return Ok(s);
+            }
+            if let Ok(s) = try_coreml_session(
+                env,
+                path,
+                threads,
+                ep::coreml::ModelFormat::NeuralNetwork,
+                units,
+                false,
+                cache_opt,
+            ) {
+                return Ok(s);
+            }
+            return build_cpu_session(env, path, threads);
+        }
+    }
+
+    let prov = preferred.unwrap_or(Provider::CoreML);
+    runtime::build_session(env, path, threads, GraphOptimizationLevel::Level3, prov)
+        .or_else(|_| build_cpu_session(env, path, threads).map_err(|e| e))
+}
+
 /// Returns a per-model `Arc<Mutex<OrtSession>>` from a bounded session pool
 /// (up to `MAX_SESSIONS_PER_MODEL` concurrent sessions per model so parallel batch
 /// workers don't serialize on a single mutex) without holding the global cache lock
@@ -96,35 +228,7 @@ pub(crate) fn get_or_load_session(
     let env = runtime::load_runtime_with(&opts)
         .map_err(|e| err(Kind::Missing, format!("ONNX Runtime unavailable: {e}")))?;
     let threads = runtime::default_threads();
-    let session = if cpu_only {
-        runtime::build_session(
-            &env,
-            path,
-            threads,
-            GraphOptimizationLevel::Level3,
-            Provider::Cpu,
-        )
-        .map_err(|e| err(Kind::Other, format!("Failed to load CPU ONNX model: {e}")))?
-    } else {
-        let preferred = opts.provider.unwrap_or(Provider::CoreML);
-        runtime::build_session(
-            &env,
-            path,
-            threads,
-            GraphOptimizationLevel::Level3,
-            preferred,
-        )
-        .or_else(|_| {
-            runtime::build_session(
-                &env,
-                path,
-                threads,
-                GraphOptimizationLevel::Level3,
-                Provider::Cpu,
-            )
-        })
-        .map_err(|e| err(Kind::Other, format!("Failed to load ONNX model: {e}")))?
-    };
+    let session = build_optimized_session(&env, path, threads, cpu_only, opts.provider)?;
 
     let arc = Arc::new(Mutex::new(session));
     let mut cache = session_cache()
@@ -210,8 +314,18 @@ fn run_single_tile(
     scale: usize,
 ) -> Result<(usize, usize), EditorError> {
     let outputs = if input_is_f16 {
-        f16_scratch.clear();
-        f16_scratch.extend(nchw_f32.iter().map(|&v| f16::from_f32(v)));
+        f16_scratch.resize(nchw_f32.len(), f16::from_bits(0));
+        if nchw_f32.len() >= 65_536 {
+            use rayon::prelude::*;
+            f16_scratch
+                .par_iter_mut()
+                .zip(nchw_f32.par_iter())
+                .for_each(|(dst, &v)| *dst = f16::from_f32(v));
+        } else {
+            for (dst, &v) in f16_scratch.iter_mut().zip(nchw_f32.iter()) {
+                *dst = f16::from_f32(v);
+            }
+        }
         let shape = [1usize, 3, in_h, in_w];
         let tensor = TensorRef::from_array_view((shape, f16_scratch.as_slice()))
             .map_err(|e| err(Kind::Other, format!("Failed to build FP16 input tensor: {e}")))?;
@@ -264,7 +378,7 @@ fn run_single_tile(
 #[uniffi::export]
 pub fn run_onnx_tiled_rgb_model(
     model_path: String,
-    rgba: Vec<u8>,
+    rgba: &[u8],
     width: u32,
     height: u32,
     tile_size: u32,
@@ -359,9 +473,13 @@ pub fn run_onnx_tiled_rgb_model(
 
     use rayon::prelude::*;
 
+    // Pad every tile (including border tiles and small images) to one uniform static shape so
+    // CoreML MLProgram with `with_static_input_shapes(true)` never recompiles or falls back.
+    let pad_h = fixed_h.unwrap_or_else(|| pad_up(tile_h, pad_mult));
+    let pad_w = fixed_w.unwrap_or_else(|| pad_up(tile_w, pad_mult));
+
     for (yi, &y0) in ys.iter().enumerate() {
         let tw_y = (h - y0).min(tile_h);
-        let pad_h = fixed_h.unwrap_or_else(|| pad_up(tw_y, pad_mult));
         let is_top = yi == 0;
         let is_bottom = y0 + tw_y >= h;
         let mut row_valid_h: usize = 0;
@@ -372,7 +490,6 @@ pub fn run_onnx_tiled_rgb_model(
             }
 
             let tw_x = (w - x0).min(tile_w);
-            let pad_w = fixed_w.unwrap_or_else(|| pad_up(tw_x, pad_mult));
             let is_left = xi == 0;
             let is_right = x0 + tw_x >= w;
 
@@ -498,4 +615,56 @@ pub fn run_onnx_tiled_rgb_model(
         height: out_h_u32,
         rgba: out_rgba,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pad_up_handles_multiples_and_remainders() {
+        assert_eq!(pad_up(256, 1), 256);
+        assert_eq!(pad_up(256, 0), 256);
+        assert_eq!(pad_up(256, 16), 256);
+        assert_eq!(pad_up(257, 16), 272);
+        assert_eq!(pad_up(513, 32), 544);
+        assert_eq!(pad_up(384, 64), 384);
+    }
+
+    #[test]
+    fn tile_starts_covers_all_pixels_with_uniform_shape_and_exact_edge_crop() {
+        for &(length, tile, overlap, pad_mult) in &[
+            (1024, 512, 32, 16),
+            (1000, 512, 32, 32),
+            (300, 512, 32, 16),
+            (1365, 384, 48, 8),
+        ] {
+            let starts = tile_starts(length, tile, overlap);
+            assert!(!starts.is_empty());
+            assert_eq!(starts[0], 0);
+            let pad_len = pad_up(tile, pad_mult);
+            assert!(pad_len >= tile && pad_len % pad_mult == 0);
+
+            let mut covered = vec![false; length];
+            for (i, &s) in starts.iter().enumerate() {
+                let valid = (length - s).min(tile);
+                assert!(valid > 0 && valid <= pad_len);
+                // Every tile uses the exact same padded input dimension `pad_len`.
+                let crop_end = s + valid;
+                assert!(crop_end <= length);
+                if i > 0 {
+                    // Consecutive tiles must overlap or touch (no gaps).
+                    let prev_end = starts[i - 1] + (length - starts[i - 1]).min(tile);
+                    assert!(s <= prev_end, "gap between tiles at length={length}, tile={tile}");
+                }
+                for px in s..crop_end {
+                    covered[px] = true;
+                }
+            }
+            assert!(
+                covered.iter().all(|&c| c),
+                "uncovered pixels for length={length}, tile={tile}, overlap={overlap}"
+            );
+        }
+    }
 }

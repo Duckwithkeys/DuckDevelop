@@ -4,7 +4,6 @@
 //!   that evens blotchy low-frequency tone inside painted brush strokes while preserving
 //!   natural high-frequency pore/hair texture.
 
-use crate::ai_onnx::ProcessedRgbaImage;
 use crate::editor::{EditorError, Kind};
 use crate::smart_masks::box_filter_f32;
 
@@ -31,11 +30,11 @@ pub struct SkinRetouchStrokeFfi {
 /// smooths low-frequency blotchy tone while preserving natural high-frequency pore texture.
 #[uniffi::export]
 pub fn apply_skin_retouch_strokes(
-    rgba: Vec<u8>,
+    rgba: &mut [u8],
     width: u32,
     height: u32,
     strokes: Vec<SkinRetouchStrokeFfi>,
-) -> Result<ProcessedRgbaImage, EditorError> {
+) -> Result<(), EditorError> {
     let w = width as usize;
     let h = height as usize;
     let expected = w
@@ -46,14 +45,9 @@ pub fn apply_skin_retouch_strokes(
         return Err(err(Kind::Invalid, "Invalid RGBA dimensions for Skin Retouch"));
     }
     if strokes.is_empty() {
-        return Ok(ProcessedRgbaImage {
-            width,
-            height,
-            rgba,
-        });
+        return Ok(());
     }
 
-    let n = w * h;
     let min_dim = w.min(h) as f32;
 
     // 1. Precompute tight stroke bounding box before allocating any mask buffer
@@ -97,11 +91,7 @@ pub fn apply_skin_retouch_strokes(
     }
 
     if active_strokes == 0 || bbox_min_x > bbox_max_x || bbox_min_y > bbox_max_y {
-        return Ok(ProcessedRgbaImage {
-            width,
-            height,
-            rgba,
-        });
+        return Ok(());
     }
 
     let active_w = bbox_max_x - bbox_min_x + 1;
@@ -211,26 +201,20 @@ pub fn apply_skin_retouch_strokes(
         })
         .collect();
 
-    // Mutate owned `rgba` in-place instead of cloning the full image buffer (~96-240 MB saved).
-    let mut out = rgba;
-    out.truncate(n * 4);
+    // Mutate caller's RGBA buffer directly in-place (zero full-frame allocation or FFI copy).
     for sy in bbox_min_y..=bbox_max_y {
         let full_row = sy * w;
         let patch_row = (sy - bbox_min_y) * active_w;
         for sx in bbox_min_x..=bbox_max_x {
             let px = sx - bbox_min_x;
             let o = (full_row + sx) * 4;
-            out[o] = channel_patches[0][patch_row + px];
-            out[o + 1] = channel_patches[1][patch_row + px];
-            out[o + 2] = channel_patches[2][patch_row + px];
+            rgba[o] = channel_patches[0][patch_row + px];
+            rgba[o + 1] = channel_patches[1][patch_row + px];
+            rgba[o + 2] = channel_patches[2][patch_row + px];
         }
     }
 
-    Ok(ProcessedRgbaImage {
-        width,
-        height,
-        rgba: out,
-    })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -259,12 +243,13 @@ mod tests {
             texture_preserve: 0.2,
             points_xy: vec![0.5, 0.5],
         }];
-        let out = apply_skin_retouch_strokes(rgba.clone(), w, h, strokes).unwrap();
+        let mut out = rgba.clone();
+        apply_skin_retouch_strokes(&mut out, w, h, strokes).unwrap();
         // Outside stroke (corner 2, 2) must remain identical
-        assert_eq!(out.rgba[(2 * 64 + 2) * 4], rgba[(2 * 64 + 2) * 4]);
+        assert_eq!(out[(2 * 64 + 2) * 4], rgba[(2 * 64 + 2) * 4]);
         // Inside stroke (32, 32) variance toward 165 should decrease
         let orig_diff = (rgba[(32 * 64 + 32) * 4] as i32 - 165).abs();
-        let new_diff = (out.rgba[(32 * 64 + 32) * 4] as i32 - 165).abs();
+        let new_diff = (out[(32 * 64 + 32) * 4] as i32 - 165).abs();
         assert!(
             new_diff < orig_diff,
             "expected blotch smoothed: orig_diff={orig_diff}, new_diff={new_diff}"

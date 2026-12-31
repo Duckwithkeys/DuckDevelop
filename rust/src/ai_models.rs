@@ -291,7 +291,12 @@ pub fn generate_mask_bitmap(
                 .lock()
                 .map_err(|_| "Subject session lock poisoned".to_string())?;
             if guard.is_none() {
-                *guard = Some(Subject::load_with(&dir, &opts).map_err(|e| e.to_string())?);
+                let mut coreml_opts = opts.clone();
+                coreml_opts.provider = Some(rawmakase_inference::runtime::Provider::CoreML);
+                let loaded = Subject::load_with(&dir, &coreml_opts)
+                    .or_else(|_| Subject::load_with(&dir, &opts))
+                    .map_err(|e| e.to_string())?;
+                *guard = Some(loaded);
             }
             let session = guard.as_mut().unwrap();
             let analysis = session
