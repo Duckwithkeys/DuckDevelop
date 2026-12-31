@@ -558,22 +558,26 @@ enum OnnxImageHelpers {
             return processed
         }
         var out = Data(count: total)
-        let inv = 1.0 - t
         original.withUnsafeBytes { aBuf in
             processed.withUnsafeBytes { bBuf in
                 out.withUnsafeMutableBytes { oBuf in
                     guard let ap = aBuf.bindMemory(to: UInt8.self).baseAddress,
                           let bp = bBuf.bindMemory(to: UInt8.self).baseAddress,
                           let op = oBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+                    nonisolated(unsafe) let aSafe = ap
+                    nonisolated(unsafe) let bSafe = bp
+                    nonisolated(unsafe) let oSafe = op
+                    let w = Int32((t * 256.0).rounded())
+                    let invW = Int32(256) - w
+                    let rowBytes = width * 4
                     DispatchQueue.concurrentPerform(iterations: height) { y in
-                        let row = y * width * 4
-                        var i = row
-                        let end = row + width * 4
+                        var i = y * rowBytes
+                        let end = i + rowBytes
                         while i < end {
-                            op[i]     = UInt8(min(255, max(0, Int((Float(ap[i]) * inv + Float(bp[i]) * t).rounded()))))
-                            op[i + 1] = UInt8(min(255, max(0, Int((Float(ap[i + 1]) * inv + Float(bp[i + 1]) * t).rounded()))))
-                            op[i + 2] = UInt8(min(255, max(0, Int((Float(ap[i + 2]) * inv + Float(bp[i + 2]) * t).rounded()))))
-                            op[i + 3] = 255
+                            oSafe[i]     = UInt8((Int32(aSafe[i]) * invW + Int32(bSafe[i]) * w + 128) >> 8)
+                            oSafe[i + 1] = UInt8((Int32(aSafe[i + 1]) * invW + Int32(bSafe[i + 1]) * w + 128) >> 8)
+                            oSafe[i + 2] = UInt8((Int32(aSafe[i + 2]) * invW + Int32(bSafe[i + 2]) * w + 128) >> 8)
+                            oSafe[i + 3] = 255
                             i += 4
                         }
                     }

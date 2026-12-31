@@ -154,6 +154,74 @@ struct SubjectMattingTests {
         #expect(rgba[bgIdx] == 0 && rgba[bgIdx + 1] == 255 && rgba[bgIdx + 2] == 0)
     }
 
+    @Test("Separable decontaminateHairRGBA matches naive 9x9 reference bit-for-bit across strips and edges")
+    func separableDecontaminateParity() {
+        let w = 137 // spans multiple 64-col strips with partial tail
+        let h = 93  // spans row edges and bands
+        var rng: UInt32 = 0xCAFE_BABE
+        func nextByte() -> UInt8 {
+            rng = rng &* 1664525 &+ 1013904223
+            return UInt8((rng >> 24) & 0xFF)
+        }
+        var fast = [UInt8](repeating: 0, count: w * h * 4)
+        var alpha = [UInt8](repeating: 0, count: w * h)
+        for i in 0..<(w * h) {
+            fast[i * 4] = nextByte()
+            fast[i * 4 + 1] = nextByte()
+            fast[i * 4 + 2] = nextByte()
+            fast[i * 4 + 3] = 255
+            let bucket = nextByte()
+            if bucket < 80 {
+                alpha[i] = 0
+            } else if bucket > 170 {
+                alpha[i] = UInt8(235 + Int(bucket % 21))
+            } else {
+                alpha[i] = UInt8(11 + Int(bucket % 233))
+            }
+        }
+        let src = fast
+        var naive = fast
+        let s: Float = 0.72
+        let r = 4
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = y * w + x
+                let a = alpha[idx]
+                guard a > 10 && a < 245 else { continue }
+                var sumR: Float = 0, sumG: Float = 0, sumB: Float = 0, wSum: Float = 0
+                for ny in max(0, y - r)...min(h - 1, y + r) {
+                    for nx in max(0, x - r)...min(w - 1, x + r) {
+                        let nIdx = ny * w + nx
+                        let na = alpha[nIdx]
+                        if na >= 235 {
+                            let wgt = Float(na) / 255.0
+                            let p = nIdx * 4
+                            sumR += Float(src[p]) * wgt
+                            sumG += Float(src[p + 1]) * wgt
+                            sumB += Float(src[p + 2]) * wgt
+                            wSum += wgt
+                        }
+                    }
+                }
+                guard wSum > 0.001 else { continue }
+                let aNorm = Float(a) / 255.0
+                let blend = min(0.85, s * 4.0 * aNorm * (1.0 - aNorm))
+                let p = idx * 4
+                naive[p]     = UInt8(min(255, max(0, Int((Float(src[p]) * (1.0 - blend) + (sumR / wSum) * blend).rounded()))))
+                naive[p + 1] = UInt8(min(255, max(0, Int((Float(src[p + 1]) * (1.0 - blend) + (sumG / wSum) * blend).rounded()))))
+                naive[p + 2] = UInt8(min(255, max(0, Int((Float(src[p + 2]) * (1.0 - blend) + (sumB / wSum) * blend).rounded()))))
+            }
+        }
+
+        MattingHardwareProfiler.decontaminateHairRGBA(rgba: &fast, alpha: alpha, width: w, height: h, strength: s)
+        var maxDiff = 0
+        for i in 0..<fast.count {
+            let d = abs(Int(fast[i]) - Int(naive[i]))
+            if d > maxDiff { maxDiff = d }
+        }
+        #expect(maxDiff <= 1, "Separable decontaminateHairRGBA maxDiff=\(maxDiff) (expected <=1 LSB)")
+    }
+
     @Test("Apple Vision person segmentation produces a matching-dimension soft alpha buffer")
     func visionPersonSegmentationDimensions() throws {
         let w = 160

@@ -326,8 +326,10 @@ public enum MattingHardwareProfiler {
     }
 
     /// Subtle foreground color decontamination for semi-transparent hair strands (`0.04 < α < 0.96`):
-    /// pulls semi-transparent fringe pixels toward the nearest opaque foreground color (`α >= 0.96`)
+    /// pulls semi-transparent fringe pixels toward the nearest opaque foreground color (`α >= 0.92`)
     /// to suppress colored backdrop spill inside backlit/blonde hair.
+    /// Uses a separable horizontal + vertical sliding-window box sum (O(N) regardless of radius)
+    /// parallelized across rows instead of an 81-tap 9×9 nested loop per fringe pixel.
     public static func decontaminateHairRGBA(
         rgba: inout [UInt8],
         alpha: [UInt8],
@@ -340,54 +342,205 @@ public enum MattingHardwareProfiler {
               rgba.count >= width * height * 4,
               alpha.count >= width * height else { return }
 
-        let src = rgba
+        let n = width * height
         let radius = 4
-        for y in 0..<height {
-            let row = y * width
-            for x in 0..<width {
-                let idx = row + x
-                let a = alpha[idx]
-                // Only touch semi-transparent transition band (hair strands / soft edges)
-                guard a > 10 && a < 245 else { continue }
+        let inv255: Float = 1.0 / 255.0
 
-                var sumR: Float = 0
-                var sumG: Float = 0
-                var sumB: Float = 0
-                var wSum: Float = 0
+        // Fast check: skip allocating scratch buffers if there are no fringe pixels at all.
+        var hasFringe = false
+        for i in 0..<n {
+            let a = alpha[i]
+            if a > 10 && a < 245 {
+                hasFringe = true
+                break
+            }
+        }
+        guard hasFringe else { return }
 
-                let y0 = max(0, y - radius)
-                let y1 = min(height - 1, y + radius)
-                let x0 = max(0, x - radius)
-                let x1 = min(width - 1, x + radius)
+        // Horizontal sliding-window sums of (w*R, w*G, w*B, w) for opaque foreground pixels (a >= 235)
+        var hR = [Float](repeating: 0, count: n)
+        var hG = [Float](repeating: 0, count: n)
+        var hB = [Float](repeating: 0, count: n)
+        var hW = [Float](repeating: 0, count: n)
 
-                for ny in y0...y1 {
-                    let nRow = ny * width
-                    for nx in x0...x1 {
-                        let nIdx = nRow + nx
-                        let na = alpha[nIdx]
-                        if na >= 235 {
-                            let wgt = Float(na) / 255.0
-                            let p = nIdx * 4
-                            sumR += Float(src[p]) * wgt
-                            sumG += Float(src[p + 1]) * wgt
-                            sumB += Float(src[p + 2]) * wgt
-                            wSum += wgt
+        rgba.withUnsafeBufferPointer { srcBuf in
+            alpha.withUnsafeBufferPointer { aBuf in
+                hR.withUnsafeMutableBufferPointer { hRBuf in
+                    hG.withUnsafeMutableBufferPointer { hGBuf in
+                        hB.withUnsafeMutableBufferPointer { hBBuf in
+                            hW.withUnsafeMutableBufferPointer { hWBuf in
+                                guard let srcPtr = srcBuf.baseAddress,
+                                      let aPtr = aBuf.baseAddress,
+                                      let hrp = hRBuf.baseAddress,
+                                      let hgp = hGBuf.baseAddress,
+                                      let hbp = hBBuf.baseAddress,
+                                      let hwp = hWBuf.baseAddress else { return }
+                                nonisolated(unsafe) let srcS = srcPtr
+                                nonisolated(unsafe) let aS = aPtr
+                                nonisolated(unsafe) let hrS = hrp
+                                nonisolated(unsafe) let hgS = hgp
+                                nonisolated(unsafe) let hbS = hbp
+                                nonisolated(unsafe) let hwS = hwp
+
+                                DispatchQueue.concurrentPerform(iterations: height) { y in
+                                    let row = y * width
+                                    var sumR: Float = 0
+                                    var sumG: Float = 0
+                                    var sumB: Float = 0
+                                    var sumW: Float = 0
+                                    let initEnd = min(radius, width - 1)
+                                    for x in 0...initEnd {
+                                        let idx = row + x
+                                        let na = aS[idx]
+                                        if na >= 235 {
+                                            let wgt = Float(na) * inv255
+                                            let p = idx * 4
+                                            sumR += Float(srcS[p]) * wgt
+                                            sumG += Float(srcS[p + 1]) * wgt
+                                            sumB += Float(srcS[p + 2]) * wgt
+                                            sumW += wgt
+                                        }
+                                    }
+                                    for x in 0..<width {
+                                        let idx = row + x
+                                        hrS[idx] = sumR
+                                        hgS[idx] = sumG
+                                        hbS[idx] = sumB
+                                        hwS[idx] = sumW
+                                        let addX = x + radius + 1
+                                        if addX < width {
+                                            let addIdx = row + addX
+                                            let na = aS[addIdx]
+                                            if na >= 235 {
+                                                let wgt = Float(na) * inv255
+                                                let p = addIdx * 4
+                                                sumR += Float(srcS[p]) * wgt
+                                                sumG += Float(srcS[p + 1]) * wgt
+                                                sumB += Float(srcS[p + 2]) * wgt
+                                                sumW += wgt
+                                            }
+                                        }
+                                        let subX = x - radius
+                                        if subX >= 0 {
+                                            let subIdx = row + subX
+                                            let na = aS[subIdx]
+                                            if na >= 235 {
+                                                let wgt = Float(na) * inv255
+                                                let p = subIdx * 4
+                                                sumR -= Float(srcS[p]) * wgt
+                                                sumG -= Float(srcS[p + 1]) * wgt
+                                                sumB -= Float(srcS[p + 2]) * wgt
+                                                sumW -= wgt
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                guard wSum > 0.001 else { continue }
-                let fgR = sumR / wSum
-                let fgG = sumG / wSum
-                let fgB = sumB / wSum
+            }
+        }
 
-                // Stronger decontamination in mid-transparency fringe, fading cleanly at 0 and 1
-                let aNorm = Float(a) / 255.0
-                let fringeWeight = 4.0 * aNorm * (1.0 - aNorm)
-                let blend = min(0.85, s * fringeWeight)
-                let p = idx * 4
-                rgba[p]     = UInt8(min(255, max(0, Int((Float(src[p]) * (1.0 - blend) + fgR * blend).rounded()))))
-                rgba[p + 1] = UInt8(min(255, max(0, Int((Float(src[p + 1]) * (1.0 - blend) + fgG * blend).rounded()))))
-                rgba[p + 2] = UInt8(min(255, max(0, Int((Float(src[p + 2]) * (1.0 - blend) + fgB * blend).rounded()))))
+        // Vertical sliding-window pass in row bands across strips of 64 columns, mutating `rgba` in-place
+        let bandRows = min(256, max(64, height / max(1, ProcessInfo.processInfo.activeProcessorCount * 2)))
+        let bandCount = (height + bandRows - 1) / bandRows
+
+        rgba.withUnsafeMutableBufferPointer { dstBuf in
+            alpha.withUnsafeBufferPointer { aBuf in
+                hR.withUnsafeBufferPointer { hRBuf in
+                    hG.withUnsafeBufferPointer { hGBuf in
+                        hB.withUnsafeBufferPointer { hBBuf in
+                            hW.withUnsafeBufferPointer { hWBuf in
+                                guard let dstPtr = dstBuf.baseAddress,
+                                      let aPtr = aBuf.baseAddress,
+                                      let hrp = hRBuf.baseAddress,
+                                      let hgp = hGBuf.baseAddress,
+                                      let hbp = hBBuf.baseAddress,
+                                      let hwp = hWBuf.baseAddress else { return }
+                                nonisolated(unsafe) let dstS = dstPtr
+                                nonisolated(unsafe) let aS = aPtr
+                                nonisolated(unsafe) let hrS = hrp
+                                nonisolated(unsafe) let hgS = hgp
+                                nonisolated(unsafe) let hbS = hbp
+                                nonisolated(unsafe) let hwS = hwp
+
+                                DispatchQueue.concurrentPerform(iterations: bandCount) { bi in
+                                    let yStart = bi * bandRows
+                                    let yEnd = min(height, yStart + bandRows)
+                                    let stripW = 64
+                                    var colR = [Float](repeating: 0, count: stripW)
+                                    var colG = [Float](repeating: 0, count: stripW)
+                                    var colB = [Float](repeating: 0, count: stripW)
+                                    var colW = [Float](repeating: 0, count: stripW)
+
+                                    var x0 = 0
+                                    while x0 < width {
+                                        let len = min(stripW, width - x0)
+                                        for k in 0..<len {
+                                            colR[k] = 0; colG[k] = 0; colB[k] = 0; colW[k] = 0
+                                        }
+                                        let initLo = max(0, yStart - radius)
+                                        let initHi = min(height - 1, yStart + radius)
+                                        for yy in initLo...initHi {
+                                            let off = yy * width + x0
+                                            for k in 0..<len {
+                                                colR[k] += hrS[off + k]
+                                                colG[k] += hgS[off + k]
+                                                colB[k] += hbS[off + k]
+                                                colW[k] += hwS[off + k]
+                                            }
+                                        }
+                                        for y in yStart..<yEnd {
+                                            let rowOff = y * width + x0
+                                            for k in 0..<len {
+                                                let idx = rowOff + k
+                                                let a = aS[idx]
+                                                if a > 10 && a < 245 {
+                                                    let wSum = colW[k]
+                                                    if wSum > 0.001 {
+                                                        let fgR = colR[k] / wSum
+                                                        let fgG = colG[k] / wSum
+                                                        let fgB = colB[k] / wSum
+                                                        let aNorm = Float(a) * inv255
+                                                        let fringeWeight = 4.0 * aNorm * (1.0 - aNorm)
+                                                        let blend = min(0.85, s * fringeWeight)
+                                                        let oneMinus = 1.0 - blend
+                                                        let p = idx * 4
+                                                        dstS[p]     = UInt8(min(255, max(0, Int((Float(dstS[p]) * oneMinus + fgR * blend).rounded()))))
+                                                        dstS[p + 1] = UInt8(min(255, max(0, Int((Float(dstS[p + 1]) * oneMinus + fgG * blend).rounded()))))
+                                                        dstS[p + 2] = UInt8(min(255, max(0, Int((Float(dstS[p + 2]) * oneMinus + fgB * blend).rounded()))))
+                                                    }
+                                                }
+                                            }
+                                            let addY = y + radius + 1
+                                            if addY < height {
+                                                let addOff = addY * width + x0
+                                                for k in 0..<len {
+                                                    colR[k] += hrS[addOff + k]
+                                                    colG[k] += hgS[addOff + k]
+                                                    colB[k] += hbS[addOff + k]
+                                                    colW[k] += hwS[addOff + k]
+                                                }
+                                            }
+                                            let subY = y - radius
+                                            if subY >= 0 {
+                                                let subOff = subY * width + x0
+                                                for k in 0..<len {
+                                                    colR[k] -= hrS[subOff + k]
+                                                    colG[k] -= hgS[subOff + k]
+                                                    colB[k] -= hbS[subOff + k]
+                                                    colW[k] -= hwS[subOff + k]
+                                                }
+                                            }
+                                        }
+                                        x0 += len
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

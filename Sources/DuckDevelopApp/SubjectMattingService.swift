@@ -246,6 +246,25 @@ actor CoreAISubjectMattingProvider: SubjectMattingProvider {
     private var loadedURL: URL?
     #endif
 
+    func prewarm() async {
+        #if canImport(CoreAI)
+        let modelURL = HairMattingModelAsset.standard1024CoreAI.primaryAssetURL
+        guard HairMattingModelAsset.standard1024CoreAI.isInstalled,
+              loadedFunction == nil || loadedURL != modelURL else { return }
+        do {
+            let model = try await AIModel(
+                contentsOf: modelURL,
+                options: SpecializationOptions(preferredComputeUnitKind: .gpu)
+            )
+            guard let main = try model.loadFunction(named: "main") else { return }
+            loadedFunction = main
+            loadedURL = modelURL
+        } catch {
+            // Best-effort prewarm; real errors are surfaced during generateSoftMatte
+        }
+        #endif
+    }
+
     func generateSoftMatte(
         from image: CGImage,
         onStatus: (@Sendable (String) -> Void)?
@@ -365,6 +384,60 @@ actor CoreAISubjectMattingProvider: SubjectMattingProvider {
 
         let plane = side * side
         var planar = [Float](repeating: 0, count: 3 * plane)
+        let rowBytes = side * 4
+        let floatRowBytes = side * MemoryLayout<Float>.size
+
+        let vImageOK = rgba.withUnsafeMutableBytes { rgbaRaw -> Bool in
+            planar.withUnsafeMutableBytes { pRaw -> Bool in
+                guard let rgbaBase = rgbaRaw.baseAddress,
+                      let pBase = pRaw.baseAddress else { return false }
+                var srcBuf = vImage_Buffer(
+                    data: rgbaBase,
+                    height: vImagePixelCount(side),
+                    width: vImagePixelCount(side),
+                    rowBytes: rowBytes
+                )
+                var r8 = [UInt8](repeating: 0, count: plane)
+                var g8 = [UInt8](repeating: 0, count: plane)
+                var b8 = [UInt8](repeating: 0, count: plane)
+                var a8 = [UInt8](repeating: 0, count: plane)
+                let splitErr: vImage_Error = r8.withUnsafeMutableBytes { rb in
+                    g8.withUnsafeMutableBytes { gb in
+                        b8.withUnsafeMutableBytes { bb in
+                            a8.withUnsafeMutableBytes { ab in
+                                var rBuf = vImage_Buffer(data: rb.baseAddress, height: vImagePixelCount(side), width: vImagePixelCount(side), rowBytes: side)
+                                var gBuf = vImage_Buffer(data: gb.baseAddress, height: vImagePixelCount(side), width: vImagePixelCount(side), rowBytes: side)
+                                var bBuf = vImage_Buffer(data: bb.baseAddress, height: vImagePixelCount(side), width: vImagePixelCount(side), rowBytes: side)
+                                var aBuf = vImage_Buffer(data: ab.baseAddress, height: vImagePixelCount(side), width: vImagePixelCount(side), rowBytes: side)
+                                return vImageConvert_ARGB8888toPlanar8(&srcBuf, &rBuf, &gBuf, &bBuf, &aBuf, vImage_Flags(kvImageNoFlags))
+                            }
+                        }
+                    }
+                }
+                guard splitErr == kvImageNoError else { return false }
+                let fp = pBase.assumingMemoryBound(to: Float.self)
+                let e0: vImage_Error = r8.withUnsafeMutableBytes { rb in
+                    var inB = vImage_Buffer(data: rb.baseAddress, height: vImagePixelCount(side), width: vImagePixelCount(side), rowBytes: side)
+                    var outB = vImage_Buffer(data: fp, height: vImagePixelCount(side), width: vImagePixelCount(side), rowBytes: floatRowBytes)
+                    return vImageConvert_Planar8toPlanarF(&inB, &outB, 1.0, 0.0, vImage_Flags(kvImageNoFlags))
+                }
+                let e1: vImage_Error = g8.withUnsafeMutableBytes { gb in
+                    var inB = vImage_Buffer(data: gb.baseAddress, height: vImagePixelCount(side), width: vImagePixelCount(side), rowBytes: side)
+                    var outB = vImage_Buffer(data: fp + plane, height: vImagePixelCount(side), width: vImagePixelCount(side), rowBytes: floatRowBytes)
+                    return vImageConvert_Planar8toPlanarF(&inB, &outB, 1.0, 0.0, vImage_Flags(kvImageNoFlags))
+                }
+                let e2: vImage_Error = b8.withUnsafeMutableBytes { bb in
+                    var inB = vImage_Buffer(data: bb.baseAddress, height: vImagePixelCount(side), width: vImagePixelCount(side), rowBytes: side)
+                    var outB = vImage_Buffer(data: fp + 2 * plane, height: vImagePixelCount(side), width: vImagePixelCount(side), rowBytes: floatRowBytes)
+                    return vImageConvert_Planar8toPlanarF(&inB, &outB, 1.0, 0.0, vImage_Flags(kvImageNoFlags))
+                }
+                return e0 == kvImageNoError && e1 == kvImageNoError && e2 == kvImageNoError
+            }
+        }
+        if vImageOK {
+            return planar
+        }
+
         let inv255: Float = 1.0 / 255.0
         rgba.withUnsafeBufferPointer { rBuf in
             planar.withUnsafeMutableBufferPointer { pBuf in
@@ -405,6 +478,8 @@ actor CoreAISubjectMattingProvider: SubjectMattingProvider {
         src.withUnsafeBufferPointer { srcBuf in
             out.withUnsafeMutableBufferPointer { dstBuf in
                 guard let sPtr = srcBuf.baseAddress, let dPtr = dstBuf.baseAddress else { return }
+                nonisolated(unsafe) let sSafe = sPtr
+                nonisolated(unsafe) let dSafe = dPtr
                 DispatchQueue.concurrentPerform(iterations: dstH) { y in
                     let fy = min(maxSY, max(0, (Float(y) + 0.5) * scaleY - 0.5))
                     let y0 = Int(fy)
@@ -419,15 +494,15 @@ actor CoreAISubjectMattingProvider: SubjectMattingProvider {
                         let x1 = min(srcW - 1, x0 + 1)
                         let wx = fx - Float(x0)
 
-                        let v00 = sPtr[row0 + x0]
-                        let v10 = sPtr[row0 + x1]
-                        let v01 = sPtr[row1 + x0]
-                        let v11 = sPtr[row1 + x1]
+                        let v00 = sSafe[row0 + x0]
+                        let v10 = sSafe[row0 + x1]
+                        let v01 = sSafe[row1 + x0]
+                        let v11 = sSafe[row1 + x1]
                         let top = v00 + (v10 - v00) * wx
                         let bot = v01 + (v11 - v01) * wx
                         let val = top + (bot - top) * wy
                         let clamped = val.isFinite ? min(1.0, max(0.0, val)) : 0.0
-                        dPtr[dstRow + x] = UInt8((clamped * 255.0).rounded())
+                        dSafe[dstRow + x] = UInt8((clamped * 255.0).rounded())
                     }
                 }
             }
@@ -517,18 +592,11 @@ actor MLXSubjectMattingProvider: SubjectMattingProvider {
             ? "Refining object edges & hair (BiRefNet HR)…"
             : "Isolating subject & hair (Pro 2048² — Pass 1/2)…")
 
-        let prediction = pass1Pipeline(image)
+        var refined = Self.runPipelineFast(pass1Pipeline, on: image)
         try Task.checkCancellation()
-
-        guard let maskArray = prediction.maskAtSource else {
+        guard refined.count >= image.width * image.height else {
             throw SubjectMattingError.inferenceFailed("MLX BiRefNet did not return a source-resolution matte.")
         }
-        let floats = maskArray.asArray(Float.self)
-        let expected = image.width * image.height
-        guard floats.count >= expected else {
-            throw SubjectMattingError.inferenceFailed("Unexpected MLX matte size (\(floats.count) vs \(expected)).")
-        }
-        var refined = Array(floats.prefix(expected))
 
         // Pass 2: Zoomed high-resolution hair-crown refinement using the shared 1024² HR-matting
         // pipeline (~5x faster than upscaling a ~1200px hair crop to 2048², same ~2.5x magnification!).
@@ -540,21 +608,18 @@ actor MLXSubjectMattingProvider: SubjectMattingProvider {
             try Task.checkCancellation()
             onStatus?("Refining fine flyaway hair strands (Pass 2/2)…")
             let cropPipeline = max(croppedCG.width, croppedCG.height) > 1800 ? active2048 : active1024
-            let cropPred = cropPipeline(croppedCG)
+            let cropFloats = Self.runPipelineFast(cropPipeline, on: croppedCG)
             try Task.checkCancellation()
-            if let cropMask = cropPred.maskAtSource {
-                let cw = Int(hairCrop.width)
-                let ch = Int(hairCrop.height)
-                let cropFloats = cropMask.asArray(Float.self)
-                if cropFloats.count >= cw * ch {
-                    Self.mergeHairRefinement(
-                        base: &refined,
-                        baseWidth: image.width,
-                        baseHeight: image.height,
-                        cropAlpha: cropFloats,
-                        cropRect: hairCrop
-                    )
-                }
+            let cw = Int(hairCrop.width)
+            let ch = Int(hairCrop.height)
+            if cropFloats.count >= cw * ch {
+                Self.mergeHairRefinement(
+                    base: &refined,
+                    baseWidth: image.width,
+                    baseHeight: image.height,
+                    cropAlpha: cropFloats,
+                    cropRect: hairCrop
+                )
             }
         }
 
@@ -572,9 +637,6 @@ actor MLXSubjectMattingProvider: SubjectMattingProvider {
             eps: 1e-4
         )
 
-        // Release transient activation buffers right after inference
-        MLX.Memory.clearCache()
-
         return SubjectMatteResult(
             width: image.width,
             height: image.height,
@@ -582,6 +644,99 @@ actor MLXSubjectMattingProvider: SubjectMattingProvider {
             tierUsed: .pro2048MLX,
             fallbackNotice: nil
         )
+    }
+
+    /// GPU-accelerated preprocessing replacing `BiRefNetPipeline.cgImageToNHWC`'s single-threaded
+    /// scalar Swift pixel loop: draws into RGBA8 via CoreGraphics, uploads raw bytes to MLX,
+    /// normalizes `(x/255 - mean)/std` directly on the Metal GPU, and runs `predict`.
+    static func fastPreprocessToNHWC(
+        _ image: CGImage,
+        targetW: Int,
+        targetH: Int,
+        norm: ImageNorm = .imageNet,
+        dtype: DType = .float16
+    ) -> MLXArray? {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        var rgba = Data(count: targetW * targetH * 4)
+        let ok = rgba.withUnsafeMutableBytes { raw -> Bool in
+            guard let ptr = raw.baseAddress,
+                  let ctx = CGContext(
+                    data: ptr,
+                    width: targetW,
+                    height: targetH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: targetW * 4,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                  ) else { return false }
+            ctx.interpolationQuality = .high
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+            return true
+        }
+        guard ok else { return nil }
+        let rawU8 = MLXArray(rgba, [1, targetH, targetW, 4], type: UInt8.self)
+        let rgb = rawU8[0..., 0..., 0..., 0..<3].asType(.float32) * (1.0 / 255.0)
+        let mean = MLXArray([norm.mean.0, norm.mean.1, norm.mean.2], [1, 1, 1, 3])
+        let invStd = MLXArray([1.0 / norm.std.0, 1.0 / norm.std.1, 1.0 / norm.std.2], [1, 1, 1, 3])
+        let normalized = (rgb - mean) * invStd
+        return dtype == .float32 ? normalized : normalized.asType(dtype)
+    }
+
+    private static func runPipelineFast(_ pipeline: BiRefNetPipeline, on image: CGImage) -> [Float] {
+        guard let input = fastPreprocessToNHWC(
+            image,
+            targetW: pipeline.inputSize.width,
+            targetH: pipeline.inputSize.height,
+            norm: pipeline.norm,
+            dtype: pipeline.dtype
+        ) else {
+            let pred = pipeline(image)
+            guard let maskArray = pred.maskAtSource else { return [] }
+            let expected = image.width * image.height
+            return Array(maskArray.asArray(Float.self).prefix(expected))
+        }
+        let outputs = pipeline.predict(input)
+        guard let maskArray = outputs["mask"] else { return [] }
+        let mh = pipeline.inputSize.height
+        let mw = pipeline.inputSize.width
+        let modelFloats = maskArray.asArray(Float.self)
+        guard modelFloats.count >= mw * mh else { return [] }
+        if mw == image.width && mh == image.height {
+            return Array(modelFloats.prefix(mw * mh))
+        }
+        // Fast multi-core bilinear resize in Float space matching source dimensions.
+        let dstW = image.width
+        let dstH = image.height
+        let scaleX = Float(mw) / Float(dstW)
+        let scaleY = Float(mh) / Float(dstH)
+        let maxSX = Float(mw - 1)
+        let maxSY = Float(mh - 1)
+        return [Float](unsafeUninitializedCapacity: dstW * dstH) { outBuf, initCount in
+            modelFloats.withUnsafeBufferPointer { sBuf in
+                guard let sPtr = sBuf.baseAddress, let dPtr = outBuf.baseAddress else { return }
+                nonisolated(unsafe) let sSafe = sPtr
+                nonisolated(unsafe) let dSafe = dPtr
+                DispatchQueue.concurrentPerform(iterations: dstH) { y in
+                    let fy = min(maxSY, max(0, (Float(y) + 0.5) * scaleY - 0.5))
+                    let y0 = Int(fy)
+                    let y1 = min(mh - 1, y0 + 1)
+                    let wy = fy - Float(y0)
+                    let r0 = y0 * mw
+                    let r1 = y1 * mw
+                    let dRow = y * dstW
+                    for x in 0..<dstW {
+                        let fx = min(maxSX, max(0, (Float(x) + 0.5) * scaleX - 0.5))
+                        let x0 = Int(fx)
+                        let x1 = min(mw - 1, x0 + 1)
+                        let wx = fx - Float(x0)
+                        let top = sSafe[r0 + x0] + (sSafe[r0 + x1] - sSafe[r0 + x0]) * wx
+                        let bot = sSafe[r1 + x0] + (sSafe[r1 + x1] - sSafe[r1 + x0]) * wx
+                        dSafe[dRow + x] = top + (bot - top) * wy
+                    }
+                }
+            }
+            initCount = dstW * dstH
+        }
     }
 
     /// Computes a padded crop around the upper half of the detected subject (where head & flyaway
@@ -838,12 +993,19 @@ final class SubjectMattingManager: ObservableObject {
     /// so the very first Subject/Object click skips model weight loading.
     func prewarmIfAppropriate(preference: SubjectMattingTierPreference) {
         let resolved = resolveTier(for: preference)
-        guard resolved.tier == .pro2048MLX else { return }
-        let mlx = mlxProvider
-        Task.detached(priority: .utility) {
-            await mlx.prewarm()
+        if resolved.tier == .pro2048MLX {
+            let mlx = mlxProvider
+            Task.detached(priority: .utility) {
+                await mlx.prewarm()
+            }
+            scheduleIdleUnload()
+        } else if resolved.tier == .standard1024CoreAI {
+            let coreAI = coreAIProvider
+            Task.detached(priority: .utility) {
+                await coreAI.prewarm()
+            }
+            scheduleIdleUnload()
         }
-        scheduleIdleUnload()
     }
 
     private init() {
@@ -1526,7 +1688,9 @@ enum HairEdgeGuidedRefiner {
         return dst
     }
 
-    /// Zero-transpose row-band-parallel 64-column strip separable box filter.
+    /// Hardware-accelerated `vImageBoxConvolve_PlanarF` box filter (`kvImageTruncateKernel`
+    /// averages only valid in-bounds pixels, matching the reference sliding window), falling
+    /// back cleanly to the zero-transpose row-band-parallel strip sweep if needed.
     private static func boxFilterInto(
         _ src: [Float],
         tmp: inout [Float],
