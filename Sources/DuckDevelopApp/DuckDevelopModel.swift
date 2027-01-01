@@ -536,10 +536,17 @@ final class DuckDevelopModel {
         )
     }
 
+    /// `.duckdevelop-fx` sidecars that exist but could not be read. Autosave skips them so
+    /// a damaged or newer-format file is never overwritten or deleted.
+    @ObservationIgnored private var fxSidecarLoadFailures = FXSidecarLoadFailures()
+    /// Banner explaining why the current photo's `.duckdevelop-fx` could not be loaded.
+    @ObservationIgnored private var fxSidecarLoadErrorBanner: String? = nil
+
     func saveFXSidecar() {
         // Remove .duckdevelop-fx for activeURL and any paired companion URL so zero stale FX sidecars remain
         if let src = pairedSource {
             for u in Set([src.activeURL, src.rawURL, src.jpegURL].compactMap { $0 }) {
+                guard fxSidecarLoadFailures.allowsWrite(for: u) else { continue }
                 try? currentFXSidecar.save(for: u)
             }
         }
@@ -592,7 +599,22 @@ final class DuckDevelopModel {
         showSkinRetouchMask = false
         isComparingSkinRetouch = false
 
-        if let url = source.activeURL, let fx = DevelopFXSidecar.load(for: url) {
+        fxSidecarLoadErrorBanner = nil
+        var loadedFX: DevelopFXSidecar? = nil
+        if let url = source.activeURL {
+            do {
+                loadedFX = try DevelopFXSidecar.loadThrowing(for: url)
+                fxSidecarLoadFailures.clear(photoURL: url)
+            } catch {
+                // Keep the damaged file untouched on disk and tell the photographer,
+                // instead of treating it as "no effects" and deleting it on the next save.
+                fxSidecarLoadFailures.markFailed(photoURL: url)
+                let name = DevelopFXSidecar.sidecarURL(for: url).lastPathComponent
+                fxSidecarLoadErrorBanner = "Could not read \(name); effects will not be saved for this photo: \(error.localizedDescription)"
+                statusBanner = fxSidecarLoadErrorBanner
+            }
+        }
+        if let fx = loadedFX {
             activeCubeLUTPath = fx.lutPath
             cubeLUTIntensity = fx.lutIntensity
             if let path = fx.lutPath, FileManager.default.fileExists(atPath: path) {
@@ -4326,7 +4348,7 @@ final class DuckDevelopModel {
         wbExplicitlyEdited = false
         asShotWBValues = [:]
         isLoading = true
-        statusBanner = nil
+        statusBanner = fxSidecarLoadErrorBanner
         let key = editor.ask()
         currentKey = key
         shownRevision = 0
@@ -4998,6 +5020,14 @@ final class DuckDevelopModel {
         jpegDenoiseEnabled = false
         cachedJPEGDenoisedCG = nil
         cachedJPEGDenoisedRGBA = nil
+        // Reset All Edits is the one explicit action allowed to remove an FX sidecar,
+        // including one that failed to load.
+        if let src = pairedSource {
+            for u in [src.activeURL, src.rawURL, src.jpegURL].compactMap({ $0 }) {
+                fxSidecarLoadFailures.clear(photoURL: u)
+            }
+        }
+        fxSidecarLoadErrorBanner = nil
         saveFXSidecar()
         recompositePreviewFX()
         disabledPanels.removeAll()
@@ -6992,7 +7022,8 @@ final class DuckDevelopModel {
         quality: UInt8,
         sdrRenditionMode: UInt8 = UInt8(clamping: UserDefaults.standard.integer(forKey: "duckdevelop.sdrRenditionMode"))
     ) async throws {
-        let fx = DevelopFXSidecar.load(for: photoURL)
+        // Propagate a damaged .duckdevelop-fx instead of silently exporting without effects.
+        let fx = try DevelopFXSidecar.loadThrowing(for: photoURL)
         let lut: ParsedCubeLUT? = {
             guard let path = fx?.lutPath, !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return nil }
             return try? CubeLUTParser.parse(url: URL(fileURLWithPath: path))

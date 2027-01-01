@@ -84,6 +84,39 @@ public struct DepthEffectsFX: Codable, Equatable, Sendable {
         self.fogTintG = fogTintG
         self.fogTintB = fogTintB
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case blurEnabled, focalDepth, focalRange, blurRadius, bokehBoost
+        case relightEnabled, lightX, lightY, lightZ, relightIntensity, relightRadius, relightWarmth, relightAmbient
+        case fogEnabled, fogDensity, fogStart, fogHeightFalloff, fogTintR, fogTintG, fogTintB
+    }
+
+    /// Tolerant decoder: any key missing from an older or partial sidecar falls back to
+    /// its default instead of failing the whole `.duckdevelop-fx` file.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = DepthEffectsFX()
+        blurEnabled = try c.decodeIfPresent(Bool.self, forKey: .blurEnabled) ?? d.blurEnabled
+        focalDepth = try c.decodeIfPresent(Float.self, forKey: .focalDepth) ?? d.focalDepth
+        focalRange = try c.decodeIfPresent(Float.self, forKey: .focalRange) ?? d.focalRange
+        blurRadius = try c.decodeIfPresent(Float.self, forKey: .blurRadius) ?? d.blurRadius
+        bokehBoost = try c.decodeIfPresent(Float.self, forKey: .bokehBoost) ?? d.bokehBoost
+        relightEnabled = try c.decodeIfPresent(Bool.self, forKey: .relightEnabled) ?? d.relightEnabled
+        lightX = try c.decodeIfPresent(Float.self, forKey: .lightX) ?? d.lightX
+        lightY = try c.decodeIfPresent(Float.self, forKey: .lightY) ?? d.lightY
+        lightZ = try c.decodeIfPresent(Float.self, forKey: .lightZ) ?? d.lightZ
+        relightIntensity = try c.decodeIfPresent(Float.self, forKey: .relightIntensity) ?? d.relightIntensity
+        relightRadius = try c.decodeIfPresent(Float.self, forKey: .relightRadius) ?? d.relightRadius
+        relightWarmth = try c.decodeIfPresent(Float.self, forKey: .relightWarmth) ?? d.relightWarmth
+        relightAmbient = try c.decodeIfPresent(Float.self, forKey: .relightAmbient) ?? d.relightAmbient
+        fogEnabled = try c.decodeIfPresent(Bool.self, forKey: .fogEnabled) ?? d.fogEnabled
+        fogDensity = try c.decodeIfPresent(Float.self, forKey: .fogDensity) ?? d.fogDensity
+        fogStart = try c.decodeIfPresent(Float.self, forKey: .fogStart) ?? d.fogStart
+        fogHeightFalloff = try c.decodeIfPresent(Float.self, forKey: .fogHeightFalloff) ?? d.fogHeightFalloff
+        fogTintR = try c.decodeIfPresent(Float.self, forKey: .fogTintR) ?? d.fogTintR
+        fogTintG = try c.decodeIfPresent(Float.self, forKey: .fogTintG) ?? d.fogTintG
+        fogTintB = try c.decodeIfPresent(Float.self, forKey: .fogTintB) ?? d.fogTintB
+    }
 }
 
 public struct SkinRetouchStrokeFX: Codable, Equatable, Sendable {
@@ -97,6 +130,19 @@ public struct SkinRetouchStrokeFX: Codable, Equatable, Sendable {
         self.strength = strength
         self.texturePreserve = texturePreserve
         self.pointsXY = pointsXY
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case radius, strength, texturePreserve, pointsXY
+    }
+
+    /// Tolerant decoder so a stroke missing a tuning key keeps its points.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        radius = try c.decodeIfPresent(Float.self, forKey: .radius) ?? 0.04
+        strength = try c.decodeIfPresent(Float.self, forKey: .strength) ?? 0.65
+        texturePreserve = try c.decodeIfPresent(Float.self, forKey: .texturePreserve) ?? 0.50
+        pointsXY = try c.decodeIfPresent([Float].self, forKey: .pointsXY) ?? []
     }
 }
 
@@ -135,6 +181,25 @@ public struct DevelopFXSidecar: Codable, Equatable, Sendable {
         self.skinRetouchStrokes = skinRetouchStrokes
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case version, lutPath, lutIntensity, jpegDenoiseEnabled, jpegDenoiseStrength
+        case depthEffects, skinRetouchStrokes
+    }
+
+    /// Tolerant decoder: older or partial sidecars (for example written by an earlier
+    /// DuckDevelop or by DuckSort) decode with defaults for any missing key instead of
+    /// failing the whole file.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        lutPath = try c.decodeIfPresent(String.self, forKey: .lutPath)
+        lutIntensity = try c.decodeIfPresent(Float.self, forKey: .lutIntensity) ?? 1.0
+        jpegDenoiseEnabled = try c.decodeIfPresent(Bool.self, forKey: .jpegDenoiseEnabled) ?? false
+        jpegDenoiseStrength = try c.decodeIfPresent(Float.self, forKey: .jpegDenoiseStrength) ?? 0.75
+        depthEffects = try c.decodeIfPresent(DepthEffectsFX.self, forKey: .depthEffects)
+        skinRetouchStrokes = try c.decodeIfPresent([SkinRetouchStrokeFX].self, forKey: .skinRetouchStrokes)
+    }
+
     /// True when no DuckDevelop-only extra effect is active (so no `.duckdevelop-fx`
     /// file needs to be kept on disk).
     public var isEmpty: Bool {
@@ -148,17 +213,29 @@ public struct DevelopFXSidecar: Codable, Equatable, Sendable {
         photoURL.deletingPathExtension().appendingPathExtension("duckdevelop-fx")
     }
 
-    public static func load(for photoURL: URL) -> DevelopFXSidecar? {
+    /// Loads the `.duckdevelop-fx` sidecar for `photoURL`.
+    ///
+    /// Returns `nil` only when no sidecar exists. A sidecar that exists but cannot be read
+    /// or decoded throws, so callers never mistake a damaged file for "no effects" and
+    /// overwrite or delete it.
+    public static func loadThrowing(for photoURL: URL) throws -> DevelopFXSidecar? {
         let url = sidecarURL(for: photoURL)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(DevelopFXSidecar.self, from: data)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let data = try Data(contentsOf: url)
+        return try JSONDecoder().decode(DevelopFXSidecar.self, from: data)
+    }
+
+    /// Convenience loader that treats an unreadable sidecar as absent. Prefer
+    /// `loadThrowing(for:)` anywhere the result can lead to a write or an export.
+    public static func load(for photoURL: URL) -> DevelopFXSidecar? {
+        (try? loadThrowing(for: photoURL)) ?? nil
     }
 
     public func save(for photoURL: URL) throws {
         let url = Self.sidecarURL(for: photoURL)
         if isEmpty {
             if FileManager.default.fileExists(atPath: url.path) {
-                try? FileManager.default.removeItem(at: url)
+                try FileManager.default.removeItem(at: url)
             }
             return
         }
@@ -166,5 +243,31 @@ public struct DevelopFXSidecar: Codable, Equatable, Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(self)
         try data.write(to: url, options: .atomic)
+    }
+}
+
+/// Tracks `.duckdevelop-fx` sidecars that exist on disk but failed to load, so autosave
+/// never overwrites or deletes a file the editor could not read.
+public struct FXSidecarLoadFailures: Equatable, Sendable {
+    private var failedSidecars: Set<URL> = []
+
+    public init() {}
+
+    public var isEmpty: Bool { failedSidecars.isEmpty }
+
+    public mutating func markFailed(photoURL: URL) {
+        failedSidecars.insert(Self.key(for: photoURL))
+    }
+
+    public mutating func clear(photoURL: URL) {
+        failedSidecars.remove(Self.key(for: photoURL))
+    }
+
+    public func allowsWrite(for photoURL: URL) -> Bool {
+        !failedSidecars.contains(Self.key(for: photoURL))
+    }
+
+    private static func key(for photoURL: URL) -> URL {
+        DevelopFXSidecar.sidecarURL(for: photoURL).standardizedFileURL
     }
 }
