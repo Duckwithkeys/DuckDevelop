@@ -322,7 +322,7 @@ enum XMPRatingFlagStore {
         return (parsed.rating, flag)
     }
 
-    static func write(rating: Int, flag: PhotoFlag, to xmpURL: URL) {
+    static func write(rating: Int, flag: PhotoFlag, to xmpURL: URL) throws {
         let pickVal: Int
         let labelVal: String
         switch flag {
@@ -346,7 +346,7 @@ enum XMPRatingFlagStore {
             } else {
                 text = removeAttr(in: text, key: "xmp:Label")
             }
-            try? text.write(to: xmpURL, atomically: true, encoding: .utf8)
+            try text.write(to: xmpURL, atomically: true, encoding: .utf8)
             return
         }
         let xml = """
@@ -362,7 +362,7 @@ enum XMPRatingFlagStore {
         </x:xmpmeta>
         <?xpacket end="w"?>
         """
-        try? xml.write(to: xmpURL, atomically: true, encoding: .utf8)
+        try xml.write(to: xmpURL, atomically: true, encoding: .utf8)
     }
 
     private static func extractInt(pattern: String, in text: String) -> Int? {
@@ -547,9 +547,15 @@ final class DuckDevelopModel {
         if let src = pairedSource {
             for u in Set([src.activeURL, src.rawURL, src.jpegURL].compactMap { $0 }) {
                 guard fxSidecarLoadFailures.allowsWrite(for: u) else { continue }
-                try? currentFXSidecar.save(for: u)
+                do {
+                    try currentFXSidecar.save(for: u)
+                } catch {
+                    let name = DevelopFXSidecar.sidecarURL(for: u).lastPathComponent
+                    statusBanner = "Could not save \(name): \(error.localizedDescription)"
+                }
             }
         }
+        // The badge reads the files on disk, so it only shows edits that were really written.
         refreshCurrentFilmstripSidecarBadge()
     }
 
@@ -4608,8 +4614,7 @@ final class DuckDevelopModel {
             filmstrip[currentFilmstripIndex].rating = rating
         }
         if let xmp = pairedSource?.xmpSidecarURL {
-            XMPRatingFlagStore.write(rating: rating, flag: flag, to: xmp)
-            notifyDuckSortXMPUpdated(xmpURL: xmp)
+            writeRatingAndFlag(to: xmp)
         }
         recordHistory(rating == 0 ? "Cleared Star Rating" : "Rated \(rating) ★", domain: .metadata)
     }
@@ -4620,11 +4625,21 @@ final class DuckDevelopModel {
             filmstrip[currentFilmstripIndex].flag = flag
         }
         if let xmp = pairedSource?.xmpSidecarURL {
-            XMPRatingFlagStore.write(rating: rating, flag: flag, to: xmp)
-            notifyDuckSortXMPUpdated(xmpURL: xmp)
+            writeRatingAndFlag(to: xmp)
         }
         let label = flag == .picked ? "Picked" : (flag == .rejected ? "Rejected" : "Unflagged")
         recordHistory("Flag: \(label)", domain: .metadata)
+    }
+
+    /// Writes the current rating and flag to `xmp`, telling DuckSort only after a
+    /// successful write and surfacing a failure instead of dropping it.
+    private func writeRatingAndFlag(to xmp: URL) {
+        do {
+            try XMPRatingFlagStore.write(rating: rating, flag: flag, to: xmp)
+            notifyDuckSortXMPUpdated(xmpURL: xmp)
+        } catch {
+            statusBanner = "Could not save rating to \(xmp.lastPathComponent): \(error.localizedDescription)"
+        }
     }
 
     private func notifyDuckSortXMPUpdated(xmpURL: URL) {
@@ -6463,8 +6478,13 @@ final class DuckDevelopModel {
         if pendingResetSidecarDeletion {
             pendingResetSidecarDeletion = false
             if FileManager.default.fileExists(atPath: dest.path) {
-                try? FileManager.default.removeItem(at: dest)
-                notifyDuckSortEdited(sidecarURL: dest, removed: true)
+                do {
+                    try FileManager.default.removeItem(at: dest)
+                    notifyDuckSortEdited(sidecarURL: dest, removed: true)
+                } catch {
+                    statusBanner = "Could not remove \(dest.lastPathComponent): \(error.localizedDescription)"
+                    return
+                }
             }
             history = editor.history()
             saveFXSidecar()
@@ -6487,9 +6507,8 @@ final class DuckDevelopModel {
                 statusBanner = "Saved \(dest.lastPathComponent)"
             }
         } catch {
-            if !silent {
-                statusBanner = "Save failed: \(error.localizedDescription)"
-            }
+            // Report autosave failures too; a silent failure means edits are not on disk.
+            statusBanner = "Save failed: \(error.localizedDescription)"
         }
     }
 
