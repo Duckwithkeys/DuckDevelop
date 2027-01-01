@@ -11,8 +11,8 @@
 use crate::ai_onnx::get_or_load_session;
 use crate::editor::{EditorError, Kind};
 use crate::smart_masks::{
-    guided_filter_mask, resize_mask_bilinear, resize_rgba_bilinear_nchw, rgba_to_resized_luma,
-    run_single_image_session, MaskBuffer,
+    checked_onnx_output_dims, guided_filter_mask, resize_mask_bilinear, resize_rgba_bilinear_nchw,
+    rgba_to_resized_luma, run_single_image_session, MaskBuffer,
 };
 use std::borrow::Cow;
 use std::path::Path;
@@ -107,19 +107,17 @@ pub fn estimate_depth_map(
 
     let (shape, raw_out) = {
         let session_arc = get_or_load_session(Path::new(&model_path), false)?;
-        let mut session = session_arc
-            .lock()
-            .map_err(|_| err(Kind::Other, "Depth session lock poisoned"))?;
+        let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
         run_single_image_session(&mut session, &input, [1, 3, in_size, in_size])?
     };
 
-    let out_h = shape
+    let raw_out_h = shape
         .get(shape.len().saturating_sub(2))
         .copied()
-        .unwrap_or(in_size as i64)
-        .max(1) as usize;
-    let out_w = shape.last().copied().unwrap_or(in_size as i64).max(1) as usize;
-    let n = (out_w * out_h).min(raw_out.len());
+        .unwrap_or(in_size as i64);
+    let raw_out_w = shape.last().copied().unwrap_or(in_size as i64);
+    let (out_h, out_w, plane) = checked_onnx_output_dims(raw_out_h, raw_out_w, "Depth model")?;
+    let n = plane.min(raw_out.len());
     if n == 0 {
         return Err(err(Kind::Other, "Depth model returned empty output"));
     }
@@ -136,7 +134,7 @@ pub fn estimate_depth_map(
     let hi = *vals.select_nth_unstable_by(hi_idx, cmp).1;
     let span = (hi - lo).max(1e-5);
 
-    let mut depth_small = vec![0u8; out_w * out_h];
+    let mut depth_small = vec![0u8; plane];
     for i in 0..n {
         let v = ((raw_out[i] - lo) / span).clamp(0.0, 1.0);
         depth_small[i] = (v * 255.0).round() as u8;
@@ -177,15 +175,26 @@ pub fn build_depth_range_mask(
     near_bound: f32,
     feather: f32,
     invert: bool,
-) -> MaskBuffer {
+) -> Result<MaskBuffer, EditorError> {
     let w = width as usize;
     let h = height as usize;
-    let n = (w * h).min(depth.len());
-    let lo = far_bound.min(near_bound).clamp(0.0, 1.0);
-    let hi = far_bound.max(near_bound).clamp(0.0, 1.0);
-    let f = feather.clamp(0.005, 0.5);
+    let total = w
+        .checked_mul(h)
+        .ok_or_else(|| err(Kind::Invalid, "Depth range mask dimensions overflow"))?;
+    if w == 0 || h == 0 {
+        return Err(err(
+            Kind::Invalid,
+            "Depth range mask dimensions must be non-zero",
+        ));
+    }
+    let n = total.min(depth.len());
+    let far = crate::editor::clamp_finite(far_bound, 0.0, 1.0, 0.0);
+    let near = crate::editor::clamp_finite(near_bound, 0.0, 1.0, 1.0);
+    let lo = far.min(near);
+    let hi = far.max(near);
+    let f = crate::editor::clamp_finite(feather, 0.005, 0.5, 0.05);
 
-    let mut coverage = vec![0u8; w * h];
+    let mut coverage = vec![0u8; total];
     use rayon::prelude::*;
     coverage[..n]
         .par_iter_mut()
@@ -205,11 +214,11 @@ pub fn build_depth_range_mask(
             *dst = (out.clamp(0.0, 1.0) * 255.0).round() as u8;
         });
 
-    MaskBuffer {
+    Ok(MaskBuffer {
         width,
         height,
         coverage,
-    }
+    })
 }
 
 /// Applies Lens Blur, 3D Relight, and Atmospheric Fog in a single fast pipeline pass.
@@ -527,14 +536,16 @@ mod tests {
         let w = 10u32;
         let h = 1u32;
         let depth: Vec<u8> = (0..10).map(|i| (i * 28).min(255) as u8).collect();
-        let mask = build_depth_range_mask(&depth, w, h, 0.4, 0.8, 0.05, false);
+        let mask = build_depth_range_mask(&depth, w, h, 0.4, 0.8, 0.05, false).unwrap();
         assert!(mask.coverage[0] < 10);
         assert!(mask.coverage[5] > 240);
         assert!(mask.coverage[9] < 20);
 
-        let inv = build_depth_range_mask(&depth, w, h, 0.4, 0.8, 0.05, true);
+        let inv = build_depth_range_mask(&depth, w, h, 0.4, 0.8, 0.05, true).unwrap();
         assert!(inv.coverage[0] > 240);
         assert!(inv.coverage[5] < 15);
+
+        assert!(build_depth_range_mask(&[], 0, 10, 0.2, 0.8, 0.05, false).is_err());
     }
 
     #[test]

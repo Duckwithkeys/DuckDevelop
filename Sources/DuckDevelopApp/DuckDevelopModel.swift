@@ -885,7 +885,7 @@ final class DuckDevelopModel {
         }
 
         depthRangePreviewTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let mask = buildDepthRangeMask(
+            guard let mask = try? buildDepthRangeMask(
                 depth: previewDepth.depth,
                 width: previewDepth.width,
                 height: previewDepth.height,
@@ -893,7 +893,7 @@ final class DuckDevelopModel {
                 nearBound: nearBound,
                 feather: feather,
                 invert: invert
-            )
+            ) else { return }
             if Task.isCancelled { return }
             let preview: NSImage?
             if let warped = try? editor.warpMaskPreview(
@@ -975,7 +975,7 @@ final class DuckDevelopModel {
                         height: frame.height
                     )
                 }
-                let mask = buildDepthRangeMask(
+                let mask = try buildDepthRangeMask(
                     depth: depthMap.depth,
                     width: depthMap.width,
                     height: depthMap.height,

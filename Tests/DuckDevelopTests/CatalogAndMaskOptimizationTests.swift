@@ -592,7 +592,7 @@ struct CatalogAndMaskOptimizationTests {
     }
 
     @Test("buildDepthRangeMask maintains exact complementary symmetry under invert and smooth feather ramps")
-    func depthRangeMaskSymmetryAndFeather() {
+    func depthRangeMaskSymmetryAndFeather() throws {
         let w: UInt32 = 128, h: UInt32 = 32
         var depth = Data(count: Int(w * h))
         for y in 0..<Int(h) {
@@ -601,8 +601,8 @@ struct CatalogAndMaskOptimizationTests {
             }
         }
 
-        let normal = buildDepthRangeMask(depth: depth, width: w, height: h, farBound: 0.30, nearBound: 0.70, feather: 0.15, invert: false)
-        let inverted = buildDepthRangeMask(depth: depth, width: w, height: h, farBound: 0.30, nearBound: 0.70, feather: 0.15, invert: true)
+        let normal = try buildDepthRangeMask(depth: depth, width: w, height: h, farBound: 0.30, nearBound: 0.70, feather: 0.15, invert: false)
+        let inverted = try buildDepthRangeMask(depth: depth, width: w, height: h, farBound: 0.30, nearBound: 0.70, feather: 0.15, invert: true)
 
         #expect(normal.width == w && normal.height == h)
         #expect(normal.coverage.count == Int(w * h))
