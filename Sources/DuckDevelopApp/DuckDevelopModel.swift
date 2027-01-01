@@ -1568,7 +1568,10 @@ final class DuckDevelopModel {
         }
 
         repairReplayTask?.cancel()
-        repairReplayTask = Task.detached(priority: .userInitiated) {
+        repairApplyTask?.cancel()
+        repairApplyGen &+= 1
+        let gen = repairApplyGen
+        repairApplyTask = Task.detached(priority: .userInitiated) {
             do {
                 let resultCG: CGImage
                 switch mode {
@@ -1581,9 +1584,13 @@ final class DuckDevelopModel {
                 case .clone:
                     guard let src = srcPt else {
                         await MainActor.run { [weak self] in
-                            guard let self, self.currentKey == expectedKey else { return }
-                            self.isApplyingRepair = false
-                            self.statusBanner = "⌥-click on the photo first to set a Clone source point."
+                            guard let self else { return }
+                            if self.repairApplyGen == gen {
+                                self.isApplyingRepair = false
+                            }
+                            if self.currentKey == expectedKey {
+                                self.statusBanner = "⌥-click on the photo first to set a Clone source point."
+                            }
                         }
                         return
                     }
@@ -1596,7 +1603,13 @@ final class DuckDevelopModel {
                         opacity: opacity
                     )
                 }
-                if Task.isCancelled { return }
+                if Task.isCancelled {
+                    await MainActor.run { [weak self] in
+                        guard let self, self.repairApplyGen == gen else { return }
+                        self.isApplyingRepair = false
+                    }
+                    return
+                }
                 let op = AppliedRepairOp(
                     mode: mode,
                     strokes: strokes,
@@ -1607,7 +1620,11 @@ final class DuckDevelopModel {
                 )
                 let outImage = NSImage(cgImage: resultCG, size: NSSize(width: resultCG.width, height: resultCG.height))
                 await MainActor.run { [weak self] in
-                    guard let self, self.currentKey == expectedKey, !Task.isCancelled else { return }
+                    guard let self else { return }
+                    if self.repairApplyGen == gen {
+                        self.isApplyingRepair = false
+                    }
+                    guard self.currentKey == expectedKey, !Task.isCancelled, self.repairApplyGen == gen else { return }
                     self.repairUndoStack.append(beforeImage)
                     if self.repairUndoStack.count > 12 { self.repairUndoStack.removeFirst() }
                     self.appliedRepairOps.append(op)
@@ -1624,7 +1641,6 @@ final class DuckDevelopModel {
                         self.editor?.setView(maxEdge: 2048)
                     }
                     self.repairStrokes.removeAll()
-                    self.isApplyingRepair = false
                     self.saveFXSidecar()
                     self.recordHistory(mode == .aiRemove ? "AI Remove (LaMa)" : "Clone Stamp", domain: .repair)
                     if mode == .aiRemove {
@@ -1633,9 +1649,13 @@ final class DuckDevelopModel {
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    guard let self, self.currentKey == expectedKey else { return }
-                    self.isApplyingRepair = false
-                    self.statusBanner = "Repair failed: \(error.localizedDescription)"
+                    guard let self else { return }
+                    if self.repairApplyGen == gen {
+                        self.isApplyingRepair = false
+                    }
+                    if self.currentKey == expectedKey {
+                        self.statusBanner = "Repair failed: \(error.localizedDescription)"
+                    }
                 }
             }
         }
@@ -2774,7 +2794,9 @@ final class DuckDevelopModel {
     private var pendingResetSidecarDeletion = false
     var isCurrentPhotoResetToClean = false
     private var viewportRegionTask: Task<Void, Never>?
-    private var repairReplayTask: Task<Void, Never>?
+    @ObservationIgnored private var repairApplyTask: Task<Void, Never>?
+    @ObservationIgnored private var repairApplyGen: UInt64 = 0
+    @ObservationIgnored private var repairReplayTask: Task<Void, Never>?
     private var isInRegionView = false
 
     /// Thread-safe visibility + ~15fps throttle for `ScopeData` so hidden scopes cost 0.0 ms
@@ -3161,28 +3183,29 @@ final class DuckDevelopModel {
                     let hasRetouchFX = !self.skinRetouchStrokes.isEmpty
                     let isRAWFrame = (self.pairedSource?.active == .raw && self.pairedSource?.rawURL != nil)
                     let needsJPEGDenoise = !isRAWFrame && self.jpegDenoiseEnabled && AIModelManager.shared.isInstalled(.jpegDenoise)
-                    let needsCPUImage = !self.appliedRepairOps.isEmpty || needsJPEGDenoise
-                    let baseCG: CGImage? = needsCPUImage
+                    let baseCG: CGImage? = needsJPEGDenoise
                         ? OnnxImageHelpers.makeCGImage(rgba: rgba, width: Int(w), height: Int(h))
                         : nil
                     self.baseRenderedCG = baseCG
-                    if !self.appliedRepairOps.isEmpty,
-                       let baseCG {
+                    if !self.appliedRepairOps.isEmpty {
                         let ops = self.appliedRepairOps
                         let hasAI = ops.contains { $0.mode == .aiRemove }
-                        // Show the updated edit frame immediately when LaMa is in the stack so dragging sliders stays 60fps!
-                        if hasAI {
-                            self.previewImage = nil
-                            self.previewBuffer = PreviewPixelBuffer(width: Int(w), height: Int(h), rgba: rgba, revision: self.allocateTextureRevision())
-                        }
+                        let frameW = Int(w)
+                        let frameH = Int(h)
+                        // Show the updated edit frame immediately so dragging sliders stays 60fps
+                        // while AI or Clone Stamp repairs debounce and replay in the background.
+                        self.previewImage = nil
+                        self.previewBuffer = PreviewPixelBuffer(width: frameW, height: frameH, rgba: rgba, revision: self.allocateTextureRevision())
                         self.repairReplayTask?.cancel()
                         self.repairReplayTask = Task.detached(priority: .userInitiated) {
-                            if hasAI {
-                                // Debounce Core ML LaMa replay until slider drag settles (~180ms)
-                                try? await Task.sleep(nanoseconds: 180_000_000)
+                            let debounceNs: UInt64 = hasAI ? 180_000_000 : (isSettledFrame ? 0 : 50_000_000)
+                            if debounceNs > 0 {
+                                try? await Task.sleep(nanoseconds: debounceNs)
                                 guard !Task.isCancelled else { return }
                             }
-                            var cg = baseCG
+                            guard var cg = baseCG ?? OnnxImageHelpers.makeCGImage(rgba: rgba, width: frameW, height: frameH) else {
+                                return
+                            }
                             for op in ops {
                                 guard !Task.isCancelled else { return }
                                 switch op.mode {
@@ -3942,6 +3965,16 @@ final class DuckDevelopModel {
         maskOverlayBuffer = nil
         cachedMaskProxy = nil
         maskOverlayTask?.cancel()
+        repairStrokes.removeAll()
+        repairUndoStack.removeAll()
+        appliedRepairOps.removeAll()
+        repairRedoOps.removeAll()
+        repairApplyTask?.cancel()
+        repairApplyGen &+= 1
+        repairReplayTask?.cancel()
+        isApplyingRepair = false
+        canUndoRepair = false
+        cloneSourcePoint = nil
         thumbnailLoadTask?.cancel()
         xmpHydrateTask?.cancel()
         subjectMattingTask?.cancel()
@@ -4412,7 +4445,10 @@ final class DuckDevelopModel {
         repairUndoStack.removeAll()
         appliedRepairOps.removeAll()
         repairRedoOps.removeAll()
+        repairApplyTask?.cancel()
+        repairApplyGen &+= 1
         repairReplayTask?.cancel()
+        isApplyingRepair = false
         canUndoRepair = false
         cloneSourcePoint = nil
         loadFXSidecar(for: source)
