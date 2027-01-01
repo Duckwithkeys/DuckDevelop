@@ -2,7 +2,7 @@
 //! (Crop, Straighten, Auto-Straighten, Orientation, HSL Color Mixer, 3-Way Color Grading,
 //! Refine/Parametric Curve, Lens Corrections, Spot Removal, Red-Eye, and Masks).
 
-use crate::editor::{EditorError, Kind, Result};
+use crate::editor::{clamp_finite, sanitize_f32, EditorError, Kind, Result};
 use rawmakase_core::Recipe as CoreRecipe;
 use rawmakase_model::model::color_grading::Region;
 use rawmakase_model::model::effects::VignetteStyle;
@@ -220,21 +220,21 @@ impl From<LocalAdjust> for MaskLocalAdjust {
 }
 
 pub fn apply_mask_local_adjust(dst: &mut LocalAdjust, a: MaskLocalAdjust) {
-    dst.temperature = a.temperature.clamp(-1.0, 1.0);
-    dst.tint = a.tint.clamp(-1.0, 1.0);
-    dst.exposure = a.exposure.clamp(-4.0, 4.0);
-    dst.contrast = a.contrast.clamp(-1.0, 1.0);
-    dst.highlights = a.highlights.clamp(-1.0, 1.0);
-    dst.shadows = a.shadows.clamp(-1.0, 1.0);
-    dst.whites = a.whites.clamp(-1.0, 1.0);
-    dst.blacks = a.blacks.clamp(-1.0, 1.0);
-    dst.texture = a.texture.clamp(-1.0, 1.0);
-    dst.clarity = a.clarity.clamp(-1.0, 1.0);
-    dst.dehaze = a.dehaze.clamp(-1.0, 1.0);
-    dst.hue = a.hue.clamp(-180.0, 180.0);
-    dst.saturation = a.saturation.clamp(-1.0, 1.0);
-    dst.sharpness = a.sharpness.clamp(-1.0, 1.0);
-    dst.noise = a.noise.clamp(-1.0, 1.0);
+    dst.temperature = clamp_finite(a.temperature, -1.0, 1.0, 0.0);
+    dst.tint = clamp_finite(a.tint, -1.0, 1.0, 0.0);
+    dst.exposure = clamp_finite(a.exposure, -4.0, 4.0, 0.0);
+    dst.contrast = clamp_finite(a.contrast, -1.0, 1.0, 0.0);
+    dst.highlights = clamp_finite(a.highlights, -1.0, 1.0, 0.0);
+    dst.shadows = clamp_finite(a.shadows, -1.0, 1.0, 0.0);
+    dst.whites = clamp_finite(a.whites, -1.0, 1.0, 0.0);
+    dst.blacks = clamp_finite(a.blacks, -1.0, 1.0, 0.0);
+    dst.texture = clamp_finite(a.texture, -1.0, 1.0, 0.0);
+    dst.clarity = clamp_finite(a.clarity, -1.0, 1.0, 0.0);
+    dst.dehaze = clamp_finite(a.dehaze, -1.0, 1.0, 0.0);
+    dst.hue = clamp_finite(a.hue, -180.0, 180.0, 0.0);
+    dst.saturation = clamp_finite(a.saturation, -1.0, 1.0, 0.0);
+    dst.sharpness = clamp_finite(a.sharpness, -1.0, 1.0, 0.0);
+    dst.noise = clamp_finite(a.noise, -1.0, 1.0, 0.0);
     // Preserve dst.color and dst.grading untouched.
 }
 
@@ -357,9 +357,9 @@ pub fn apply_extended_batch(full: &mut FullRecipe, batch: &ExtendedBatchUpdate) 
         for ch in 0..8 {
             let base = ch * 3;
             if base + 2 < flat.len() {
-                full.hsl[ch][0] = flat[base].clamp(-1.0, 1.0);
-                full.hsl[ch][1] = flat[base + 1].clamp(-1.0, 1.0);
-                full.hsl[ch][2] = flat[base + 2].clamp(-1.0, 1.0);
+                full.hsl[ch][0] = clamp_finite(flat[base], -1.0, 1.0, 0.0);
+                full.hsl[ch][1] = clamp_finite(flat[base + 1], -1.0, 1.0, 0.0);
+                full.hsl[ch][2] = clamp_finite(flat[base + 2], -1.0, 1.0, 0.0);
             }
         }
     }
@@ -368,9 +368,9 @@ pub fn apply_extended_batch(full: &mut FullRecipe, batch: &ExtendedBatchUpdate) 
             let base = reg * 3;
             if base + 2 < flat.len() {
                 let g = [
-                    flat[base].rem_euclid(1.0),
-                    flat[base + 1].clamp(0.0, 1.0),
-                    flat[base + 2].clamp(-1.0, 1.0),
+                    sanitize_f32(flat[base], 0.0).rem_euclid(1.0),
+                    clamp_finite(flat[base + 1], 0.0, 1.0, 0.0),
+                    clamp_finite(flat[base + 2], -1.0, 1.0, 0.0),
                 ];
                 match reg {
                     0 => full.grading[0] = g,
@@ -382,25 +382,25 @@ pub fn apply_extended_batch(full: &mut FullRecipe, batch: &ExtendedBatchUpdate) 
         }
     }
     if let Some(v) = batch.grading_blending {
-        full.effects.blending = v.clamp(0.0, 1.0);
+        full.effects.blending = clamp_finite(v, 0.0, 1.0, 0.5);
     }
     if let Some(v) = batch.grading_balance {
-        full.effects.balance = v.clamp(-1.0, 1.0);
+        full.effects.balance = clamp_finite(v, -1.0, 1.0, 0.0);
     }
     if let Some(ref p) = batch.parametric {
         for i in 0..4.min(p.len()) {
-            full.effects.parametric[i] = p[i].clamp(-1.0, 1.0);
+            full.effects.parametric[i] = clamp_finite(p[i], -1.0, 1.0, 0.0);
         }
     }
     if let Some(v) = batch.curve_saturation {
-        full.curve_saturation = v.clamp(0.0, 2.0);
+        full.curve_saturation = clamp_finite(v, 0.0, 2.0, 1.0);
     }
     if let Some(on) = batch.monochrome {
         full.effects.monochrome = on;
     }
     if let Some(ref gm) = batch.gray_mix {
         for i in 0..8.min(gm.len()) {
-            full.effects.gray_mix[i] = gm[i].clamp(-1.0, 1.0);
+            full.effects.gray_mix[i] = clamp_finite(gm[i], -1.0, 1.0, 0.0);
         }
     }
     if let Some(on) = batch.lens_builtin {
@@ -413,64 +413,72 @@ pub fn apply_extended_batch(full: &mut FullRecipe, batch: &ExtendedBatchUpdate) 
         full.lens_ca = on;
     }
     if let Some(v) = batch.lens_distortion {
-        full.lens_distortion = v.clamp(0.0, 2.0);
+        full.lens_distortion = clamp_finite(v, 0.0, 2.0, 1.0);
     }
     if let Some(v) = batch.lens_vignetting {
-        full.lens_vignetting = v.clamp(0.0, 2.0);
+        full.lens_vignetting = clamp_finite(v, 0.0, 2.0, 1.0);
     }
     if let Some(v) = batch.lens_manual_distortion {
-        full.lens_manual_distortion = v.clamp(-1.0, 1.0);
+        full.lens_manual_distortion = clamp_finite(v, -1.0, 1.0, 0.0);
     }
     if let Some(v) = batch.defringe_purple {
-        full.effects.defringe[0] = v.clamp(0.0, 1.0);
+        full.effects.defringe[0] = clamp_finite(v, 0.0, 1.0, 0.0);
     }
     if let Some(v) = batch.defringe_green {
-        full.effects.defringe[1] = v.clamp(0.0, 1.0);
+        full.effects.defringe[1] = clamp_finite(v, 0.0, 1.0, 0.0);
     }
     if let Some(v) = batch.defringe_purple_low {
-        let hi = full.effects.defringe_ranges[0][1].clamp(0.01, 1.0);
-        full.effects.defringe_ranges[0][0] = v.clamp(0.0, hi - 0.01);
+        let hi = clamp_finite(full.effects.defringe_ranges[0][1], 0.01, 1.0, 1.0);
+        full.effects.defringe_ranges[0][1] = hi;
+        full.effects.defringe_ranges[0][0] = clamp_finite(v, 0.0, hi - 0.01, 0.0);
     }
     if let Some(v) = batch.defringe_purple_high {
-        let lo = full.effects.defringe_ranges[0][0].clamp(0.0, 0.99);
-        full.effects.defringe_ranges[0][1] = v.clamp(lo + 0.01, 1.0);
+        let lo = clamp_finite(full.effects.defringe_ranges[0][0], 0.0, 0.99, 0.0);
+        full.effects.defringe_ranges[0][0] = lo;
+        full.effects.defringe_ranges[0][1] = clamp_finite(v, lo + 0.01, 1.0, 1.0);
     }
     if let Some(v) = batch.defringe_green_low {
-        let hi = full.effects.defringe_ranges[1][1].clamp(0.01, 1.0);
-        full.effects.defringe_ranges[1][0] = v.clamp(0.0, hi - 0.01);
+        let hi = clamp_finite(full.effects.defringe_ranges[1][1], 0.01, 1.0, 1.0);
+        full.effects.defringe_ranges[1][1] = hi;
+        full.effects.defringe_ranges[1][0] = clamp_finite(v, 0.0, hi - 0.01, 0.0);
     }
     if let Some(v) = batch.defringe_green_high {
-        let lo = full.effects.defringe_ranges[1][0].clamp(0.0, 0.99);
-        full.effects.defringe_ranges[1][1] = v.clamp(lo + 0.01, 1.0);
+        let lo = clamp_finite(full.effects.defringe_ranges[1][0], 0.0, 0.99, 0.0);
+        full.effects.defringe_ranges[1][0] = lo;
+        full.effects.defringe_ranges[1][1] = clamp_finite(v, lo + 0.01, 1.0, 1.0);
     }
     if let Some(v) = batch.lens_vignette {
-        full.effects.lens_vignette = v.clamp(-1.0, 1.0);
+        full.effects.lens_vignette = clamp_finite(v, -1.0, 1.0, 0.0);
     }
     if let Some(v) = batch.lens_vignette_midpoint {
-        full.effects.lens_vignette_midpoint = v.clamp(0.0, 1.0);
+        full.effects.lens_vignette_midpoint = clamp_finite(v, 0.0, 1.0, 0.5);
     }
     if let Some(code) = batch.vignette_style {
         full.effects.vignette_style = vignette_style_from_code(code);
     }
     if let Some(v) = batch.vignette_roundness {
-        full.effects.vignette_roundness = v.clamp(-1.0, 1.0);
+        full.effects.vignette_roundness = clamp_finite(v, -1.0, 1.0, 0.0);
     }
     if let Some(v) = batch.vignette_highlights {
-        full.effects.vignette_highlights = v.clamp(0.0, 1.0);
+        full.effects.vignette_highlights = clamp_finite(v, 0.0, 1.0, 0.0);
     }
     if let Some(v) = batch.profile_amount {
-        full.profile_amount = v.clamp(0.0, 2.0);
+        full.profile_amount = clamp_finite(v, 0.0, 2.0, 1.0);
     }
     if let Some(bp) = batch.black_point {
-        let bp = if bp.is_finite() { bp.clamp(0.0, 0.95) } else { 0.0 };
+        let bp = clamp_finite(bp, 0.0, 0.95, 0.0);
         full.black_point = bp;
-        if full.white_point < bp + 0.05 {
+        let wp = sanitize_f32(full.white_point, 1.0);
+        if wp < bp + 0.05 {
             full.white_point = (bp + 0.05).min(1.0);
+        } else {
+            full.white_point = wp.clamp(bp + 0.05, 1.0);
         }
     }
     if let Some(wp) = batch.white_point {
-        let bp = full.black_point.clamp(0.0, 0.95);
-        full.white_point = if wp.is_finite() { wp.clamp(bp + 0.05, 1.0) } else { 1.0 };
+        let bp = clamp_finite(full.black_point, 0.0, 0.95, 0.0);
+        full.black_point = bp;
+        full.white_point = clamp_finite(wp, bp + 0.05, 1.0, 1.0);
     }
 }
 
@@ -790,6 +798,10 @@ pub fn make_spot_op(
     feather: f32,
     opacity: f32,
 ) -> RetouchOp {
+    let cx = clamp_finite(cx, 0.0, 1.0, 0.5);
+    let cy = clamp_finite(cy, 0.0, 1.0, 0.5);
+    let sx = clamp_finite(sx, 0.0, 1.0, cx);
+    let sy = clamp_finite(sy, 0.0, 1.0, cy);
     RetouchOp {
         mode: if is_clone {
             RetouchMode::Clone
@@ -797,15 +809,12 @@ pub fn make_spot_op(
             RetouchMode::Heal
         },
         shape: RetouchShape::Spot {
-            center: [cx.clamp(0.0, 1.0), cy.clamp(0.0, 1.0)],
-            radius: radius.clamp(0.002, 0.25),
+            center: [cx, cy],
+            radius: clamp_finite(radius, 0.002, 0.25, 0.02),
         },
-        feather: feather.clamp(0.0, 1.0),
-        opacity: opacity.clamp(0.0, 1.0),
-        offset: [
-            (sx.clamp(0.0, 1.0) - cx.clamp(0.0, 1.0)),
-            (sy.clamp(0.0, 1.0) - cy.clamp(0.0, 1.0)),
-        ],
+        feather: clamp_finite(feather, 0.0, 1.0, 0.5),
+        opacity: clamp_finite(opacity, 0.0, 1.0, 1.0),
+        offset: [sx - cx, sy - cy],
         patch: None,
     }
 }
@@ -825,11 +834,17 @@ pub fn make_red_eye_op(
         } else {
             EyeKind::Red
         },
-        center: [cx.clamp(0.0, 1.0), cy.clamp(0.0, 1.0)],
-        radius: [rx.clamp(0.004, 0.25), ry.clamp(0.004, 0.25)],
+        center: [
+            clamp_finite(cx, 0.0, 1.0, 0.5),
+            clamp_finite(cy, 0.0, 1.0, 0.5),
+        ],
+        radius: [
+            clamp_finite(rx, 0.004, 0.25, 0.02),
+            clamp_finite(ry, 0.004, 0.25, 0.02),
+        ],
         correlation: 0.0,
-        pupil_size: pupil_size.clamp(0.0, 1.0),
-        darken: darken.clamp(0.0, 1.0),
+        pupil_size: clamp_finite(pupil_size, 0.0, 1.0, 0.5),
+        darken: clamp_finite(darken, 0.0, 1.0, 0.5),
     }
 }
 
@@ -874,16 +889,20 @@ pub fn make_shape_mask_group(
             center: [clamp_pos(x0), clamp_pos(y0)],
             radii: [clamp_radial_radius(x1), clamp_radial_radius(y1)],
             angle: 0.0,
-            feather: feather.clamp(0.0, 1.0),
+            feather: clamp_finite(feather, 0.0, 1.0, 0.5),
         },
         "brush" => MaskShape::Brush {
             strokes: Vec::new(),
         },
-        "luminance" => MaskShape::LuminanceRange {
-            low: x0.clamp(0.0, 1.0),
-            high: x1.clamp(0.0, 1.0).max(x0.clamp(0.0, 1.0) + 0.05).min(1.0),
-            falloff: [0.1, 0.1],
-        },
+        "luminance" => {
+            let low = clamp_finite(x0, 0.0, 0.95, 0.0);
+            let high = clamp_finite(x1, low + 0.05, 1.0, 1.0);
+            MaskShape::LuminanceRange {
+                low,
+                high,
+                falloff: [0.1, 0.1],
+            }
+        }
         _ => {
             return Err(EditorError::Library {
                 kind: Kind::Invalid,
@@ -909,7 +928,10 @@ pub fn vignette_style_from_code(code: u8) -> VignetteStyle {
 }
 
 pub fn downsample_alpha(data: &[u8], w: u32, h: u32, max_edge: u32) -> (u32, u32, Vec<u8>) {
-    if w == 0 || h == 0 || data.len() < (w as usize) * (h as usize) {
+    let Some(expected) = (w as usize).checked_mul(h as usize) else {
+        return (0, 0, Vec::new());
+    };
+    if w == 0 || h == 0 || data.len() < expected {
         return (0, 0, Vec::new());
     }
     let scale = (w.max(h) as f32 / max_edge as f32).max(1.0);
@@ -1018,16 +1040,20 @@ pub fn make_component(
             center: [clamp_pos(x0), clamp_pos(y0)],
             radii: [clamp_radial_radius(x1), clamp_radial_radius(y1)],
             angle: 0.0,
-            feather: feather.clamp(0.0, 1.0),
+            feather: clamp_finite(feather, 0.0, 1.0, 0.5),
         },
         "brush" => MaskShape::Brush {
             strokes: Vec::new(),
         },
-        "luminance" => MaskShape::LuminanceRange {
-            low: x0.clamp(0.0, 1.0),
-            high: x1.clamp(0.0, 1.0).max(x0.clamp(0.0, 1.0) + 0.05).min(1.0),
-            falloff: [0.1, 0.1],
-        },
+        "luminance" => {
+            let low = clamp_finite(x0, 0.0, 0.95, 0.0);
+            let high = clamp_finite(x1, low + 0.05, 1.0, 1.0);
+            MaskShape::LuminanceRange {
+                low,
+                high,
+                falloff: [0.1, 0.1],
+            }
+        }
         _ => {
             return Err(EditorError::Library {
                 kind: Kind::Invalid,
@@ -1065,7 +1091,7 @@ pub fn update_component_geometry(
                 *center = [clamp_pos(x0), clamp_pos(y0)];
                 *radii = [clamp_radial_radius(x1), clamp_radial_radius(y1)];
                 *a = normalize_angle(angle);
-                *f = feather.clamp(0.0, 1.0);
+                *f = clamp_finite(feather, 0.0, 1.0, 0.5);
             }
             MaskShape::LuminanceRange { low, high, .. } => {
                 let l = (if x0.is_finite() { x0 } else { 0.0 }).clamp(0.0, 0.95);
@@ -1095,11 +1121,17 @@ pub fn update_mask_geometry(
 pub fn estimate_straighten_angle(rgba: &[u8], width: u32, height: u32) -> f32 {
     let w = width as usize;
     let h = height as usize;
-    if w < 16 || h < 16 || rgba.len() < w * h * 4 {
+    let Some(px_count) = w.checked_mul(h) else {
+        return 0.0;
+    };
+    let Some(expected) = px_count.checked_mul(4) else {
+        return 0.0;
+    };
+    if w < 16 || h < 16 || rgba.len() < expected {
         return 0.0;
     }
-    let mut luma = Vec::with_capacity(w * h);
-    for px in rgba[..(w * h * 4)].chunks_exact(4) {
+    let mut luma = Vec::with_capacity(px_count);
+    for px in rgba[..expected].chunks_exact(4) {
         let y = (0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32) / 255.0;
         luma.push(y);
     }
@@ -1134,9 +1166,9 @@ pub fn estimate_straighten_angle(rgba: &[u8], width: u32, height: u32) -> f32 {
 
 pub fn make_point_color_from_srgb(r: f32, g: f32, b: f32) -> PointColor {
     let lin = [
-        srgb_decode(r.clamp(0.0, 1.0)),
-        srgb_decode(g.clamp(0.0, 1.0)),
-        srgb_decode(b.clamp(0.0, 1.0)),
+        srgb_decode(clamp_finite(r, 0.0, 1.0, 0.0)),
+        srgb_decode(clamp_finite(g, 0.0, 1.0, 0.0)),
+        srgb_decode(clamp_finite(b, 0.0, 1.0, 0.0)),
     ];
     let hsv = rgb_to_hsv(lin);
     PointColor::sampled(hsv)
@@ -1144,7 +1176,7 @@ pub fn make_point_color_from_srgb(r: f32, g: f32, b: f32) -> PointColor {
 
 /// Converts an sRGB color (0..1) to Oklab matching `rawmakase_engine::develop::masks::range::oklab`.
 fn srgb_to_oklab(p: [f32; 3]) -> [f32; 3] {
-    let l = p.map(|v| srgb_decode(v.clamp(0., 1.)));
+    let l = p.map(|v| srgb_decode(clamp_finite(v, 0.0, 1.0, 0.0)));
     let m = |r: [f32; 3], v: [f32; 3]| r[0] * v[0] + r[1] * v[1] + r[2] * v[2];
     let lms = [
         m([0.41222146, 0.53633255, 0.051445995], l).cbrt(),
@@ -1168,7 +1200,7 @@ pub fn make_color_range_component(
     let lab = srgb_to_oklab([r, g, b]);
     let mut comp = MaskComponent::new(MaskShape::ColorRange {
         samples: vec![ColorSample::point(lab)],
-        amount: amount.clamp(0.0, 1.0),
+        amount: clamp_finite(amount, 0.0, 1.0, 0.5),
     });
     comp.op = parse_mask_op(op);
     comp
@@ -1177,7 +1209,7 @@ pub fn make_color_range_component(
 pub fn update_color_range_amount(group: &mut MaskGroup, comp_index: usize, amount: f32) {
     if let Some(comp) = group.components.get_mut(comp_index) {
         if let MaskShape::ColorRange { amount: a, .. } = &mut comp.shape {
-            *a = amount.clamp(0.0, 1.0);
+            *a = clamp_finite(amount, 0.0, 1.0, 0.5);
         }
     }
 }
@@ -1405,5 +1437,128 @@ mod tests {
         assert!((m.grading_balance - (-0.25)).abs() < 1e-4);
         assert_eq!(m.curve.points.len(), 3);
         assert!((m.curve.points[1].y - 0.65).abs() < 1e-4);
+    }
+
+    #[test]
+    fn non_finite_inputs_do_not_panic_or_persist_nan() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut full = FullRecipe::default();
+            // Seed corrupted defringe ranges and points to verify recovery as well.
+            full.effects.defringe_ranges = [[bad, bad], [bad, bad]];
+            full.black_point = bad;
+            full.white_point = bad;
+
+            let batch = ExtendedBatchUpdate {
+                hsl_flat: Some(vec![bad; 24]),
+                grading_flat: Some(vec![bad; 12]),
+                grading_blending: Some(bad),
+                grading_balance: Some(bad),
+                parametric: Some(vec![bad; 4]),
+                curve_saturation: Some(bad),
+                monochrome: None,
+                gray_mix: Some(vec![bad; 8]),
+                lens_builtin: None,
+                lens_profile: None,
+                lens_ca: None,
+                lens_distortion: Some(bad),
+                lens_vignetting: Some(bad),
+                lens_manual_distortion: Some(bad),
+                defringe_purple: Some(bad),
+                defringe_green: Some(bad),
+                defringe_purple_low: Some(bad),
+                defringe_purple_high: Some(bad),
+                defringe_green_low: Some(bad),
+                defringe_green_high: Some(bad),
+                lens_vignette: Some(bad),
+                lens_vignette_midpoint: Some(bad),
+                vignette_style: None,
+                vignette_roundness: Some(bad),
+                vignette_highlights: Some(bad),
+                profile_amount: Some(bad),
+                black_point: Some(bad),
+                white_point: Some(bad),
+            };
+            apply_extended_batch(&mut full, &batch);
+
+            for ch in &full.hsl {
+                for &v in ch {
+                    assert!(v.is_finite());
+                }
+            }
+            for reg in &full.grading {
+                for &v in reg {
+                    assert!(v.is_finite());
+                }
+            }
+            for &v in &full.effects.global_grade {
+                assert!(v.is_finite());
+            }
+            assert!(full.effects.blending.is_finite());
+            assert!(full.effects.balance.is_finite());
+            for &v in &full.effects.parametric {
+                assert!(v.is_finite());
+            }
+            assert!(full.curve_saturation.is_finite());
+            for &v in &full.effects.gray_mix {
+                assert!(v.is_finite());
+            }
+            assert!(full.lens_distortion.is_finite());
+            assert!(full.lens_vignetting.is_finite());
+            assert!(full.lens_manual_distortion.is_finite());
+            assert!(full.effects.defringe[0].is_finite());
+            assert!(full.effects.defringe[1].is_finite());
+            for range in &full.effects.defringe_ranges {
+                assert!(range[0].is_finite() && range[1].is_finite());
+                assert!(range[0] < range[1]);
+            }
+            assert!(full.effects.lens_vignette.is_finite());
+            assert!(full.effects.lens_vignette_midpoint.is_finite());
+            assert!(full.effects.vignette_roundness.is_finite());
+            assert!(full.effects.vignette_highlights.is_finite());
+            assert!(full.profile_amount.is_finite());
+            assert!(full.black_point.is_finite() && full.white_point.is_finite());
+            assert!(full.black_point < full.white_point);
+
+            let mut local = LocalAdjust::default();
+            apply_mask_local_adjust(
+                &mut local,
+                MaskLocalAdjust {
+                    temperature: bad,
+                    tint: bad,
+                    exposure: bad,
+                    contrast: bad,
+                    highlights: bad,
+                    shadows: bad,
+                    whites: bad,
+                    blacks: bad,
+                    texture: bad,
+                    clarity: bad,
+                    dehaze: bad,
+                    hue: bad,
+                    saturation: bad,
+                    sharpness: bad,
+                    noise: bad,
+                },
+            );
+            for v in [
+                local.temperature,
+                local.tint,
+                local.exposure,
+                local.contrast,
+                local.highlights,
+                local.shadows,
+                local.whites,
+                local.blacks,
+                local.texture,
+                local.clarity,
+                local.dehaze,
+                local.hue,
+                local.saturation,
+                local.sharpness,
+                local.noise,
+            ] {
+                assert!(v.is_finite(), "expected finite local adjust value, got {v}");
+            }
+        }
     }
 }

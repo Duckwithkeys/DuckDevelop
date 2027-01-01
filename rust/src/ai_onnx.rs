@@ -207,9 +207,7 @@ pub(crate) fn get_or_load_session(
     }
     let key: SessionKey = (path.to_path_buf(), cpu_only);
     {
-        let cache = session_cache()
-            .lock()
-            .map_err(|_| err(Kind::Other, "ONNX session cache lock poisoned"))?;
+        let cache = session_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pool) = cache.get(&key) {
             // Prefer an idle session (only held by the cache itself).
             if let Some(idle) = pool.iter().find(|s| Arc::strong_count(s) == 1) {
@@ -231,9 +229,7 @@ pub(crate) fn get_or_load_session(
     let session = build_optimized_session(&env, path, threads, cpu_only, opts.provider)?;
 
     let arc = Arc::new(Mutex::new(session));
-    let mut cache = session_cache()
-        .lock()
-        .map_err(|_| err(Kind::Other, "ONNX session cache lock poisoned"))?;
+    let mut cache = session_cache().lock().unwrap_or_else(|e| e.into_inner());
     let total_sessions: usize = cache.values().map(|v| v.len()).sum();
     if total_sessions >= MAX_CACHED_SESSIONS {
         let mut evicted = false;
@@ -418,9 +414,7 @@ pub fn run_onnx_tiled_rgb_model(
         .ok_or_else(|| err(Kind::Invalid, "Output RGBA buffer overflow"))?;
 
     let session_arc = get_or_load_session(Path::new(&model_path), false)?;
-    let mut session = session_arc
-        .lock()
-        .map_err(|_| err(Kind::Other, "ONNX session lock poisoned"))?;
+    let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
 
     // Auto-detect fixed spatial dimensions on the ONNX model's input tensor (e.g. FFTformer [1, 3, 384, 384])
     // so every tile (including border tiles and small images) matches the exact expected shape.

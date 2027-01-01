@@ -39,6 +39,46 @@ pub struct PortraitPartSelection {
     pub accessories: bool,
 }
 
+pub(crate) const MAX_ONNX_OUTPUT_DIM: usize = 16_384;
+
+pub(crate) fn checked_onnx_output_dims(
+    raw_h: i64,
+    raw_w: i64,
+    label: &str,
+) -> Result<(usize, usize, usize), EditorError> {
+    if raw_h <= 0 || raw_w <= 0 {
+        return Err(err(
+            Kind::Other,
+            format!("{label} returned non-positive output dimensions ({raw_w}x{raw_h})"),
+        ));
+    }
+    let out_h = usize::try_from(raw_h).map_err(|_| {
+        err(
+            Kind::Other,
+            format!("{label} output height overflows usize ({raw_h})"),
+        )
+    })?;
+    let out_w = usize::try_from(raw_w).map_err(|_| {
+        err(
+            Kind::Other,
+            format!("{label} output width overflows usize ({raw_w})"),
+        )
+    })?;
+    if out_h > MAX_ONNX_OUTPUT_DIM || out_w > MAX_ONNX_OUTPUT_DIM {
+        return Err(err(
+            Kind::Other,
+            format!("{label} output dimensions exceed limit ({out_w}x{out_h} > {MAX_ONNX_OUTPUT_DIM})"),
+        ));
+    }
+    let plane = out_w.checked_mul(out_h).ok_or_else(|| {
+        err(
+            Kind::Other,
+            format!("{label} output dimensions overflow ({out_w}x{out_h})"),
+        )
+    })?;
+    Ok((out_h, out_w, plane))
+}
+
 fn err(kind: Kind, msg: impl Into<String>) -> EditorError {
     EditorError::Library {
         kind,
@@ -463,8 +503,14 @@ pub fn rgba_to_resized_luma(
 ) -> Vec<f32> {
     use rayon::prelude::*;
 
-    let mut out = vec![0.0f32; dst_w * dst_h];
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || rgba.len() < src_w * src_h * 4 {
+    let Some(dst_len) = dst_w.checked_mul(dst_h) else {
+        return Vec::new();
+    };
+    let mut out = vec![0.0f32; dst_len];
+    let Some(src_len) = src_w.checked_mul(src_h).and_then(|px| px.checked_mul(4)) else {
+        return out;
+    };
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || rgba.len() < src_len {
         return out;
     }
     let sx_scale = src_w as f32 / dst_w as f32;
@@ -677,21 +723,15 @@ pub fn run_birefnet_mask(
         // BiRefNet Lite fragments into 100+ CoreML MLProgram subgraphs on Apple Silicon;
         // ORT CPU (arena=false, no memory pattern) is faster both to load and execute.
         let session_arc = get_or_load_session(Path::new(&model_path), true)?;
-        let mut session = session_arc
-            .lock()
-            .map_err(|_| err(Kind::Other, "BiRefNet session lock poisoned"))?;
+        let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
         run_single_image_session(&mut session, &input, [1, 3, in_size, in_size])?
     };
 
     let raw_out_h = shape.get(shape.len().saturating_sub(2)).copied().unwrap_or(in_size as i64);
     let raw_out_w = shape.last().copied().unwrap_or(in_size as i64);
-    if raw_out_h <= 0 || raw_out_w <= 0 {
-        return Err(err(Kind::Other, "BiRefNet returned non-positive mask dimensions"));
-    }
-    let out_h = raw_out_h as usize;
-    let out_w = raw_out_w as usize;
-    let count = (out_w * out_h).min(raw_out.len());
-    let mut mask_small = vec![0u8; out_w * out_h];
+    let (out_h, out_w, plane) = checked_onnx_output_dims(raw_out_h, raw_out_w, "BiRefNet")?;
+    let count = plane.min(raw_out.len());
+    let mut mask_small = vec![0u8; plane];
     if count >= 16_384 {
         use rayon::prelude::*;
         mask_small[..count]
@@ -743,9 +783,7 @@ fn sam_cache() -> &'static Mutex<Option<CachedSamState>> {
 
 #[uniffi::export]
 pub fn sam_clear_cache() {
-    if let Ok(mut guard) = sam_cache().lock() {
-        *guard = None;
-    }
+    *sam_cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 #[uniffi::export]
@@ -757,7 +795,11 @@ pub fn sam_encode_image(
 ) -> Result<(), EditorError> {
     let w = width as usize;
     let h = height as usize;
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+    let expected = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| err(Kind::Invalid, "SAM encoder dimensions overflow"))?;
+    if w == 0 || h == 0 || rgba.len() < expected {
         return Err(err(Kind::Invalid, "Invalid RGBA input for SAM encoder"));
     }
     let in_size = 1024usize;
@@ -768,9 +810,7 @@ pub fn sam_encode_image(
 
     let (emb_shape, emb_data) = {
         let session_arc = get_or_load_session(Path::new(&encoder_path), true)?;
-        let mut session = session_arc
-            .lock()
-            .map_err(|_| err(Kind::Other, "SAM encoder session lock poisoned"))?;
+        let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
 
         let input_dtype = session
             .inputs()
@@ -862,9 +902,7 @@ pub fn sam_encode_image(
     };
 
     let guide_luma = Arc::new(rgba_to_resized_luma(&rgba, w, h, w, h));
-    let mut guard = sam_cache()
-        .lock()
-        .map_err(|_| err(Kind::Other, "SAM cache lock poisoned"))?;
+    let mut guard = sam_cache().lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(CachedSamState {
         width: w,
         height: h,
@@ -888,9 +926,7 @@ pub fn sam_predict_mask(
     }
 
     let (w, h, scaled_w, scaled_h, emb_shape, emb_data, guide_luma) = {
-        let guard = sam_cache()
-            .lock()
-            .map_err(|_| err(Kind::Other, "SAM cache lock poisoned"))?;
+        let guard = sam_cache().lock().unwrap_or_else(|e| e.into_inner());
         let state = guard
             .as_ref()
             .ok_or_else(|| err(Kind::NotOpen, "SAM image encoder has not been run yet"))?;
@@ -926,9 +962,7 @@ pub fn sam_predict_mask(
 
     let (out_shape, out_masks, iou_scores) = {
         let session_arc = get_or_load_session(Path::new(&decoder_path), true)?;
-        let mut session = session_arc
-            .lock()
-            .map_err(|_| err(Kind::Other, "SAM decoder session lock poisoned"))?;
+        let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
 
         let emb_tensor = TensorRef::from_array_view((emb_shape.as_slice(), emb_data.as_slice()))
             .map_err(|e| err(Kind::Other, format!("SAM embedding tensor error: {e}")))?;
@@ -973,12 +1007,7 @@ pub fn sam_predict_mask(
     };
     let raw_out_h = out_shape.get(out_shape.len().saturating_sub(2)).copied().unwrap_or(h as i64);
     let raw_out_w = out_shape.last().copied().unwrap_or(w as i64);
-    if raw_out_h <= 0 || raw_out_w <= 0 {
-        return Err(err(Kind::Other, "SAM decoder returned non-positive mask dimensions"));
-    }
-    let out_h = raw_out_h as usize;
-    let out_w = raw_out_w as usize;
-    let plane = out_w * out_h;
+    let (out_h, out_w, plane) = checked_onnx_output_dims(raw_out_h, raw_out_w, "SAM decoder")?;
 
     // Pick the candidate mask with the highest IoU prediction score
     let mut best_idx = 0usize;
@@ -989,8 +1018,8 @@ pub fn sam_predict_mask(
             best_idx = idx;
         }
     }
-    let offset = best_idx * plane;
-    let slice_end = (offset + plane).min(out_masks.len());
+    let offset = best_idx.saturating_mul(plane);
+    let slice_end = offset.saturating_add(plane).min(out_masks.len());
     let chosen = if offset < slice_end {
         &out_masks[offset..slice_end]
     } else {
@@ -1039,16 +1068,18 @@ pub fn run_portrait_parts_mask(
 ) -> Result<MaskBuffer, EditorError> {
     let w = width as usize;
     let h = height as usize;
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+    let expected = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| err(Kind::Invalid, "Portrait dimensions overflow"))?;
+    if w == 0 || h == 0 || rgba.len() < expected {
         return Err(err(Kind::Invalid, "Invalid RGBA input for Portrait Parts"));
     }
 
     let in_size = 256usize;
     let (out_shape, out_data) = {
         let session_arc = get_or_load_session(Path::new(&selfie_model_path), false)?;
-        let mut session = session_arc
-            .lock()
-            .map_err(|_| err(Kind::Other, "Portrait session lock poisoned"))?;
+        let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
 
         // Auto-detect NHWC `[1, 256, 256, 3]` vs NCHW `[1, 3, 256, 256]`
         let is_nhwc = session
@@ -1111,12 +1142,7 @@ pub fn run_portrait_parts_mask(
     } else {
         out_shape.get(3).copied().unwrap_or(in_size as i64)
     };
-    if raw_out_h <= 0 || raw_out_w <= 0 {
-        return Err(err(Kind::Other, "Portrait model returned non-positive mask dimensions"));
-    }
-    let out_h = raw_out_h as usize;
-    let out_w = raw_out_w as usize;
-    let plane = out_w * out_h;
+    let (out_h, out_w, plane) = checked_onnx_output_dims(raw_out_h, raw_out_w, "Portrait model")?;
     let mut small = vec![0u8; plane];
     let softmax_px = |idx: usize| -> u8 {
         let mut logits = [0.0f32; 6];
@@ -1174,6 +1200,19 @@ pub fn run_portrait_parts_mask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_onnx_output_dims_rejects_invalid_and_oversized_shapes() {
+        assert_eq!(checked_onnx_output_dims(518, 518, "test").unwrap(), (518, 518, 518 * 518));
+        assert_eq!(
+            checked_onnx_output_dims(MAX_ONNX_OUTPUT_DIM as i64, 1, "test").unwrap(),
+            (MAX_ONNX_OUTPUT_DIM, 1, MAX_ONNX_OUTPUT_DIM)
+        );
+        assert!(checked_onnx_output_dims(0, 512, "test").is_err());
+        assert!(checked_onnx_output_dims(-1, 512, "test").is_err());
+        assert!(checked_onnx_output_dims((MAX_ONNX_OUTPUT_DIM + 1) as i64, 512, "test").is_err());
+        assert!(checked_onnx_output_dims(512, i64::MAX, "test").is_err());
+    }
 
     #[test]
     fn morphology_expands_and_contracts_square_mask() {

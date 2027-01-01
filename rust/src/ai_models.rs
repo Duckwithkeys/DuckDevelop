@@ -289,7 +289,7 @@ pub fn generate_mask_bitmap(
             }
             let mut guard = cached_subject_session()
                 .lock()
-                .map_err(|_| "Subject session lock poisoned".to_string())?;
+                .unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
                 let mut coreml_opts = opts.clone();
                 coreml_opts.provider = Some(rawmakase_inference::runtime::Provider::CoreML);
@@ -312,7 +312,7 @@ pub fn generate_mask_bitmap(
             }
             let mut guard = cached_sky_session()
                 .lock()
-                .map_err(|_| "Sky session lock poisoned".to_string())?;
+                .unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
                 *guard = Some(Sky::load_on_gpu(&dir, &opts).map_err(|e| e.to_string())?);
             }

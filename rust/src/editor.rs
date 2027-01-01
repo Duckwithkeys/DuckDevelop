@@ -129,8 +129,14 @@ fn scale(control: &Control) -> Scale {
 }
 
 #[inline]
-fn sanitize_f32(v: f32, default: f32) -> f32 {
+pub(crate) fn sanitize_f32(v: f32, default: f32) -> f32 {
     if v.is_finite() { v } else { default }
+}
+
+#[inline]
+pub(crate) fn clamp_finite(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    debug_assert!(lo.is_finite() && hi.is_finite() && lo <= hi);
+    sanitize_f32(v, fallback).clamp(lo, hi)
 }
 
 #[uniffi::export]
@@ -993,9 +999,9 @@ impl Editor {
     }
 
     pub fn sample_wb_from_rgb(&self, key: u64, r: f32, g: f32, b: f32) -> Result<EditorState> {
-        let r = r.max(0.01);
-        let g = g.max(0.01);
-        let b = b.max(0.01);
+        let r = sanitize_f32(r, 0.5).max(0.01);
+        let g = sanitize_f32(g, 0.5).max(0.01);
+        let b = sanitize_f32(b, 0.5).max(0.01);
         // Compute neutral shift in mireds / green-magenta
         let rb_ratio = (b / r).ln();
         let gm_ratio = (g / (0.5 * (r + b))).ln();
@@ -1039,7 +1045,7 @@ impl Editor {
 
     pub fn set_straighten(&self, key: u64, angle: f32, held: bool) -> Result<ExtendedState> {
         self.mutate_extended(key, held, |full| {
-            full.straighten = angle.clamp(-45.0, 45.0);
+            full.straighten = clamp_finite(angle, -45.0, 45.0, 0.0);
             full.straighten_auto = None;
             Ok(())
         })
@@ -1106,7 +1112,7 @@ impl Editor {
     ) -> Result<ExtendedState> {
         self.mutate_extended(key, held, |full| {
             if let Some(slot) = full.effects.parametric.get_mut(index as usize) {
-                *slot = value.clamp(-1.0, 1.0);
+                *slot = clamp_finite(value, -1.0, 1.0, 0.0);
             }
             Ok(())
         })
@@ -1114,7 +1120,7 @@ impl Editor {
 
     pub fn set_curve_saturation(&self, key: u64, value: f32, held: bool) -> Result<ExtendedState> {
         self.mutate_extended(key, held, |full| {
-            full.curve_saturation = value.clamp(0.0, 2.0);
+            full.curve_saturation = clamp_finite(value, 0.0, 2.0, 1.0);
             Ok(())
         })
     }
@@ -1130,7 +1136,7 @@ impl Editor {
         self.mutate_extended(key, held, |full| {
             if let Some(row) = full.hsl.get_mut(channel as usize) {
                 if let Some(slot) = row.get_mut(component as usize) {
-                    *slot = value.clamp(-1.0, 1.0);
+                    *slot = clamp_finite(value, -1.0, 1.0, 0.0);
                 }
             }
             Ok(())
@@ -1148,9 +1154,9 @@ impl Editor {
     ) -> Result<ExtendedState> {
         self.mutate_extended(key, held, |full| {
             let g = [
-                hue.rem_euclid(1.0),
-                saturation.clamp(0.0, 1.0),
-                luminance.clamp(-1.0, 1.0),
+                sanitize_f32(hue, 0.0).rem_euclid(1.0),
+                clamp_finite(saturation, 0.0, 1.0, 0.0),
+                clamp_finite(luminance, -1.0, 1.0, 0.0),
             ];
             match region {
                 0 => full.grading[0] = g,
@@ -1170,8 +1176,8 @@ impl Editor {
         held: bool,
     ) -> Result<ExtendedState> {
         self.mutate_extended(key, held, |full| {
-            full.effects.blending = blending.clamp(0.0, 1.0);
-            full.effects.balance = balance.clamp(-1.0, 1.0);
+            full.effects.blending = clamp_finite(blending, 0.0, 1.0, 0.5);
+            full.effects.balance = clamp_finite(balance, -1.0, 1.0, 0.0);
             Ok(())
         })
     }
@@ -1197,14 +1203,18 @@ impl Editor {
     ) -> Result<ExtendedState> {
         self.mutate_extended(key, held, |full| {
             match name.as_str() {
-                "distortion" => full.lens_distortion = value.clamp(0.0, 2.0),
-                "vignetting" => full.lens_vignetting = value.clamp(0.0, 2.0),
-                "manual_distortion" => full.lens_manual_distortion = value.clamp(-1.0, 1.0),
-                "defringe_purple" => full.effects.defringe[0] = value.clamp(0.0, 1.0),
-                "defringe_green" => full.effects.defringe[1] = value.clamp(0.0, 1.0),
-                "lens_vignette" => full.effects.lens_vignette = value.clamp(-1.0, 1.0),
+                "distortion" => full.lens_distortion = clamp_finite(value, 0.0, 2.0, 1.0),
+                "vignetting" => full.lens_vignetting = clamp_finite(value, 0.0, 2.0, 1.0),
+                "manual_distortion" => {
+                    full.lens_manual_distortion = clamp_finite(value, -1.0, 1.0, 0.0)
+                }
+                "defringe_purple" => full.effects.defringe[0] = clamp_finite(value, 0.0, 1.0, 0.0),
+                "defringe_green" => full.effects.defringe[1] = clamp_finite(value, 0.0, 1.0, 0.0),
+                "lens_vignette" => {
+                    full.effects.lens_vignette = clamp_finite(value, -1.0, 1.0, 0.0)
+                }
                 "lens_vignette_midpoint" => {
-                    full.effects.lens_vignette_midpoint = value.clamp(0.0, 1.0)
+                    full.effects.lens_vignette_midpoint = clamp_finite(value, 0.0, 1.0, 0.5)
                 }
                 _ => {}
             }
@@ -1270,7 +1280,7 @@ impl Editor {
     pub fn set_gray_mix(&self, key: u64, channel: u8, value: f32, held: bool) -> Result<ExtendedState> {
         self.mutate_extended(key, held, |full| {
             let idx = (channel as usize).min(7);
-            full.effects.gray_mix[idx] = value.clamp(-1.0, 1.0);
+            full.effects.gray_mix[idx] = clamp_finite(value, -1.0, 1.0, 0.0);
             Ok(())
         })
     }
@@ -1298,12 +1308,12 @@ impl Editor {
         self.mutate_extended(key, held, |full| {
             if let Some(pc) = full.point_colors.get_mut(index as usize) {
                 pc.shift = [
-                    hue_shift.clamp(-1.0, 1.0),
-                    sat_shift.clamp(-1.0, 1.0),
-                    lum_shift.clamp(-1.0, 1.0),
+                    clamp_finite(hue_shift, -1.0, 1.0, 0.0),
+                    clamp_finite(sat_shift, -1.0, 1.0, 0.0),
+                    clamp_finite(lum_shift, -1.0, 1.0, 0.0),
                 ];
-                pc.range = range.clamp(0.0, 1.0);
-                pc.variance = variance.clamp(-1.0, 1.0);
+                pc.range = clamp_finite(range, 0.0, 1.0, 0.5);
+                pc.variance = clamp_finite(variance, -1.0, 1.0, 0.0);
             }
             Ok(())
         })
@@ -1799,7 +1809,7 @@ impl Editor {
             if let Some(m) = full.masks.get_mut(index as usize) {
                 m.hidden = hidden;
                 m.invert = invert;
-                m.amount = amount.clamp(0.0, 2.0);
+                m.amount = clamp_finite(amount, 0.0, 2.0, 1.0);
             }
             Ok(())
         })
@@ -1843,9 +1853,9 @@ impl Editor {
     ) -> Result<ExtendedState> {
         self.mutate_extended(key, held, |full| {
             if let Some(m) = full.masks.get_mut(mask_index as usize) {
-                let h = hue.rem_euclid(1.0);
-                let s = saturation.clamp(0.0, 1.0);
-                let l = luminance.clamp(-1.0, 1.0);
+                let h = sanitize_f32(hue, 0.0).rem_euclid(1.0);
+                let s = clamp_finite(saturation, 0.0, 1.0, 0.0);
+                let l = clamp_finite(luminance, -1.0, 1.0, 0.0);
                 match region {
                     0 => m.adjust.grading.shadows = [h, s, l],
                     1 => m.adjust.grading.midtones = [h, s, l],
@@ -1868,8 +1878,8 @@ impl Editor {
     ) -> Result<ExtendedState> {
         self.mutate_extended(key, held, |full| {
             if let Some(m) = full.masks.get_mut(mask_index as usize) {
-                m.adjust.grading.blending = blending.clamp(0.0, 1.0);
-                m.adjust.grading.balance = balance.clamp(-1.0, 1.0);
+                m.adjust.grading.blending = clamp_finite(blending, 0.0, 1.0, 0.5);
+                m.adjust.grading.balance = clamp_finite(balance, -1.0, 1.0, 0.0);
             }
             Ok(())
         })
@@ -1886,7 +1896,10 @@ impl Editor {
         let mut was_added = false;
         let state = self.mutate_extended(key, true, |full| {
             if let Some(m) = full.masks.get_mut(mask_index as usize) {
-                let inserted = m.curves.master.insert([x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]);
+                let inserted = m.curves.master.insert([
+                    clamp_finite(x, 0.0, 1.0, 0.0),
+                    clamp_finite(y, 0.0, 1.0, 0.0),
+                ]);
                 inserted_idx = inserted.index() as u32;
                 was_added = matches!(inserted, Inserted::Added(_));
             }
@@ -1916,7 +1929,13 @@ impl Editor {
     ) -> Result<ExtendedState> {
         self.mutate_extended(key, held, |full| {
             if let Some(m) = full.masks.get_mut(mask_index as usize) {
-                m.curves.master.move_point(index as usize, [x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]);
+                m.curves.master.move_point(
+                    index as usize,
+                    [
+                        clamp_finite(x, 0.0, 1.0, 0.0),
+                        clamp_finite(y, 0.0, 1.0, 0.0),
+                    ],
+                );
             }
             Ok(())
         })
@@ -3066,11 +3085,12 @@ pub(crate) fn sample_rgb_slice(
 ) -> Option<[f32; 3]> {
     let w = width as usize;
     let h = height as usize;
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+    let expected = w.checked_mul(h).and_then(|px| px.checked_mul(4))?;
+    if w == 0 || h == 0 || rgba.len() < expected {
         return None;
     }
-    let px = (nx.clamp(0.0, 1.0) * (w.saturating_sub(1) as f32)).round() as isize;
-    let py = (ny.clamp(0.0, 1.0) * (h.saturating_sub(1) as f32)).round() as isize;
+    let px = (clamp_finite(nx, 0.0, 1.0, 0.5) * (w.saturating_sub(1) as f32)).round() as isize;
+    let py = (clamp_finite(ny, 0.0, 1.0, 0.5) * (h.saturating_sub(1) as f32)).round() as isize;
     let rad = radius.min(16) as isize;
     let mut sum = [0.0f32; 3];
     let mut count = 0.0f32;
@@ -3162,7 +3182,7 @@ mod tests {
     }
 
     fn golden_ctx_and_image() -> (Context, rawmakase_core::Image) {
-        let dir = std::env::temp_dir().join("duckdevelop-golden-test");
+        let dir = std::env::temp_dir().join(format!("duckdevelop-golden-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let ctx = Context::builder()
             .cache(&dir, CacheLimits { decoded: 64 * 1024 * 1024, ai_denoise: 0 }, "test")
