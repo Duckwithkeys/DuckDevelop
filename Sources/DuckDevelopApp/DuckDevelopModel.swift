@@ -529,6 +529,7 @@ final class DuckDevelopModel {
         DevelopFXSidecar(
             lutPath: activeCubeLUTPath,
             lutIntensity: cubeLUTIntensity,
+            lutEnabled: isPanelEnabled("lut"),
             jpegDenoiseEnabled: jpegDenoiseEnabled,
             jpegDenoiseStrength: jpegDenoiseStrength,
             depthEffects: depthFX.isActive ? depthFX : nil,
@@ -635,6 +636,12 @@ final class DuckDevelopModel {
             if let last = skinRetouchStrokes.last {
                 skinStrength = last.strength
                 skinTexturePreserve = last.texturePreserve
+            }
+            if !fx.lutEnabled, fx.lutPath?.isEmpty == false {
+                // Saved while the LUT section was off: reopen it bypassed, keeping the LUT.
+                disabledPanels.insert("lut")
+                panelBypassSnapshots["lut"] = PanelBypassSnapshot(lutPath: fx.lutPath, lutIntensity: fx.lutIntensity)
+                activeCubeLUT = nil
             }
         } else {
             activeCubeLUT = nil
@@ -1042,6 +1049,9 @@ final class DuckDevelopModel {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             let parsed = try CubeLUTParser.parse(url: url)
+            // Choosing a LUT turns a bypassed LUT section back on.
+            disabledPanels.remove("lut")
+            panelBypassSnapshots.removeValue(forKey: "lut")
             activeCubeLUT = parsed
             activeCubeLUTPath = url.path
             if cubeLUTIntensity <= 0.01 { cubeLUTIntensity = 1.0 }
@@ -3288,9 +3298,11 @@ final class DuckDevelopModel {
             }
             panelBypassSnapshots[id] = bypass
             if id == "lut" {
-                // Non-destructive bypass: temporarily disable LUT compositing without erasing .duckdevelop-fx
+                // Non-destructive bypass: keep the LUT choice in .duckdevelop-fx but mark it
+                // disabled so batch and DuckSort exports match the preview.
                 activeCubeLUT = nil
                 recompositePreviewFX()
+                saveFXSidecar()
             } else {
                 resetPanelValuesOnly(id)
             }
@@ -3361,6 +3373,8 @@ final class DuckDevelopModel {
                 cubeLUTIntensity = snap.lutIntensity ?? 1.0
                 recompositePreviewFX()
             }
+            // Write the LUT back as enabled for batch and DuckSort exports.
+            saveFXSidecar()
         case "ai_denoise":
             if let wasRawAI = snap.isAIDenoise, wasRawAI != isAIDenoise {
                 setAIDenoise(wasRawAI)
@@ -4052,7 +4066,7 @@ final class DuckDevelopModel {
             vignetteStyle: ext.vignetteStyle,
             vignetteRoundness: ext.vignetteRoundness,
             vignetteHighlights: ext.vignetteHighlights,
-            lutPath: activeCubeLUTPath,
+            lutPath: isPanelEnabled("lut") ? activeCubeLUTPath : nil,
             lutIntensity: cubeLUTIntensity,
             jpegDenoiseEnabled: jpegDenoiseEnabled,
             jpegDenoiseStrength: jpegDenoiseStrength,
@@ -7099,7 +7113,7 @@ final class DuckDevelopModel {
         // Propagate a damaged .duckdevelop-fx instead of silently exporting without effects.
         let fx = try DevelopFXSidecar.loadThrowing(for: photoURL)
         let lut: ParsedCubeLUT? = {
-            guard let path = fx?.lutPath, !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return nil }
+            guard let path = fx?.effectiveLUTPath, FileManager.default.fileExists(atPath: path) else { return nil }
             return try? CubeLUTParser.parse(url: URL(fileURLWithPath: path))
         }()
         let lutStr = fx?.lutIntensity ?? 1.0

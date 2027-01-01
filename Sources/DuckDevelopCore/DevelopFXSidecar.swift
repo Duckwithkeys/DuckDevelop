@@ -152,6 +152,9 @@ public struct DevelopFXSidecar: Codable, Equatable, Sendable {
     // Phase 1: .cube 3D LUT
     public var lutPath: String? = nil
     public var lutIntensity: Float = 1.0
+    /// `false` while the LUT section is switched off. The LUT choice is kept so it comes
+    /// back when the section is turned on, but exports must not apply it.
+    public var lutEnabled: Bool = true
 
     // Phase 1: JPEG / HEIF AI Denoise (NIND UTNet; RAW uses RAWmakase AI Denoise)
     public var jpegDenoiseEnabled: Bool = false
@@ -167,6 +170,7 @@ public struct DevelopFXSidecar: Codable, Equatable, Sendable {
         version: Int = 1,
         lutPath: String? = nil,
         lutIntensity: Float = 1.0,
+        lutEnabled: Bool = true,
         jpegDenoiseEnabled: Bool = false,
         jpegDenoiseStrength: Float = 0.75,
         depthEffects: DepthEffectsFX? = nil,
@@ -175,6 +179,7 @@ public struct DevelopFXSidecar: Codable, Equatable, Sendable {
         self.version = version
         self.lutPath = lutPath
         self.lutIntensity = lutIntensity
+        self.lutEnabled = lutEnabled
         self.jpegDenoiseEnabled = jpegDenoiseEnabled
         self.jpegDenoiseStrength = jpegDenoiseStrength
         self.depthEffects = depthEffects
@@ -182,7 +187,7 @@ public struct DevelopFXSidecar: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case version, lutPath, lutIntensity, jpegDenoiseEnabled, jpegDenoiseStrength
+        case version, lutPath, lutIntensity, lutEnabled, jpegDenoiseEnabled, jpegDenoiseStrength
         case depthEffects, skinRetouchStrokes
     }
 
@@ -194,14 +199,36 @@ public struct DevelopFXSidecar: Codable, Equatable, Sendable {
         version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
         lutPath = try c.decodeIfPresent(String.self, forKey: .lutPath)
         lutIntensity = try c.decodeIfPresent(Float.self, forKey: .lutIntensity) ?? 1.0
+        lutEnabled = try c.decodeIfPresent(Bool.self, forKey: .lutEnabled) ?? true
         jpegDenoiseEnabled = try c.decodeIfPresent(Bool.self, forKey: .jpegDenoiseEnabled) ?? false
         jpegDenoiseStrength = try c.decodeIfPresent(Float.self, forKey: .jpegDenoiseStrength) ?? 0.75
         depthEffects = try c.decodeIfPresent(DepthEffectsFX.self, forKey: .depthEffects)
         skinRetouchStrokes = try c.decodeIfPresent([SkinRetouchStrokeFX].self, forKey: .skinRetouchStrokes)
     }
 
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(version, forKey: .version)
+        try c.encodeIfPresent(lutPath, forKey: .lutPath)
+        try c.encode(lutIntensity, forKey: .lutIntensity)
+        // Only written while bypassed, so files for an enabled LUT stay unchanged.
+        if !lutEnabled { try c.encode(lutEnabled, forKey: .lutEnabled) }
+        try c.encode(jpegDenoiseEnabled, forKey: .jpegDenoiseEnabled)
+        try c.encode(jpegDenoiseStrength, forKey: .jpegDenoiseStrength)
+        try c.encodeIfPresent(depthEffects, forKey: .depthEffects)
+        try c.encodeIfPresent(skinRetouchStrokes, forKey: .skinRetouchStrokes)
+    }
+
+    /// The LUT an export should apply: `nil` when there is no LUT, its intensity is zero,
+    /// or the LUT section is switched off.
+    public var effectiveLUTPath: String? {
+        guard lutEnabled, let path = lutPath, !path.isEmpty, lutIntensity > 0.001 else { return nil }
+        return path
+    }
+
     /// True when no DuckDevelop-only extra effect is active (so no `.duckdevelop-fx`
-    /// file needs to be kept on disk).
+    /// file needs to be kept on disk). A bypassed LUT still counts, so switching the LUT
+    /// section off never deletes the photographer's LUT choice.
     public var isEmpty: Bool {
         let hasLUT = (lutPath?.isEmpty == false) && lutIntensity > 0.001
         let hasDepth = depthEffects?.isActive == true

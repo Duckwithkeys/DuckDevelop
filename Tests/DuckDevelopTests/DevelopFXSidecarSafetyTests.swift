@@ -106,4 +106,41 @@ struct DevelopFXSidecarSafetyTests {
         #expect(failures.allowsWrite(for: jpeg))
         #expect(failures.isEmpty)
     }
+
+    @Test("Bypassed LUT keeps its choice on disk but exports no LUT")
+    func bypassedLUTIsKeptButNotExported() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let photo = dir.appendingPathComponent("DSCF0005.RAF")
+        let fxURL = DevelopFXSidecar.sidecarURL(for: photo)
+
+        let bypassed = DevelopFXSidecar(lutPath: "/tmp/film.cube", lutIntensity: 0.7, lutEnabled: false)
+        #expect(bypassed.effectiveLUTPath == nil)
+        // A bypassed LUT alone must not count as empty, or save() would delete the file.
+        #expect(!bypassed.isEmpty)
+        try bypassed.save(for: photo)
+        #expect(FileManager.default.fileExists(atPath: fxURL.path))
+
+        let loaded = try #require(try DevelopFXSidecar.loadThrowing(for: photo))
+        #expect(loaded == bypassed)
+        #expect(loaded.lutPath == "/tmp/film.cube")
+        #expect(loaded.effectiveLUTPath == nil)
+
+        // Turning the section back on restores the LUT for exports.
+        var enabled = loaded
+        enabled.lutEnabled = true
+        #expect(enabled.effectiveLUTPath == "/tmp/film.cube")
+    }
+
+    @Test("Enabled LUT sidecars omit lutEnabled and older files default to enabled")
+    func enabledLUTEncodingIsUnchanged() throws {
+        let fx = DevelopFXSidecar(lutPath: "/tmp/film.cube", lutIntensity: 0.5)
+        let json = try #require(String(data: try JSONEncoder().encode(fx), encoding: .utf8))
+        #expect(!json.contains("lutEnabled"))
+
+        let legacy = Data(#"{"version":1,"lutPath":"/tmp/film.cube","lutIntensity":0.5}"#.utf8)
+        let decoded = try JSONDecoder().decode(DevelopFXSidecar.self, from: legacy)
+        #expect(decoded.lutEnabled)
+        #expect(decoded.effectiveLUTPath == "/tmp/film.cube")
+    }
 }
