@@ -1712,6 +1712,22 @@ struct ExportOptionsSheet: View {
                     .strokeBorder(DuckTheme.cardStroke, lineWidth: 0.75)
             )
 
+            if let proxy = model.activeOversizeProxyInfo {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.yellow)
+                        .padding(.top, 1)
+                    Text("Opened as a \(proxy.proxyW)×\(proxy.proxyH) preview of the \(proxy.origW)×\(proxy.origH) original. Export will try the original file first and fall back to proxy resolution if it exceeds the engine's decode limit.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.yellow.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+
             Rectangle()
                 .fill(Color.white.opacity(0.07))
                 .frame(height: 0.75)

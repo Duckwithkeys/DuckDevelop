@@ -501,6 +501,9 @@ final class DuckDevelopModel {
     var skinRetouchStrokes: [SkinRetouchStrokeFX] = []
 
     var showLicensesSheet: Bool = false
+    /// Non-nil when the currently open photo exceeded RAWmakase's interactive decode limit
+    /// and was opened via a subsampled proxy preview.
+    var activeOversizeProxyInfo: (origW: Int, origH: Int, proxyW: Int, proxyH: Int)? = nil
     private var cachedRetouchFXCG: CGImage? = nil
     private var cachedRetouchFXRGBA: (rgba: Data, width: Int, height: Int)? = nil
     private var retouchFXTask: Task<Void, Never>? = nil
@@ -4543,6 +4546,7 @@ final class DuckDevelopModel {
         cachedMaskProxy = nil
         maskOverlayTask?.cancel()
         exifSummaryLine = ""
+        activeOversizeProxyInfo = nil
         wbExplicitlyEdited = false
         asShotWBValues = [:]
         isLoading = true
@@ -4565,6 +4569,7 @@ final class DuckDevelopModel {
             do {
                 let opened: Opened
                 var proxyNotice: String? = nil
+                var proxyInfo: (origW: Int, origH: Int, proxyW: Int, proxyH: Int)? = nil
                 do {
                     opened = try editor.open(key: key, path: activeURL.path, recipePath: recipePath)
                 } catch let err as EditorError where Self.friendlyMessage(err).localizedCaseInsensitiveContains("too large") {
@@ -4576,13 +4581,16 @@ final class DuckDevelopModel {
                         throw err
                     }
                     opened = try editor.open(key: key, path: proxy.url.path, recipePath: recipePath)
+                    proxyInfo = (proxy.origW, proxy.origH, proxy.proxyW, proxy.proxyH)
                     let mp = Int((Double(proxy.origW) * Double(proxy.origH) / 1_000_000.0).rounded())
                     proxyNotice = "Opened \(proxy.origW)×\(proxy.origH) (\(mp) MP) as \(proxy.proxyW)×\(proxy.proxyH) preview"
                 }
                 let ext = try? editor.extendedState(key: key)
                 let notice = proxyNotice
+                let resolvedProxyInfo = proxyInfo
                 await MainActor.run { [weak self] in
                     guard let self, self.currentKey == key else { return }
+                    self.activeOversizeProxyInfo = resolvedProxyInfo
                     self.apply(state: opened.state)
                     self.extended = ext
                     var baselineWB: [String: Float] = [:]
@@ -6848,6 +6856,16 @@ final class DuckDevelopModel {
         let deband = exportDeband
         let repairOps = appliedRepairOps
         let sourcePhotoURL = pairedSource?.activeURL
+        let oversizeProxy = activeOversizeProxyInfo
+        if oversizeProxy != nil, history?.unsaved == true {
+            saveRecipe(silent: true)
+        }
+        let originalRecipePath: String? = {
+            guard oversizeProxy != nil,
+                  let sidecar = pairedSource?.recipeSidecarURL,
+                  FileManager.default.fileExists(atPath: sidecar.path) else { return nil }
+            return sidecar.path
+        }()
         let isRAW = (pairedSource?.active == .raw && pairedSource?.rawURL != nil)
         let runJPEGDenoise = !isRAW && jpegDenoiseEnabled && jpegDenoiseStrength > 0.001
         let jpegDenoiseStr = jpegDenoiseStrength
@@ -6880,8 +6898,28 @@ final class DuckDevelopModel {
                 try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
 
                 if !needsPostPass {
-                    // Direct 100% native RAWmakase export reusing `snap.image()` in RAM (zero second RAW demosaic!)
-                    let notice = try snap.exportWithOptions(path: dest.path, quality: quality, sdrRenditionMode: sdrMode)
+                    // When an oversize photo was opened via a proxy, attempt full-resolution export
+                    // from the original file first; fall back to the proxy snapshot with a notice
+                    // only if RAWmakase's decode limit rejects the original.
+                    var notice: String? = nil
+                    if let oversizeProxy, let origURL = sourcePhotoURL {
+                        do {
+                            notice = try editor.exportPhotoDirect(
+                                path: origURL.path,
+                                recipePath: originalRecipePath,
+                                targetPath: dest.path,
+                                quality: quality,
+                                sdrRenditionMode: sdrMode
+                            )
+                        } catch let err as EditorError where Self.friendlyMessage(err).localizedCaseInsensitiveContains("too large") {
+                            let snapNotice = try snap.exportWithOptions(path: dest.path, quality: quality, sdrRenditionMode: sdrMode)
+                            let proxyFallback = "Exported at \(oversizeProxy.proxyW)×\(oversizeProxy.proxyH) proxy resolution (original \(oversizeProxy.origW)×\(oversizeProxy.origH) exceeds decode limit)"
+                            notice = [snapNotice, proxyFallback].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: "; ")
+                        }
+                    } else {
+                        // Direct 100% native RAWmakase export reusing `snap.image()` in RAM (zero second RAW demosaic!)
+                        notice = try snap.exportWithOptions(path: dest.path, quality: quality, sdrRenditionMode: sdrMode)
+                    }
                     guard FileManager.default.fileExists(atPath: dest.path) else {
                         throw NSError(domain: "DuckDevelopExport", code: -4, userInfo: [
                             NSLocalizedDescriptionKey: "Export finished but output file was not found at \(dest.lastPathComponent)."
@@ -6916,11 +6954,31 @@ final class DuckDevelopModel {
                     let intermediateURL = FileManager.default.temporaryDirectory
                         .appendingPathComponent("dd-export-\(UUID().uuidString).tif")
                     defer { try? FileManager.default.removeItem(at: intermediateURL) }
-                    exportNotice = try snap.exportWithOptions(
-                        path: intermediateURL.path,
-                        quality: quality,
-                        sdrRenditionMode: sdrMode
-                    )
+                    if let oversizeProxy, let origURL = sourcePhotoURL {
+                        do {
+                            exportNotice = try editor.exportPhotoDirect(
+                                path: origURL.path,
+                                recipePath: originalRecipePath,
+                                targetPath: intermediateURL.path,
+                                quality: quality,
+                                sdrRenditionMode: sdrMode
+                            )
+                        } catch let err as EditorError where Self.friendlyMessage(err).localizedCaseInsensitiveContains("too large") {
+                            let snapNotice = try snap.exportWithOptions(
+                                path: intermediateURL.path,
+                                quality: quality,
+                                sdrRenditionMode: sdrMode
+                            )
+                            let proxyFallback = "Exported at \(oversizeProxy.proxyW)×\(oversizeProxy.proxyH) proxy resolution (original \(oversizeProxy.origW)×\(oversizeProxy.origH) exceeds decode limit)"
+                            exportNotice = [snapNotice, proxyFallback].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: "; ")
+                        }
+                    } else {
+                        exportNotice = try snap.exportWithOptions(
+                            path: intermediateURL.path,
+                            quality: quality,
+                            sdrRenditionMode: sdrMode
+                        )
+                    }
                     guard let srcImg = CGImageSourceCreateWithURL(intermediateURL as CFURL, nil),
                           let decoded = CGImageSourceCreateImageAtIndex(srcImg, 0, nil),
                           let extracted = OnnxImageHelpers.extractRGBA(from: decoded) else {
@@ -6935,7 +6993,20 @@ final class DuckDevelopModel {
                     workW = decoded.width
                     workH = decoded.height
                 } else {
-                    let rendered = try snap.renderFullRgba8()
+                    let rendered: ProcessedRgbaImage
+                    if let oversizeProxy, let origURL = sourcePhotoURL {
+                        do {
+                            rendered = try editor.renderPhotoDirectRgba8(
+                                path: origURL.path,
+                                recipePath: originalRecipePath
+                            )
+                        } catch let err as EditorError where Self.friendlyMessage(err).localizedCaseInsensitiveContains("too large") {
+                            rendered = try snap.renderFullRgba8()
+                            exportNotice = "Exported at \(oversizeProxy.proxyW)×\(oversizeProxy.proxyH) proxy resolution (original \(oversizeProxy.origW)×\(oversizeProxy.origH) exceeds decode limit)"
+                        }
+                    } else {
+                        rendered = try snap.renderFullRgba8()
+                    }
                     workRGBA = rendered.rgba
                     workW = Int(rendered.width)
                     workH = Int(rendered.height)
