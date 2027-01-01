@@ -4167,36 +4167,57 @@ final class DuckDevelopModel {
             return
         }
         let targetSource = filmstrip[idx].source
+        let fm = FileManager.default
+        var failures: [String] = []
+
+        // Recipe: merge into the target's .duckdevelop, but never replace one we cannot parse.
         if let sidecarURL = targetSource.recipeSidecarURL,
            let templateRoot = copied.sanitizedRecipeDict,
-           let copiedRecipe = templateRoot["recipe"] as? [String: Any] {
-            var destRoot: [String: Any]
-            if let existingData = try? Data(contentsOf: sidecarURL),
-               let existingObj = try? JSONSerialization.jsonObject(with: existingData) as? [String: Any],
-               var existingRecipe = existingObj["recipe"] as? [String: Any] {
-                for (k, v) in copiedRecipe {
-                    existingRecipe[k] = v
-                }
-                destRoot = existingObj
-                destRoot["recipe"] = existingRecipe
-            } else {
-                destRoot = templateRoot
-            }
-            if let outData = try? JSONSerialization.data(withJSONObject: destRoot, options: [.prettyPrinted, .sortedKeys]) {
-                try? outData.write(to: sidecarURL, options: .atomic)
-                notifyDuckSortEdited(sidecarURL: sidecarURL, removed: false)
+           templateRoot["recipe"] is [String: Any] {
+            do {
+                let existingData = fm.fileExists(atPath: sidecarURL.path) ? try Data(contentsOf: sidecarURL) : nil
+                let destRoot = try RecipePasteMerger.merge(
+                    existingData: existingData,
+                    templateRoot: templateRoot,
+                    targetName: sidecarURL.lastPathComponent
+                )
+                let outData = try JSONSerialization.data(withJSONObject: destRoot, options: [.prettyPrinted, .sortedKeys])
+                try outData.write(to: sidecarURL, options: .atomic)
+                notifyDuckSortEdited(sidecarURL: sidecarURL, removed: false, photoURL: targetSource.activeURL)
+            } catch {
+                // Skip this target entirely so its recipe and FX stay as they were.
+                statusBanner = "Skipped \(targetSource.baseName): \(error.localizedDescription)"
+                return
             }
         }
+
+        // FX: merge into the existing .duckdevelop-fx and write it for every RAW/JPEG
+        // companion, matching saveFXSidecar. An unreadable FX sidecar is left untouched.
         if let primaryURL = targetSource.activeURL ?? targetSource.rawURL ?? targetSource.jpegURL {
-            var fx = DevelopFXSidecar.load(for: primaryURL) ?? DevelopFXSidecar()
-            fx.lutPath = copied.lutPath
-            fx.lutIntensity = copied.lutIntensity
-            fx.jpegDenoiseEnabled = copied.jpegDenoiseEnabled
-            fx.jpegDenoiseStrength = copied.jpegDenoiseStrength
-            try? fx.save(for: primaryURL)
+            do {
+                var fx = try DevelopFXSidecar.loadThrowing(for: primaryURL) ?? DevelopFXSidecar()
+                fx.lutPath = copied.lutPath
+                fx.lutIntensity = copied.lutIntensity
+                fx.jpegDenoiseEnabled = copied.jpegDenoiseEnabled
+                fx.jpegDenoiseStrength = copied.jpegDenoiseStrength
+                for u in Set([targetSource.activeURL, targetSource.rawURL, targetSource.jpegURL].compactMap { $0 }) {
+                    do {
+                        try fx.save(for: u)
+                    } catch {
+                        failures.append("\(DevelopFXSidecar.sidecarURL(for: u).lastPathComponent): \(error.localizedDescription)")
+                    }
+                }
+            } catch {
+                failures.append("\(DevelopFXSidecar.sidecarURL(for: primaryURL).lastPathComponent) could not be read, so effects were not pasted")
+            }
         }
-        filmstrip[idx].hasEditSidecar = true
-        statusBanner = "Pasted adjustments to \(targetSource.baseName)"
+
+        filmstrip[idx].hasEditSidecar = Self.hasEditSidecarOnDisk(for: targetSource)
+        if failures.isEmpty {
+            statusBanner = "Pasted adjustments to \(targetSource.baseName)"
+        } else {
+            statusBanner = "Pasted adjustments to \(targetSource.baseName), but: \(failures.joined(separator: "; "))"
+        }
     }
 
     private func loadFilmstripItem(at idx: Int) {
@@ -6598,12 +6619,12 @@ final class DuckDevelopModel {
         }
     }
 
-    private func notifyDuckSortEdited(sidecarURL: URL, removed: Bool) {
+    private func notifyDuckSortEdited(sidecarURL: URL, removed: Bool, photoURL: URL? = nil) {
         var info: [String: Any] = [
             "sidecarPath": sidecarURL.path,
             "removed": removed,
         ]
-        if let photoPath = pairedSource?.activeURL?.path {
+        if let photoPath = (photoURL ?? pairedSource?.activeURL)?.path {
             info["photoPath"] = photoPath
         }
         DistributedNotificationCenter.default().postNotificationName(
