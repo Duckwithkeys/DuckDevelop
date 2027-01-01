@@ -142,7 +142,7 @@ public enum DebandLevel: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public enum RepairMode: String, CaseIterable, Identifiable, Sendable {
+public enum RepairMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case aiRemove = "AI Remove (LaMa)"
     case clone = "Clone Stamp"
 

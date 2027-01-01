@@ -146,6 +146,73 @@ public struct SkinRetouchStrokeFX: Codable, Equatable, Sendable {
     }
 }
 
+public struct RepairStrokeFX: Codable, Equatable, Sendable {
+    /// Interleaved normalized image coordinates `[x0, y0, x1, y1, ...]` in `0...1`.
+    public var pointsXY: [Float]
+    public var erase: Bool
+    public var radiusFraction: Float
+
+    public init(pointsXY: [Float], erase: Bool = false, radiusFraction: Float = 0.012) {
+        self.pointsXY = pointsXY
+        self.erase = erase
+        self.radiusFraction = radiusFraction
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case pointsXY, erase, radiusFraction
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pointsXY = try c.decodeIfPresent([Float].self, forKey: .pointsXY) ?? []
+        erase = try c.decodeIfPresent(Bool.self, forKey: .erase) ?? false
+        radiusFraction = try c.decodeIfPresent(Float.self, forKey: .radiusFraction) ?? 0.012
+    }
+}
+
+public struct RepairOpFX: Codable, Equatable, Sendable {
+    public var mode: RepairMode
+    public var strokes: [RepairStrokeFX]
+    public var radiusFraction: Float
+    public var feather: Float
+    public var opacity: Float
+    public var cloneSourceX: Float?
+    public var cloneSourceY: Float?
+
+    public init(
+        mode: RepairMode,
+        strokes: [RepairStrokeFX],
+        radiusFraction: Float = 0.012,
+        feather: Float = 0.45,
+        opacity: Float = 1.0,
+        cloneSourceX: Float? = nil,
+        cloneSourceY: Float? = nil
+    ) {
+        self.mode = mode
+        self.strokes = strokes
+        self.radiusFraction = radiusFraction
+        self.feather = feather
+        self.opacity = opacity
+        self.cloneSourceX = cloneSourceX
+        self.cloneSourceY = cloneSourceY
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case mode, strokes, radiusFraction, feather, opacity, cloneSourceX, cloneSourceY
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try c.decodeIfPresent(RepairMode.self, forKey: .mode) ?? .aiRemove
+        strokes = try c.decodeIfPresent([RepairStrokeFX].self, forKey: .strokes) ?? []
+        radiusFraction = try c.decodeIfPresent(Float.self, forKey: .radiusFraction) ?? 0.012
+        feather = try c.decodeIfPresent(Float.self, forKey: .feather) ?? 0.45
+        opacity = try c.decodeIfPresent(Float.self, forKey: .opacity) ?? 1.0
+        cloneSourceX = try c.decodeIfPresent(Float.self, forKey: .cloneSourceX)
+        cloneSourceY = try c.decodeIfPresent(Float.self, forKey: .cloneSourceY)
+    }
+}
+
 public struct DevelopFXSidecar: Codable, Equatable, Sendable {
     public var version: Int = 1
 
@@ -166,6 +233,9 @@ public struct DevelopFXSidecar: Codable, Equatable, Sendable {
     // Phase 4: Frequency-Separation Skin Retouch
     public var skinRetouchStrokes: [SkinRetouchStrokeFX]? = nil
 
+    // Repair (AI Remove / Clone Stamp) operations in normalized image coordinates
+    public var repairOps: [RepairOpFX]? = nil
+
     public init(
         version: Int = 1,
         lutPath: String? = nil,
@@ -174,7 +244,8 @@ public struct DevelopFXSidecar: Codable, Equatable, Sendable {
         jpegDenoiseEnabled: Bool = false,
         jpegDenoiseStrength: Float = 0.75,
         depthEffects: DepthEffectsFX? = nil,
-        skinRetouchStrokes: [SkinRetouchStrokeFX]? = nil
+        skinRetouchStrokes: [SkinRetouchStrokeFX]? = nil,
+        repairOps: [RepairOpFX]? = nil
     ) {
         self.version = version
         self.lutPath = lutPath
@@ -184,11 +255,12 @@ public struct DevelopFXSidecar: Codable, Equatable, Sendable {
         self.jpegDenoiseStrength = jpegDenoiseStrength
         self.depthEffects = depthEffects
         self.skinRetouchStrokes = skinRetouchStrokes
+        self.repairOps = repairOps
     }
 
     private enum CodingKeys: String, CodingKey {
         case version, lutPath, lutIntensity, lutEnabled, jpegDenoiseEnabled, jpegDenoiseStrength
-        case depthEffects, skinRetouchStrokes
+        case depthEffects, skinRetouchStrokes, repairOps
     }
 
     /// Tolerant decoder: older or partial sidecars (for example written by an earlier
@@ -204,6 +276,7 @@ public struct DevelopFXSidecar: Codable, Equatable, Sendable {
         jpegDenoiseStrength = try c.decodeIfPresent(Float.self, forKey: .jpegDenoiseStrength) ?? 0.75
         depthEffects = try c.decodeIfPresent(DepthEffectsFX.self, forKey: .depthEffects)
         skinRetouchStrokes = try c.decodeIfPresent([SkinRetouchStrokeFX].self, forKey: .skinRetouchStrokes)
+        repairOps = try c.decodeIfPresent([RepairOpFX].self, forKey: .repairOps)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -217,6 +290,9 @@ public struct DevelopFXSidecar: Codable, Equatable, Sendable {
         try c.encode(jpegDenoiseStrength, forKey: .jpegDenoiseStrength)
         try c.encodeIfPresent(depthEffects, forKey: .depthEffects)
         try c.encodeIfPresent(skinRetouchStrokes, forKey: .skinRetouchStrokes)
+        if let ops = repairOps, !ops.isEmpty {
+            try c.encode(ops, forKey: .repairOps)
+        }
     }
 
     /// The LUT an export should apply: `nil` when there is no LUT, its intensity is zero,
@@ -233,7 +309,8 @@ public struct DevelopFXSidecar: Codable, Equatable, Sendable {
         let hasLUT = (lutPath?.isEmpty == false) && lutIntensity > 0.001
         let hasDepth = depthEffects?.isActive == true
         let hasSkin = !(skinRetouchStrokes?.isEmpty ?? true)
-        return !hasLUT && !jpegDenoiseEnabled && !hasDepth && !hasSkin
+        let hasRepairs = !(repairOps?.isEmpty ?? true)
+        return !hasLUT && !jpegDenoiseEnabled && !hasDepth && !hasSkin && !hasRepairs
     }
 
     public static func sidecarURL(for photoURL: URL) -> URL {

@@ -142,5 +142,62 @@ struct DevelopFXSidecarSafetyTests {
         let decoded = try JSONDecoder().decode(DevelopFXSidecar.self, from: legacy)
         #expect(decoded.lutEnabled)
         #expect(decoded.effectiveLUTPath == "/tmp/film.cube")
+        #expect(decoded.repairOps == nil)
+    }
+
+    @Test("Repair ops round-trip in .duckdevelop-fx and keep sidecar non-empty")
+    func repairOpsRoundTripAndBackwardCompat() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let photo = dir.appendingPathComponent("DSCF0006.RAF")
+
+        let aiOp = RepairOpFX(
+            mode: .aiRemove,
+            strokes: [
+                RepairStrokeFX(pointsXY: [0.1, 0.2, 0.3, 0.4], erase: false, radiusFraction: 0.02),
+                RepairStrokeFX(pointsXY: [0.25, 0.35], erase: true, radiusFraction: 0.015)
+            ],
+            radiusFraction: 0.02,
+            feather: 0.45,
+            opacity: 1.0
+        )
+        let cloneOp = RepairOpFX(
+            mode: .clone,
+            strokes: [
+                RepairStrokeFX(pointsXY: [0.6, 0.7, 0.65, 0.72], erase: false, radiusFraction: 0.03)
+            ],
+            radiusFraction: 0.03,
+            feather: 0.5,
+            opacity: 0.85,
+            cloneSourceX: 0.4,
+            cloneSourceY: 0.45
+        )
+        let fx = DevelopFXSidecar(repairOps: [aiOp, cloneOp])
+        #expect(!fx.isEmpty)
+        try fx.save(for: photo)
+
+        let loaded = try #require(try DevelopFXSidecar.loadThrowing(for: photo))
+        #expect(loaded == fx)
+        #expect(loaded.repairOps?.count == 2)
+        #expect(loaded.repairOps?[0].mode == .aiRemove)
+        #expect(loaded.repairOps?[0].strokes.count == 2)
+        #expect(loaded.repairOps?[1].mode == .clone)
+        #expect(loaded.repairOps?[1].cloneSourceX == 0.4)
+        #expect(loaded.repairOps?[1].cloneSourceY == 0.45)
+
+        // Empty repairOps array counts as empty and removes sidecar on save
+        let cleared = DevelopFXSidecar(repairOps: [])
+        #expect(cleared.isEmpty)
+        try cleared.save(for: photo)
+        #expect(!FileManager.default.fileExists(atPath: DevelopFXSidecar.sidecarURL(for: photo).path))
+
+        // Partial repairOp JSON missing optional tuning keys still decodes cleanly
+        let partialJSON = Data(#"{"version":1,"repairOps":[{"strokes":[{"pointsXY":[0.5,0.5]}]}]}"#.utf8)
+        let partial = try JSONDecoder().decode(DevelopFXSidecar.self, from: partialJSON)
+        let op = try #require(partial.repairOps?.first)
+        #expect(op.mode == .aiRemove)
+        #expect(op.strokes.first?.pointsXY == [0.5, 0.5])
+        #expect(op.strokes.first?.erase == false)
+        #expect(op.opacity == 1.0)
     }
 }

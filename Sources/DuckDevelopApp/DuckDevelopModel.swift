@@ -533,7 +533,8 @@ final class DuckDevelopModel {
             jpegDenoiseEnabled: jpegDenoiseEnabled,
             jpegDenoiseStrength: jpegDenoiseStrength,
             depthEffects: depthFX.isActive ? depthFX : nil,
-            skinRetouchStrokes: skinRetouchStrokes.isEmpty ? nil : skinRetouchStrokes
+            skinRetouchStrokes: skinRetouchStrokes.isEmpty ? nil : skinRetouchStrokes,
+            repairOps: appliedRepairOps.isEmpty ? nil : appliedRepairOps.map(Self.makeRepairOpFX)
         )
     }
 
@@ -637,6 +638,8 @@ final class DuckDevelopModel {
                 skinStrength = last.strength
                 skinTexturePreserve = last.texturePreserve
             }
+            appliedRepairOps = (fx.repairOps ?? []).map(Self.makeAppliedRepairOp)
+            canUndoRepair = !appliedRepairOps.isEmpty
             if !fx.lutEnabled, fx.lutPath?.isEmpty == false {
                 // Saved while the LUT section was off: reopen it bypassed, keeping the LUT.
                 disabledPanels.insert("lut")
@@ -651,6 +654,8 @@ final class DuckDevelopModel {
             jpegDenoiseStrength = 0.75
             depthFX = DepthEffectsFX()
             skinRetouchStrokes = []
+            appliedRepairOps = []
+            canUndoRepair = false
         }
     }
 
@@ -1389,6 +1394,61 @@ final class DuckDevelopModel {
         let cloneSource: CGPoint?
     }
 
+    nonisolated static func makeRepairOpFX(_ op: AppliedRepairOp) -> RepairOpFX {
+        let fxStrokes = op.strokes.map { stroke in
+            var xy: [Float] = []
+            xy.reserveCapacity(stroke.points.count * 2)
+            for pt in stroke.points {
+                xy.append(Float(pt.x))
+                xy.append(Float(pt.y))
+            }
+            return RepairStrokeFX(
+                pointsXY: xy,
+                erase: stroke.erase,
+                radiusFraction: Float(stroke.radiusFraction)
+            )
+        }
+        return RepairOpFX(
+            mode: op.mode,
+            strokes: fxStrokes,
+            radiusFraction: Float(op.radiusFraction),
+            feather: Float(op.feather),
+            opacity: Float(op.opacity),
+            cloneSourceX: op.cloneSource.map { Float($0.x) },
+            cloneSourceY: op.cloneSource.map { Float($0.y) }
+        )
+    }
+
+    nonisolated static func makeAppliedRepairOp(_ fx: RepairOpFX) -> AppliedRepairOp {
+        let strokes = fx.strokes.map { s -> RepairStroke in
+            var pts: [CGPoint] = []
+            let pairCount = s.pointsXY.count / 2
+            pts.reserveCapacity(pairCount)
+            for i in 0..<pairCount {
+                pts.append(CGPoint(x: CGFloat(s.pointsXY[i * 2]), y: CGFloat(s.pointsXY[i * 2 + 1])))
+            }
+            return RepairStroke(
+                points: pts,
+                erase: s.erase,
+                radiusFraction: CGFloat(s.radiusFraction)
+            )
+        }
+        let cloneSource: CGPoint? = {
+            if let sx = fx.cloneSourceX, let sy = fx.cloneSourceY {
+                return CGPoint(x: CGFloat(sx), y: CGFloat(sy))
+            }
+            return nil
+        }()
+        return AppliedRepairOp(
+            mode: fx.mode,
+            strokes: strokes,
+            radiusFraction: CGFloat(fx.radiusFraction),
+            feather: CGFloat(fx.feather),
+            opacity: CGFloat(fx.opacity),
+            cloneSource: cloneSource
+        )
+    }
+
     var cloneSourcePoint: CGPoint? = nil
     var isApplyingRepair = false
     var canUndoRepair = false
@@ -1404,15 +1464,65 @@ final class DuckDevelopModel {
         repairStrokes.removeAll()
     }
 
+    private func replayPersistedRepairsOnPreview() {
+        guard !appliedRepairOps.isEmpty else {
+            repairReplayTask?.cancel()
+            recompositePreviewFX()
+            return
+        }
+        guard let baseCG = ensureBaseRenderedCG() else { return }
+        let ops = appliedRepairOps
+        let expectedKey = currentKey
+        repairReplayTask?.cancel()
+        repairReplayTask = Task.detached(priority: .userInitiated) {
+            var cg = baseCG
+            for op in ops {
+                guard !Task.isCancelled else { return }
+                switch op.mode {
+                case .aiRemove:
+                    if let healed = try? await RepairService.applyLaMa(
+                        to: cg, strokes: op.strokes, radiusFraction: op.radiusFraction
+                    ) {
+                        cg = healed
+                    }
+                case .clone:
+                    if let src = op.cloneSource {
+                        cg = RepairService.applyCloneStamp(
+                            to: cg,
+                            sourceNormalized: src,
+                            strokes: op.strokes,
+                            radiusFraction: op.radiusFraction,
+                            feather: op.feather,
+                            opacity: op.opacity
+                        )
+                    }
+                }
+            }
+            guard !Task.isCancelled else { return }
+            let repaired = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            await MainActor.run { [weak self] in
+                guard let self, self.currentKey == expectedKey, !self.appliedRepairOps.isEmpty else { return }
+                self.previewImage = repaired
+                self.previewBuffer = nil
+            }
+        }
+    }
+
     func undoLastRepair() {
-        guard let prev = repairUndoStack.popLast() else { return }
+        guard !appliedRepairOps.isEmpty || !repairUndoStack.isEmpty else { return }
+        let prev = repairUndoStack.popLast()
         if !appliedRepairOps.isEmpty { appliedRepairOps.removeLast() }
-        canUndoRepair = !repairUndoStack.isEmpty
-        previewImage = prev
-        previewBuffer = nil
+        canUndoRepair = !appliedRepairOps.isEmpty || !repairUndoStack.isEmpty
         regionImage = nil
         regionBuffer = nil
         regionRectNormalized = nil
+        saveFXSidecar()
+        if let prev {
+            previewImage = prev
+            previewBuffer = nil
+        } else {
+            replayPersistedRepairsOnPreview()
+        }
         statusBanner = "Undid last repair"
     }
 
@@ -1493,6 +1603,7 @@ final class DuckDevelopModel {
                     }
                     self.repairStrokes.removeAll()
                     self.isApplyingRepair = false
+                    self.saveFXSidecar()
                     self.recordHistory(mode == .aiRemove ? "AI Remove (LaMa)" : "Clone Stamp", domain: .repair)
                     if mode == .aiRemove {
                         self.statusBanner = "AI Remove applied"
@@ -5068,6 +5179,7 @@ final class DuckDevelopModel {
         repairStrokes.removeAll()
         repairUndoStack.removeAll()
         appliedRepairOps.removeAll()
+        repairRedoOps.removeAll()
         canUndoRepair = false
         cloneSourcePoint = nil
         regionImage = nil
@@ -6467,14 +6579,18 @@ final class DuckDevelopModel {
             refreshExtended()
             revalidateMaskSelection()
         case .repair:
-            if let prevImg = repairUndoStack.popLast() {
-                previewImage = prevImg
-                previewBuffer = nil
-            }
+            let prevImg = repairUndoStack.popLast()
             if let poppedOp = appliedRepairOps.popLast() {
                 repairRedoOps.append(poppedOp)
             }
-            canUndoRepair = !repairUndoStack.isEmpty
+            canUndoRepair = !appliedRepairOps.isEmpty || !repairUndoStack.isEmpty
+            saveFXSidecar()
+            if let prevImg {
+                previewImage = prevImg
+                previewBuffer = nil
+            } else {
+                replayPersistedRepairsOnPreview()
+            }
         case .fx, .metadata:
             break
         }
@@ -6513,8 +6629,9 @@ final class DuckDevelopModel {
                     repairUndoStack.append(curImg)
                 }
                 appliedRepairOps.append(redoOp)
-                canUndoRepair = !repairUndoStack.isEmpty
-                recompositePreviewFX()
+                canUndoRepair = !appliedRepairOps.isEmpty || !repairUndoStack.isEmpty
+                saveFXSidecar()
+                replayPersistedRepairsOnPreview()
             }
         case .fx:
             restoreFXSnapshot(steppedEntry.fxSnapshot)
@@ -7125,8 +7242,10 @@ final class DuckDevelopModel {
         let skinStrokes = (fx?.skinRetouchStrokes ?? []).map {
             SkinRetouchStrokeFfi(radius: $0.radius, strength: $0.strength, texturePreserve: $0.texturePreserve, pointsXy: $0.pointsXY)
         }
+        let repairOps = (fx?.repairOps ?? []).map(Self.makeAppliedRepairOp)
 
         let needsPostPass = format == .heif
+            || !repairOps.isEmpty
             || !skinStrokes.isEmpty
             || runJPEGDenoise
             || runDepth
@@ -7190,6 +7309,33 @@ final class DuckDevelopModel {
             baseMetadata = Self.readSourceImageMetadata(from: photoURL, targetWidth: workW, targetHeight: workH)
         }
 
+        if !repairOps.isEmpty {
+            for op in repairOps {
+                switch op.mode {
+                case .aiRemove:
+                    try await RepairService.applyLaMaInPlace(
+                        rgba: &workRGBA,
+                        width: workW,
+                        height: workH,
+                        strokes: op.strokes,
+                        radiusFraction: op.radiusFraction
+                    )
+                case .clone:
+                    if let src = op.cloneSource {
+                        RepairService.applyCloneStampInPlace(
+                            rgba: &workRGBA,
+                            width: workW,
+                            height: workH,
+                            sourceNormalized: src,
+                            strokes: op.strokes,
+                            radiusFraction: op.radiusFraction,
+                            feather: op.feather,
+                            opacity: op.opacity
+                        )
+                    }
+                }
+            }
+        }
         if !skinStrokes.isEmpty {
             try applySkinRetouchStrokes(
                 rgba: &workRGBA,
