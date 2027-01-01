@@ -151,6 +151,7 @@ final class AppUpdateService: ObservableObject {
         state = .downloading(release: release)
 
         let targetAppURL = Bundle.main.bundleURL
+        let targetParent = targetAppURL.deletingLastPathComponent()
         let expectedBundleID = Bundle.main.bundleIdentifier ?? "com.duckwithkeys.DuckDevelop"
         let installedVersion = currentVersionString
         let releaseTag = release.tagName
@@ -158,7 +159,9 @@ final class AppUpdateService: ObservableObject {
             .appendingPathComponent("DuckDevelopUpdate-\(UUID().uuidString)", isDirectory: true)
         let dmgPath = workDir.appendingPathComponent("DuckDevelop.dmg")
         let mountDir = workDir.appendingPathComponent("mount", isDirectory: true)
-        let stagedAppURL = workDir.appendingPathComponent("DuckDevelop.app", isDirectory: true)
+        // Stage in the same parent directory as targetAppURL so mv is an atomic same-volume rename.
+        let stagedAppURL = targetParent
+            .appendingPathComponent(".DuckDevelop.app.update-\(UUID().uuidString)", isDirectory: true)
 
         do {
             try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
@@ -212,7 +215,8 @@ final class AppUpdateService: ObservableObject {
                 )
             }.value
 
-            // Spawn a detached helper that waits for this PID to exit, swaps the bundle, and relaunches.
+            // Spawn a detached helper that waits for this PID to exit, re-verifies the staged bundle,
+            // performs an atomic same-volume swap, and restores the backup if relaunch fails.
             let pid = ProcessInfo.processInfo.processIdentifier
             let script = """
             PID="$1"
@@ -220,21 +224,36 @@ final class AppUpdateService: ObservableObject {
             TARGET="$3"
             WORKDIR="$4"
             BACKUP="${TARGET}.previous.$$"
+            FAILED="${TARGET}.failed.$$"
 
             while kill -0 "$PID" 2>/dev/null; do
                 sleep 0.2
             done
 
+            if ! /usr/bin/codesign --verify --deep --strict "$STAGED" >/dev/null 2>&1; then
+                rm -rf "$STAGED" "$WORKDIR"
+                exit 1
+            fi
+
             if mv "$TARGET" "$BACKUP"; then
                 if mv "$STAGED" "$TARGET"; then
-                    rm -rf "$BACKUP" "$WORKDIR"
-                    open -n "$TARGET"
-                    exit 0
+                    if open -n "$TARGET"; then
+                        rm -rf "$BACKUP" "$WORKDIR"
+                        exit 0
+                    fi
+                    mv "$TARGET" "$FAILED" 2>/dev/null || rm -rf "$TARGET"
+                    if [ ! -e "$TARGET" ]; then
+                        mv "$BACKUP" "$TARGET"
+                    fi
+                    rm -rf "$FAILED" "$STAGED" "$WORKDIR"
+                    exit 1
                 else
-                    mv "$BACKUP" "$TARGET"
+                    if [ ! -e "$TARGET" ]; then
+                        mv "$BACKUP" "$TARGET"
+                    fi
                 fi
             fi
-            rm -rf "$WORKDIR"
+            rm -rf "$STAGED" "$WORKDIR"
             exit 1
             """
 
@@ -247,9 +266,11 @@ final class AppUpdateService: ObservableObject {
 
             NSApp.terminate(nil)
         } catch let validationError as AppUpdateValidationError {
+            try? FileManager.default.removeItem(at: stagedAppURL)
             try? FileManager.default.removeItem(at: workDir)
             state = .failed(message: validationError.localizedDescription)
         } catch {
+            try? FileManager.default.removeItem(at: stagedAppURL)
             try? FileManager.default.removeItem(at: workDir)
             state = .failed(message: "Could not install \(release.tagName) automatically. Use Download DMG or GitHub Releases instead.")
         }
