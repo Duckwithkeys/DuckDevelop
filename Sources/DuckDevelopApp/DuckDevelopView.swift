@@ -1727,8 +1727,10 @@ struct ExportOptionsSheet: View {
                     Button("Export All (\(model.filmstrip.count))…") {
                         let fmt = model.exportFormat
                         let q = UInt8(model.exportQuality)
+                        let deband = model.exportDeband
+                        let superRes = model.exportSuperRes
                         dismiss()
-                        model.exportAllFilmstrip(format: fmt, quality: q)
+                        model.exportAllFilmstrip(format: fmt, quality: q, deband: deband, superRes: superRes)
                     }
                     .buttonStyle(.bordered)
                     .disabled(model.exportSuperRes != .off && !aiModels.isInstalled(.superResolution))

@@ -7130,7 +7130,12 @@ final class DuckDevelopModel {
         }
     }
 
-    func exportAllFilmstrip(format: ExportFormat, quality: UInt8) {
+    func exportAllFilmstrip(
+        format: ExportFormat,
+        quality: UInt8,
+        deband: DebandLevel? = nil,
+        superRes: SuperResolutionMode? = nil
+    ) {
         guard !filmstrip.isEmpty else { return }
         if history?.unsaved == true { saveRecipe() }
         let panel = NSOpenPanel()
@@ -7142,6 +7147,8 @@ final class DuckDevelopModel {
 
         let items = filmstrip.map { $0.source }
         let sdrMode = UInt8(clamping: sdrRenditionMode)
+        let exportDebandLevel = deband ?? exportDeband
+        let exportSuperResMode = superRes ?? exportSuperRes
         isExporting = true
         statusBanner = "Batch exporting \(items.count) photos..."
         let onProgress: @Sendable (Int, Int) -> Void = { [weak self] done, total in
@@ -7158,6 +7165,8 @@ final class DuckDevelopModel {
                 format: format,
                 quality: quality,
                 sdrRenditionMode: sdrMode,
+                deband: exportDebandLevel,
+                superRes: exportSuperResMode,
                 onProgress: onProgress
             )
             await MainActor.run {
@@ -7225,7 +7234,9 @@ final class DuckDevelopModel {
         destURL: URL,
         format: ExportFormat,
         quality: UInt8,
-        sdrRenditionMode: UInt8 = UInt8(clamping: UserDefaults.standard.integer(forKey: "duckdevelop.sdrRenditionMode"))
+        sdrRenditionMode: UInt8 = UInt8(clamping: UserDefaults.standard.integer(forKey: "duckdevelop.sdrRenditionMode")),
+        deband: DebandLevel = .off,
+        superRes: SuperResolutionMode = .off
     ) async throws {
         // Propagate a damaged .duckdevelop-fx instead of silently exporting without effects.
         let fx = try DevelopFXSidecar.loadThrowing(for: photoURL)
@@ -7250,6 +7261,8 @@ final class DuckDevelopModel {
             || runJPEGDenoise
             || runDepth
             || (lut != nil && lutStr > 0.001)
+            || deband != .off
+            || superRes != .off
 
         let fm = FileManager.default
         try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -7378,6 +7391,25 @@ final class DuckDevelopModel {
                 intensity: lutStr
             )
         }
+        if deband != .off {
+            workRGBA = DebandFilter.applyToRGBA(
+                rgba: workRGBA,
+                width: workW,
+                height: workH,
+                level: deband
+            )
+        }
+        if superRes != .off {
+            let sr = try await SuperResolutionService.upscaleRGBA(
+                rgba: workRGBA,
+                width: workW,
+                height: workH,
+                mode: superRes
+            )
+            workRGBA = sr.rgba
+            workW = sr.width
+            workH = sr.height
+        }
 
         if format == .jxl {
             try encodeRgba8Jxl(
@@ -7405,6 +7437,8 @@ final class DuckDevelopModel {
         format: ExportFormat,
         quality: UInt8,
         sdrRenditionMode: UInt8,
+        deband: DebandLevel = .off,
+        superRes: SuperResolutionMode = .off,
         onProgress: @escaping @Sendable (Int, Int) -> Void
     ) async -> (succeeded: Int, failed: Int) {
         let batchEditor: Editor
@@ -7464,7 +7498,9 @@ final class DuckDevelopModel {
                                 destURL: destURL,
                                 format: format,
                                 quality: quality,
-                                sdrRenditionMode: sdrRenditionMode
+                                sdrRenditionMode: sdrRenditionMode,
+                                deband: deband,
+                                superRes: superRes
                             )
                             return true
                         } catch {
