@@ -7126,12 +7126,14 @@ final class DuckDevelopModel {
 
                 let finalMeta = Self.updatedDimensionsMetadata(baseMetadata, width: workW, height: workH)
                 if format == .jxl {
-                    try encodeRgba8Jxl(
+                    try Self.writeJXLWithMetadata(
                         rgba: workRGBA,
-                        width: UInt32(workW),
-                        height: UInt32(workH),
-                        path: dest.path,
-                        quality: quality
+                        width: workW,
+                        height: workH,
+                        to: dest,
+                        quality: quality,
+                        metadata: finalMeta,
+                        sourceURL: sourcePhotoURL
                     )
                 } else {
                     guard let finalCG = OnnxImageHelpers.makeCGImage(rgba: workRGBA, width: workW, height: workH) else {
@@ -7223,6 +7225,63 @@ final class DuckDevelopModel {
             _ = try fm.replaceItemAt(url, withItemAt: tmpURL)
         } else {
             try fm.moveItem(at: tmpURL, to: url)
+        }
+    }
+
+    /// Encodes an RGBA8 buffer to JPEG XL and wraps the codestream in an ISO/IEC 18181-2
+    /// container with `Exif` and `xml ` (XMP) boxes when metadata is present.
+    nonisolated static func writeJXLWithMetadata(
+        rgba: Data,
+        width: Int,
+        height: Int,
+        to destURL: URL,
+        quality: UInt8,
+        metadata: [CFString: Any]?,
+        sourceURL: URL?
+    ) throws {
+        let serialized = JXLContainer.serializeMetadata(properties: metadata, sourceURL: sourceURL)
+        if serialized.exif == nil && serialized.xmp == nil {
+            try encodeRgba8Jxl(
+                rgba: rgba,
+                width: UInt32(width),
+                height: UInt32(height),
+                path: destURL.path,
+                quality: quality
+            )
+            return
+        }
+
+        let fm = FileManager.default
+        let destDir = destURL.deletingLastPathComponent()
+        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+        let rawTmp = fm.temporaryDirectory
+            .appendingPathComponent("dd-jxl-raw-\(UUID().uuidString).jxl")
+        let containerTmp = destDir
+            .appendingPathComponent(".\(destURL.lastPathComponent).tmp-\(UUID().uuidString)")
+        defer {
+            try? fm.removeItem(at: rawTmp)
+            try? fm.removeItem(at: containerTmp)
+        }
+
+        try encodeRgba8Jxl(
+            rgba: rgba,
+            width: UInt32(width),
+            height: UInt32(height),
+            path: rawTmp.path,
+            quality: quality
+        )
+        let codestream = try Data(contentsOf: rawTmp)
+        let wrapped = JXLContainer.wrap(
+            codestream: codestream,
+            exif: serialized.exif,
+            xmp: serialized.xmp
+        )
+        try wrapped.write(to: containerTmp, options: .atomic)
+        if fm.fileExists(atPath: destURL.path) {
+            _ = try fm.replaceItemAt(destURL, withItemAt: containerTmp)
+        } else {
+            try fm.moveItem(at: containerTmp, to: destURL)
         }
     }
 
@@ -7507,13 +7566,16 @@ final class DuckDevelopModel {
             workH = sr.height
         }
 
+        let finalMeta = Self.updatedDimensionsMetadata(baseMetadata, width: workW, height: workH)
         if format == .jxl {
-            try encodeRgba8Jxl(
+            try Self.writeJXLWithMetadata(
                 rgba: workRGBA,
-                width: UInt32(workW),
-                height: UInt32(workH),
-                path: destURL.path,
-                quality: quality
+                width: workW,
+                height: workH,
+                to: destURL,
+                quality: quality,
+                metadata: finalMeta,
+                sourceURL: photoURL
             )
         } else {
             guard let finalCG = OnnxImageHelpers.makeCGImage(rgba: workRGBA, width: workW, height: workH) else {
@@ -7521,7 +7583,6 @@ final class DuckDevelopModel {
                     NSLocalizedDescriptionKey: "Failed to construct final batch export image."
                 ])
             }
-            let finalMeta = Self.updatedDimensionsMetadata(baseMetadata, width: workW, height: workH)
             try Self.writeCGImage(finalCG, to: destURL, format: format, quality: quality, metadata: finalMeta)
         }
     }
