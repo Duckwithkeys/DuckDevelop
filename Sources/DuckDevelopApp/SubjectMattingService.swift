@@ -161,13 +161,14 @@ enum HairMattingModelAsset: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// Files to download with optional verified SHA-256 checksums.
-    var downloadFiles: [(relativePath: String, url: URL, sha256: String?)] {
+    /// Files to download with pinned, verified SHA-256 checksums.
+    var downloadFiles: [(relativePath: String, url: URL, sha256: String)] {
         switch self {
         case .pro2048MLX:
+            let rev = "144d31766571e8d4fc82e13a9ffd50eb0778c896"
             return [(
                 relativePath: "model.safetensors",
-                url: URL(string: "https://huggingface.co/mlx-community/BiRefNet_HR-matting-fp16/resolve/main/model.safetensors")!,
+                url: URL(string: "https://huggingface.co/mlx-community/BiRefNet_HR-matting-fp16/resolve/\(rev)/model.safetensors")!,
                 sha256: "a54b0a8396f223ad0fe3e725cbd338d93c37c06ad59f5697898158a1dde29625"
             )]
         case .standard1024CoreAI:
@@ -177,12 +178,12 @@ enum HairMattingModelAsset: String, CaseIterable, Identifiable, Sendable {
                 (
                     relativePath: "cutout-birefnet-float16.aimodel/main.hash",
                     url: URL(string: "\(base)/main.hash")!,
-                    sha256: nil
+                    sha256: "5c26f264fc54bf5fc23af219cc09914270cd66de0c166125e1cd5decbf6fe244"
                 ),
                 (
                     relativePath: "cutout-birefnet-float16.aimodel/metadata.json",
                     url: URL(string: "\(base)/metadata.json")!,
-                    sha256: nil
+                    sha256: "140a5450cde523d3fb777d5e12733f41e863456884f8338e411e5aee924f5e2b"
                 ),
                 (
                     relativePath: "cutout-birefnet-float16.aimodel/main.mlirb",
@@ -197,12 +198,12 @@ enum HairMattingModelAsset: String, CaseIterable, Identifiable, Sendable {
                 (
                     relativePath: "cutout-sam2-tiny-float16.aimodel/main.hash",
                     url: URL(string: "\(base)/main.hash")!,
-                    sha256: nil
+                    sha256: "8f7a2f268d6ee39732563340e4797b616eb03c64c661dad17f26e041f7d3092c"
                 ),
                 (
                     relativePath: "cutout-sam2-tiny-float16.aimodel/metadata.json",
                     url: URL(string: "\(base)/metadata.json")!,
-                    sha256: nil
+                    sha256: "00fc7dd5fab511a7e7edec0742a6e92de4dd33811f54aeea177eeaaad27f13a3"
                 ),
                 (
                     relativePath: "cutout-sam2-tiny-float16.aimodel/main.mlirb",
@@ -218,12 +219,12 @@ enum HairMattingModelAsset: String, CaseIterable, Identifiable, Sendable {
                 (
                     relativePath: "\(folder)/main.hash",
                     url: URL(string: "\(base)/main.hash")!,
-                    sha256: nil
+                    sha256: "fdd48c58120751bd5ab3a6430ef485c3c5df2742559df6f7327fb69d54c04288"
                 ),
                 (
                     relativePath: "\(folder)/metadata.json",
                     url: URL(string: "\(base)/metadata.json")!,
-                    sha256: nil
+                    sha256: "cb92e71e8c6c20ab1b94bc897a464863a2840f3dcc364807258be7fc4841aab2"
                 ),
                 (
                     relativePath: "\(folder)/main.mlirb",
@@ -1410,21 +1411,23 @@ final class SubjectMattingManager: ObservableObject {
                     let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
                     defer { session.finishTasksAndInvalidate() }
                     let (tmpURL, response) = try await session.download(from: item.url)
+                    defer { try? fm.removeItem(at: tmpURL) }
                     if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                        try? fm.removeItem(at: tmpURL)
                         throw SubjectMattingError.downloadFailed("HTTP \(http.statusCode) for \(item.relativePath)")
                     }
 
-                    if let expectedSHA = item.sha256 {
-                        downloadStatus[asset] = "Verifying SHA-256 checksum…"
-                        downloadProgress[asset] = 0.96
-                        let verified = try await Task.detached(priority: .userInitiated) {
-                            let data = try Data(contentsOf: tmpURL, options: .mappedIfSafe)
-                            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-                            return digest == expectedSHA.lowercased()
-                        }.value
-                        guard verified else {
-                            throw SubjectMattingError.checksumMismatch(item.relativePath)
-                        }
+                    let expectedSHA = item.sha256
+                    downloadStatus[asset] = "Verifying SHA-256 checksum…"
+                    downloadProgress[asset] = 0.96
+                    let verified = try await Task.detached(priority: .userInitiated) {
+                        let data = try Data(contentsOf: tmpURL, options: .mappedIfSafe)
+                        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                        return digest == expectedSHA.lowercased()
+                    }.value
+                    guard verified else {
+                        try? fm.removeItem(at: tmpURL)
+                        throw SubjectMattingError.checksumMismatch(item.relativePath)
                     }
 
                     let destInStage = staging.appendingPathComponent(item.relativePath)

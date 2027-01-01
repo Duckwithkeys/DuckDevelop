@@ -99,7 +99,7 @@ enum AIModelPack: String, CaseIterable, Identifiable, Sendable {
         case .superResolution:
             return URL(string: "https://huggingface.co/CyberTimon/RapidRAW-Models/resolve/main/2xBHI_small_span_rapidraw_v4.onnx?download=true")!
         case .lamaRepair:
-            return URL(string: "https://huggingface.co/mlboydaisuke/coreml-zoo/resolve/main/lama/LaMa.mlpackage.zip")!
+            return URL(string: "https://huggingface.co/mlboydaisuke/coreml-zoo/resolve/df28998073b5917cf1762e0f21730f9df245c25b/lama/LaMa.mlpackage.zip")!
         case .jpegDenoise:
             return URL(string: "https://huggingface.co/CyberTimon/RapidRAW-Models/resolve/main/nind_denoise_utnet_684.onnx?download=true")!
         case .birefnetSubject:
@@ -115,7 +115,7 @@ enum AIModelPack: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var expectedSHA256: String? {
+    var expectedSHA256: String {
         switch self {
         case .superResolution:
             return "9a635d77f101558d696da18cfa2b1821cf6d8f4c547e0ba699e6008eb3945c70"
@@ -132,8 +132,7 @@ enum AIModelPack: String, CaseIterable, Identifiable, Sendable {
         case .depthAnythingV2:
             return "2df6223f206b5164e21f664ace61dabeb9bb6a49b8b5a3e00510b4807d0f5b04"
         case .lamaRepair:
-            // Pin once verified against the upstream zip archive
-            return nil
+            return "b57b8451a1a86c00aea52d75230fb5f49d3076eec67403192758c9d2b59c0e69"
         }
     }
 
@@ -265,6 +264,7 @@ final class AIModelManager: ObservableObject {
                 let (tmpZip, response) = try await session.download(from: pack.downloadURL)
 
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    try? FileManager.default.removeItem(at: tmpZip)
                     throw NSError(domain: "AIModelManager", code: http.statusCode, userInfo: [
                         NSLocalizedDescriptionKey: "Download failed (HTTP \(http.statusCode))"
                     ])
@@ -278,14 +278,14 @@ final class AIModelManager: ObservableObject {
                     let expected = pack.expectedSHA256
                     try await Task.detached(priority: .userInitiated) {
                         let fm = FileManager.default
+                        defer { try? fm.removeItem(at: tmpZip) }
                         let data = try Data(contentsOf: tmpZip, options: .mappedIfSafe)
-                        if let expected {
-                            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-                            guard digest == expected.lowercased() else {
-                                throw NSError(domain: "AIModelManager", code: -2, userInfo: [
-                                    NSLocalizedDescriptionKey: "Downloaded model failed SHA-256 verification."
-                                ])
-                            }
+                        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                        guard digest == expected.lowercased() else {
+                            try? fm.removeItem(at: tmpZip)
+                            throw NSError(domain: "AIModelManager", code: -2, userInfo: [
+                                NSLocalizedDescriptionKey: "Downloaded model failed SHA-256 verification."
+                            ])
                         }
                         try? fm.removeItem(at: installDir)
                         try fm.createDirectory(at: installDir, withIntermediateDirectories: true)
@@ -299,19 +299,21 @@ final class AIModelManager: ObservableObject {
                         let fm = FileManager.default
                         let staging = fm.temporaryDirectory.appendingPathComponent("dd-model-\(UUID().uuidString)", isDirectory: true)
                         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-                        defer { try? fm.removeItem(at: staging) }
+                        defer {
+                            try? fm.removeItem(at: tmpZip)
+                            try? fm.removeItem(at: staging)
+                        }
 
                         let zipDest = staging.appendingPathComponent("model.zip")
                         try fm.moveItem(at: tmpZip, to: zipDest)
 
-                        if let expectedZipHash {
-                            let zipData = try Data(contentsOf: zipDest, options: .mappedIfSafe)
-                            let digest = SHA256.hash(data: zipData).map { String(format: "%02x", $0) }.joined()
-                            guard digest == expectedZipHash.lowercased() else {
-                                throw NSError(domain: "AIModelManager", code: -2, userInfo: [
-                                    NSLocalizedDescriptionKey: "Downloaded archive failed SHA-256 verification."
-                                ])
-                            }
+                        let zipData = try Data(contentsOf: zipDest, options: .mappedIfSafe)
+                        let digest = SHA256.hash(data: zipData).map { String(format: "%02x", $0) }.joined()
+                        guard digest == expectedZipHash.lowercased() else {
+                            try? fm.removeItem(at: zipDest)
+                            throw NSError(domain: "AIModelManager", code: -2, userInfo: [
+                                NSLocalizedDescriptionKey: "Downloaded archive failed SHA-256 verification."
+                            ])
                         }
 
                         let unzip = Process()
