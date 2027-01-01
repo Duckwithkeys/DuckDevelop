@@ -547,21 +547,58 @@ final class DuckDevelopModel {
     /// Banner explaining why the current photo's `.duckdevelop-fx` could not be loaded.
     @ObservationIgnored private var fxSidecarLoadErrorBanner: String? = nil
 
-    func saveFXSidecar() {
-        // Remove .duckdevelop-fx for activeURL and any paired companion URL so zero stale FX sidecars remain
-        if let src = pairedSource {
-            for u in Set([src.activeURL, src.rawURL, src.jpegURL].compactMap { $0 }) {
-                guard fxSidecarLoadFailures.allowsWrite(for: u) else { continue }
+    private func allowedFXSidecarURLs(for src: PairedPhotoSource?) -> [URL] {
+        guard let src else { return [] }
+        return Set([src.activeURL, src.rawURL, src.jpegURL].compactMap { $0 })
+            .filter { fxSidecarLoadFailures.allowsWrite(for: $0) }
+    }
+
+    func saveFXSidecar(async: Bool = true) {
+        let fx = currentFXSidecar
+        let src = pairedSource
+        let targets = allowedFXSidecarURLs(for: src)
+        let filmstripIdx = currentFilmstripIndex
+        guard async else {
+            // Synchronous path for explicit user save (Cmd+S)
+            for u in targets {
                 do {
-                    try currentFXSidecar.save(for: u)
+                    try fx.save(for: u)
                 } catch {
                     let name = DevelopFXSidecar.sidecarURL(for: u).lastPathComponent
                     statusBanner = "Could not save \(name): \(error.localizedDescription)"
                 }
             }
+            refreshCurrentFilmstripSidecarBadge()
+            return
         }
-        // The badge reads the files on disk, so it only shows edits that were really written.
-        refreshCurrentFilmstripSidecarBadge()
+        // Snapshot on MainActor and write off-thread so NAS/network volumes never stall the UI.
+        Task.detached(priority: .utility) {
+            var firstError: String?
+            for u in targets {
+                do {
+                    try fx.save(for: u)
+                } catch {
+                    if firstError == nil {
+                        let name = DevelopFXSidecar.sidecarURL(for: u).lastPathComponent
+                        firstError = "Could not save \(name): \(error.localizedDescription)"
+                    }
+                }
+            }
+            let hasSidecar = src.map { Self.hasEditSidecarOnDisk(for: $0) }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if let firstError {
+                    self.statusBanner = firstError
+                }
+                if let hasSidecar,
+                   self.filmstrip.indices.contains(filmstripIdx),
+                   self.filmstrip[filmstripIdx].source.activeURL == src?.activeURL {
+                    self.filmstrip[filmstripIdx].hasEditSidecar = hasSidecar
+                } else {
+                    self.refreshCurrentFilmstripSidecarBadge()
+                }
+            }
+        }
     }
 
     private func refreshCurrentFilmstripSidecarBadge() {
@@ -700,7 +737,7 @@ final class DuckDevelopModel {
             if !held { saveFXSidecar() }
             return
         }
-        guard AIModelPack.depthAnythingV2.onnxModelURL != nil else {
+        guard AIModelManager.shared.isInstalled(.depthAnythingV2) else {
             statusBanner = "Download Depth Anything V2 first to use Depth effects."
             return
         }
@@ -2794,6 +2831,9 @@ final class DuckDevelopModel {
     private var pendingResetSidecarDeletion = false
     var isCurrentPhotoResetToClean = false
     private var viewportRegionTask: Task<Void, Never>?
+    var isAutoBusy = false
+    @ObservationIgnored private var beforeTask: Task<Void, Never>?
+    @ObservationIgnored private var beforeGen: UInt64 = 0
     @ObservationIgnored private var repairApplyTask: Task<Void, Never>?
     @ObservationIgnored private var repairApplyGen: UInt64 = 0
     @ObservationIgnored private var repairReplayTask: Task<Void, Never>?
@@ -3179,7 +3219,7 @@ final class DuckDevelopModel {
                     self.cachedDepthEffectsRGBA = nil
                     self.cachedRetouchFXCG = nil
                     self.cachedRetouchFXRGBA = nil
-                    let hasDepthFX = self.depthFX.isActive && AIModelPack.depthAnythingV2.onnxModelURL != nil
+                    let hasDepthFX = self.depthFX.isActive && AIModelManager.shared.isInstalled(.depthAnythingV2)
                     let hasRetouchFX = !self.skinRetouchStrokes.isEmpty
                     let isRAWFrame = (self.pairedSource?.active == .raw && self.pairedSource?.rawURL != nil)
                     let needsJPEGDenoise = !isRAWFrame && self.jpegDenoiseEnabled && AIModelManager.shared.isInstalled(.jpegDenoise)
@@ -3933,6 +3973,8 @@ final class DuckDevelopModel {
     /// Saves the active recipe (if edited) and closes all open photos, returning to the start screen.
     func closeAllPhotos() {
         beforeAfterMode = .off
+        beforeTask?.cancel()
+        beforeGen &+= 1
         beforeImage = nil
         beforeBuffer = nil
         shownScopeRevision = 0
@@ -4564,6 +4606,8 @@ final class DuckDevelopModel {
 
     private func loadActiveSource() {
         guard let editor, let activeURL = pairedSource?.activeURL else { return }
+        beforeTask?.cancel()
+        beforeGen &+= 1
         beforeImage = nil
         beforeBuffer = nil
         shownScopeRevision = 0
@@ -5054,24 +5098,38 @@ final class DuckDevelopModel {
     }
 
     func applyAutoTone() {
-        guard let editor, let key = currentKey else { return }
+        guard !isAutoBusy, let editor, let key = currentKey else { return }
         let before = controls.mapValues(\.value)
-        if let st = try? editor.autoTone(key: key) {
-            apply(state: st)
-            preAutoToneValues = before
-            isAutoToneApplied = true
-            if let k = currentAutoToneKey { autoToneAppliedKeys.insert(k) }
-            recordHistory("Auto Tone")
-            scheduleAutoSave()
+        isAutoBusy = true
+        Task.detached(priority: .userInitiated) {
+            let st = try? editor.autoTone(key: key)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isAutoBusy = false
+                guard self.currentKey == key, let st else { return }
+                self.apply(state: st)
+                self.preAutoToneValues = before
+                self.isAutoToneApplied = true
+                if let k = self.currentAutoToneKey { self.autoToneAppliedKeys.insert(k) }
+                self.recordHistory("Auto Tone")
+                self.scheduleAutoSave()
+            }
         }
     }
 
     func applyAutoWB() {
-        guard let editor, let key = currentKey else { return }
-        if let st = try? editor.autoWhiteBalance(key: key) {
-            wbExplicitlyEdited = true
-            apply(state: st)
-            recordHistory("Auto White Balance")
+        guard !isAutoBusy, let editor, let key = currentKey else { return }
+        isAutoBusy = true
+        Task.detached(priority: .userInitiated) {
+            let st = try? editor.autoWhiteBalance(key: key)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isAutoBusy = false
+                guard self.currentKey == key, let st else { return }
+                self.wbExplicitlyEdited = true
+                self.apply(state: st)
+                self.recordHistory("Auto White Balance")
+            }
         }
     }
 
@@ -5174,18 +5232,30 @@ final class DuckDevelopModel {
     }
 
     func exportCubeLUTPanel(gridSize: UInt32 = 33) {
-        guard let editor, let key = currentKey else { return }
+        guard !isAutoBusy, let editor, let key = currentKey else { return }
         let panel = NSSavePanel()
         panel.title = "Export 3D LUT (.cube)"
         panel.nameFieldStringValue = "\(pairedSource?.baseName ?? "DuckDevelop-Grade").cube"
         panel.allowedContentTypes = [UTType(filenameExtension: "cube") ?? .data]
         guard panel.runModal() == .OK, let dest = panel.url else { return }
         let title = dest.deletingPathExtension().lastPathComponent
-        do {
-            try editor.exportCubeLut(key: key, path: dest.path, size: gridSize, title: title)
-            statusBanner = "Exported \(dest.lastPathComponent) (\(gridSize)³)"
-        } catch {
-            statusBanner = "LUT export failed: \(error.localizedDescription)"
+        isAutoBusy = true
+        statusBanner = "Exporting \(dest.lastPathComponent)..."
+        Task.detached(priority: .userInitiated) {
+            do {
+                try editor.exportCubeLut(key: key, path: dest.path, size: gridSize, title: title)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isAutoBusy = false
+                    self.statusBanner = "Exported \(dest.lastPathComponent) (\(gridSize)³)"
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isAutoBusy = false
+                    self.statusBanner = "LUT export failed: \(error.localizedDescription)"
+                }
+            }
         }
     }
 
@@ -5510,11 +5580,20 @@ final class DuckDevelopModel {
     }
 
     func autoStraighten() {
-        guard let editor, let key = currentKey, let rgba = latestFrameRGBA else { return }
-        if let ext = try? editor.autoStraightenFrame(key: key, rgba: rgba, width: latestFrameWidth, height: latestFrameHeight) {
-            extended = ext
-            invalidateDepthCaches()
-            refreshHistoryAndState(label: String(format: "Auto Straighten (%.1f°)", ext.crop.straighten))
+        guard !isAutoBusy, let editor, let key = currentKey, let rgba = latestFrameRGBA else { return }
+        let w = latestFrameWidth
+        let h = latestFrameHeight
+        isAutoBusy = true
+        Task.detached(priority: .userInitiated) {
+            let ext = try? editor.autoStraightenFrame(key: key, rgba: rgba, width: w, height: h)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isAutoBusy = false
+                guard self.currentKey == key, let ext else { return }
+                self.extended = ext
+                self.invalidateDepthCaches()
+                self.refreshHistoryAndState(label: String(format: "Auto Straighten (%.1f°)", ext.crop.straighten))
+            }
         }
     }
 
@@ -5708,6 +5787,8 @@ final class DuckDevelopModel {
         let next = beforeAfterMode.next()
         beforeAfterMode = next
         if next == .off {
+            beforeTask?.cancel()
+            beforeGen &+= 1
             beforeImage = nil
             beforeBuffer = nil
             return
@@ -5720,11 +5801,17 @@ final class DuckDevelopModel {
     func refreshBeforeImage() {
         guard let editor, let key = currentKey else { return }
         let json = customBeforeRecipeJSON
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let frame = try? editor.renderBeforeFrame(key: key, maxEdge: 1600, beforeJson: json) else { return }
+        beforeTask?.cancel()
+        beforeGen &+= 1
+        let gen = beforeGen
+        beforeTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard !Task.isCancelled,
+                  let frame = try? editor.renderBeforeFrame(key: key, maxEdge: 1600, beforeJson: json),
+                  !Task.isCancelled else { return }
             let img = Self.makeNSImage(from: frame)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
-                guard let self, self.currentKey == key else { return }
+                guard let self, self.beforeGen == gen, self.currentKey == key, !Task.isCancelled else { return }
                 self.beforeImage = img
                 self.beforeBuffer = PreviewPixelBuffer(
                     width: Int(frame.width),
@@ -5908,12 +5995,27 @@ final class DuckDevelopModel {
                 styleCode: style.metalStyleCode,
                 revision: allocateTextureRevision()
             )
-            maskOverlayImage = needsCPUFallback ? Self.makeMaskOverlayImage(
-                alpha: cached.overlay.alpha,
-                width: Int(cached.overlay.width),
-                height: Int(cached.overlay.height),
-                style: style
-            ) : nil
+            if needsCPUFallback {
+                let alpha = cached.overlay.alpha
+                let w = Int(cached.overlay.width)
+                let h = Int(cached.overlay.height)
+                maskOverlayTask?.cancel()
+                maskOverlayTask = Task.detached(priority: .userInitiated) { [weak self] in
+                    let cpuImg = Self.makeMaskOverlayImage(alpha: alpha, width: w, height: h, style: style)
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run { [weak self] in
+                        guard let self,
+                              self.currentKey == key,
+                              self.selectedMaskIndex == maskIdx,
+                              self.maskOverlayRevision == rev,
+                              self.maskOverlayStyle == style,
+                              self.previewBuffer == nil else { return }
+                        self.maskOverlayImage = cpuImg
+                    }
+                }
+            } else {
+                maskOverlayImage = nil
+            }
             return
         }
 
@@ -5953,12 +6055,22 @@ final class DuckDevelopModel {
                         if curStyle == style, let cpuImg {
                             self.maskOverlayImage = cpuImg
                         } else {
-                            self.maskOverlayImage = Self.makeMaskOverlayImage(
-                                alpha: overlay.alpha,
-                                width: Int(overlay.width),
-                                height: Int(overlay.height),
-                                style: curStyle
-                            )
+                            let alpha = overlay.alpha
+                            let w = Int(overlay.width)
+                            let h = Int(overlay.height)
+                            self.maskOverlayTask = Task.detached(priority: .userInitiated) { [weak self] in
+                                let rebuilt = Self.makeMaskOverlayImage(alpha: alpha, width: w, height: h, style: curStyle)
+                                guard !Task.isCancelled else { return }
+                                await MainActor.run { [weak self] in
+                                    guard let self,
+                                          self.currentKey == key,
+                                          self.selectedMaskIndex == maskIdx,
+                                          self.maskOverlayRevision == rev,
+                                          self.maskOverlayStyle == curStyle,
+                                          self.previewBuffer == nil else { return }
+                                    self.maskOverlayImage = rebuilt
+                                }
+                            }
                         }
                     } else {
                         self.maskOverlayImage = nil
@@ -6738,6 +6850,58 @@ final class DuckDevelopModel {
         }
         if pendingResetSidecarDeletion {
             pendingResetSidecarDeletion = false
+            if silent {
+                let fx = currentFXSidecar
+                let src = pairedSource
+                let fxTargets = allowedFXSidecarURLs(for: src)
+                let photoURL = src?.activeURL
+                let filmstripIdx = currentFilmstripIndex
+                Task.detached(priority: .utility) {
+                    var errorBanner: String?
+                    var removed = false
+                    if FileManager.default.fileExists(atPath: dest.path) {
+                        do {
+                            try FileManager.default.removeItem(at: dest)
+                            removed = true
+                        } catch {
+                            errorBanner = "Could not remove \(dest.lastPathComponent): \(error.localizedDescription)"
+                        }
+                    }
+                    if errorBanner == nil {
+                        for u in fxTargets {
+                            do {
+                                try fx.save(for: u)
+                            } catch {
+                                if errorBanner == nil {
+                                    let name = DevelopFXSidecar.sidecarURL(for: u).lastPathComponent
+                                    errorBanner = "Could not save \(name): \(error.localizedDescription)"
+                                }
+                            }
+                        }
+                    }
+                    let hasSidecar = src.map { Self.hasEditSidecarOnDisk(for: $0) }
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        if let errorBanner {
+                            self.statusBanner = errorBanner
+                        }
+                        if removed {
+                            self.notifyDuckSortEdited(sidecarURL: dest, removed: true, photoURL: photoURL)
+                        }
+                        if self.currentKey == key {
+                            self.history = editor.history()
+                        }
+                        if let hasSidecar,
+                           self.filmstrip.indices.contains(filmstripIdx),
+                           self.filmstrip[filmstripIdx].source.activeURL == src?.activeURL {
+                            self.filmstrip[filmstripIdx].hasEditSidecar = hasSidecar
+                        } else {
+                            self.refreshCurrentFilmstripSidecarBadge()
+                        }
+                    }
+                }
+                return
+            }
             if FileManager.default.fileExists(atPath: dest.path) {
                 do {
                     try FileManager.default.removeItem(at: dest)
@@ -6748,25 +6912,68 @@ final class DuckDevelopModel {
                 }
             }
             history = editor.history()
-            saveFXSidecar()
+            saveFXSidecar(async: false)
             refreshCurrentFilmstripSidecarBadge()
-            if !silent {
-                statusBanner = "Reverted to original"
-            }
+            statusBanner = "Reverted to original"
             return
         }
         if silent && (history?.unsaved != true || isCurrentPhotoResetToClean) {
             return
         }
+        if silent {
+            let fx = currentFXSidecar
+            let src = pairedSource
+            let fxTargets = allowedFXSidecarURLs(for: src)
+            let photoURL = src?.activeURL
+            let filmstripIdx = currentFilmstripIndex
+            Task.detached(priority: .utility) {
+                do {
+                    try editor.saveEdit(key: key, path: dest.path)
+                    var fxError: String?
+                    for u in fxTargets {
+                        do {
+                            try fx.save(for: u)
+                        } catch {
+                            if fxError == nil {
+                                let name = DevelopFXSidecar.sidecarURL(for: u).lastPathComponent
+                                fxError = "Could not save \(name): \(error.localizedDescription)"
+                            }
+                        }
+                    }
+                    let hasSidecar = src.map { Self.hasEditSidecarOnDisk(for: $0) }
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        if self.currentKey == key {
+                            self.history = editor.history()
+                        }
+                        if let hasSidecar,
+                           self.filmstrip.indices.contains(filmstripIdx),
+                           self.filmstrip[filmstripIdx].source.activeURL == src?.activeURL {
+                            self.filmstrip[filmstripIdx].hasEditSidecar = hasSidecar
+                        } else {
+                            self.refreshCurrentFilmstripSidecarBadge()
+                        }
+                        self.notifyDuckSortEdited(sidecarURL: dest, removed: false, photoURL: photoURL)
+                        if let fxError {
+                            self.statusBanner = fxError
+                        }
+                    }
+                } catch {
+                    await MainActor.run { [weak self] in
+                        // Report autosave failures too; a silent failure means edits are not on disk.
+                        self?.statusBanner = "Save failed: \(error.localizedDescription)"
+                    }
+                }
+            }
+            return
+        }
         do {
             try editor.saveEdit(key: key, path: dest.path)
             history = editor.history()
-            saveFXSidecar()
+            saveFXSidecar(async: false)
             refreshCurrentFilmstripSidecarBadge()
             notifyDuckSortEdited(sidecarURL: dest, removed: false)
-            if !silent {
-                statusBanner = "Saved \(dest.lastPathComponent)"
-            }
+            statusBanner = "Saved \(dest.lastPathComponent)"
         } catch {
             // Report autosave failures too; a silent failure means edits are not on disk.
             statusBanner = "Save failed: \(error.localizedDescription)"
