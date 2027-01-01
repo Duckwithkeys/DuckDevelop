@@ -3298,6 +3298,23 @@ final class DuckDevelopModel {
         }
     }
 
+    /// Re-enables every bypassed section from its snapshot so the photo's real values are
+    /// back in the engine, then drops all bypass state. Call before saving explicitly or
+    /// leaving a photo so a bypass never reaches disk or leaks onto the next photo.
+    private func restoreAllBypassedPanels() {
+        for id in disabledPanels.sorted() {
+            setPanelEnabled(id, enabled: true)
+        }
+        clearPanelBypassState()
+    }
+
+    private func clearPanelBypassState() {
+        disabledPanels.removeAll()
+        panelControlSnapshots.removeAll()
+        panelExtSnapshots.removeAll()
+        panelBypassSnapshots.removeAll()
+    }
+
     private func restoreBypassSnapshot(forPanel id: String, from snap: PanelBypassSnapshot) {
         guard let editor, let key = currentKey else { return }
         switch id {
@@ -3668,6 +3685,11 @@ final class DuckDevelopModel {
             statusBanner = "No supported RAW or JPEG photos found."
             return
         }
+        if currentKey != nil, pairedSource != nil {
+            // Replacing the open photo: restore bypassed sections and save its real values.
+            restoreAllBypassedPanels()
+            saveRecipe(silent: true)
+        }
 
         var items: [FilmstripItem] = []
         items.reserveCapacity(catalogEntries.count)
@@ -3745,6 +3767,7 @@ final class DuckDevelopModel {
         beforeBuffer = nil
         shownScopeRevision = 0
         customBeforeRecipeJSON = nil
+        restoreAllBypassedPanels()
         autoSaveTask?.cancel()
         if currentKey != nil, pairedSource != nil, ((history?.unsaved == true && !isCurrentPhotoResetToClean) || pendingResetSidecarDeletion) {
             saveRecipe(silent: true)
@@ -3802,6 +3825,7 @@ final class DuckDevelopModel {
     func selectFilmstripIndex(_ idx: Int) {
         guard idx >= 0, idx < filmstrip.count, idx != currentFilmstripIndex else { return }
         let prevIdx = currentFilmstripIndex
+        restoreAllBypassedPanels()
         if (history?.unsaved == true && !isCurrentPhotoResetToClean) || pendingResetSidecarDeletion {
             saveRecipe(silent: true)
         }
@@ -4222,6 +4246,9 @@ final class DuckDevelopModel {
 
     private func loadFilmstripItem(at idx: Int) {
         guard idx >= 0, idx < filmstrip.count else { return }
+        // Callers restore bypassed sections before saving the previous photo; never let
+        // its snapshots apply to the photo being opened.
+        clearPanelBypassState()
         let source = filmstrip[idx].source
         pairedSource = source
         selectedMaskIndex = nil
@@ -6496,6 +6523,13 @@ final class DuckDevelopModel {
 
     func saveRecipe(silent: Bool = false) {
         guard let editor, let key = currentKey, let dest = pairedSource?.recipeSidecarURL else { return }
+        if !disabledPanels.isEmpty {
+            // A bypassed section holds zeroed values in the engine; saving now would
+            // overwrite the photographer's real settings. Autosave waits until the
+            // section is back on; an explicit save turns bypassed sections back on first.
+            if silent { return }
+            restoreAllBypassedPanels()
+        }
         if pendingResetSidecarDeletion {
             pendingResetSidecarDeletion = false
             if FileManager.default.fileExists(atPath: dest.path) {
