@@ -19,8 +19,8 @@ final class AppUpdateService: ObservableObject {
     static let latestReleaseEndpoint = URL(string: "https://api.github.com/repos/Duckwithkeys/DuckDevelop/releases/latest")!
     static let releasesPageURL = URL(string: "https://github.com/Duckwithkeys/DuckDevelop/releases")!
     static let autoCheckKey = "duckdevelop.autoCheckForUpdates"
-    static let fallbackShortVersion = "0.4.5"
-    static let fallbackBuildNumber = "47"
+    static let fallbackShortVersion = "0.4.6"
+    static let fallbackBuildNumber = "48"
 
     enum State: Equatable {
         case idle
