@@ -1192,10 +1192,29 @@ final class DuckDevelopModel {
         statusBanner = "Applied Guided Perspective"
     }
 
+    /// Invalidates cached depth maps whenever image geometry changes (crop, straighten,
+    /// rotate, flip, perspective/upright, or lens distortion) so preview depth effects
+    /// and depth-range masks never drift out of alignment with the rendered frame.
+    private func invalidateDepthCaches() {
+        depthEffectsTask?.cancel()
+        depthEffectsTask = nil
+        cachedDepthMap = nil
+        cachedMaskSpaceDepthMap = nil
+        cachedPreviewDepthMap = nil
+        cachedDepthEffectsCG = nil
+        cachedDepthEffectsRGBA = nil
+        depthRangePreviewImage = nil
+    }
+
+    private nonisolated static func isGeometryControl(_ id: String) -> Bool {
+        id.hasPrefix("transform_") || id == "distortion"
+    }
+
     func resetPerspectiveTransform() {
         guard let editor, let key = currentKey else { return }
         perspectiveGuides = []
         isGuidedPerspectiveActive = false
+        invalidateDepthCaches()
         _ = try? editor.setParameter(key: key, name: "transform_vertical", value: 0, held: true)
         _ = try? editor.setParameter(key: key, name: "transform_horizontal", value: 0, held: true)
         _ = try? editor.setParameter(key: key, name: "transform_rotate", value: 0, held: true)
@@ -4928,6 +4947,9 @@ final class DuckDevelopModel {
         updateInteractiveRenderQuality(held: held)
         if let updated = try? editor.setParameter(key: key, name: id, value: value, held: held) {
             controls[updated.id] = updated
+            if Self.isGeometryControl(id) {
+                invalidateDepthCaches()
+            }
             if !held {
                 refreshHistoryAndState(label: "\(updated.label): \(updated.text)")
             }
@@ -4938,6 +4960,9 @@ final class DuckDevelopModel {
         guard let editor, let key = currentKey else { return }
         if let updated = try? editor.resetParameter(key: key, name: id) {
             controls[updated.id] = updated
+            if Self.isGeometryControl(id) {
+                invalidateDepthCaches()
+            }
             refreshHistoryAndState(label: "Reset \(updated.label)")
         }
     }
@@ -5187,14 +5212,11 @@ final class DuckDevelopModel {
         regionRectNormalized = nil
         // Also reset all DuckDevelop post-stage FX (Depth Studio, LUT, JPEG Denoise, Skin Retouch)
         fxTask?.cancel()
-        depthEffectsTask?.cancel()
+        invalidateDepthCaches()
         retouchFXTask?.cancel()
         depthFX = DepthEffectsFX()
-        cachedDepthEffectsCG = nil
-        cachedDepthEffectsRGBA = nil
         isDepthFocusPickerActive = false
         isDepthRangePreviewActive = false
-        depthRangePreviewImage = nil
         isGuidedPerspectiveActive = false
         perspectiveGuides = []
         isSkinRetouchActive = false
@@ -5343,6 +5365,7 @@ final class DuckDevelopModel {
             if cropChanged,
                let ext = try? editor.setCrop(key: key, left: box.l, top: box.t, right: box.r, bottom: box.b, held: false) {
                 extended = ext
+                invalidateDepthCaches()
                 recordHistory("Crop")
             }
         }
@@ -5410,6 +5433,7 @@ final class DuckDevelopModel {
         if let box = draftCrop, let editor, let key = currentKey {
             if let ext = try? editor.setCrop(key: key, left: box.l, top: box.t, right: box.r, bottom: box.b, held: false) {
                 extended = ext
+                invalidateDepthCaches()
                 refreshHistoryAndState(label: "Crop")
             }
         }
@@ -5427,6 +5451,7 @@ final class DuckDevelopModel {
         guard let editor, let key = currentKey else { return }
         if let ext = try? editor.setCrop(key: key, left: left, top: top, right: right, bottom: bottom, held: held) {
             extended = ext
+            invalidateDepthCaches()
             if !held { refreshHistoryAndState(label: "Crop") }
         }
     }
@@ -5435,6 +5460,7 @@ final class DuckDevelopModel {
         guard let editor, let key = currentKey else { return }
         if let ext = try? editor.setStraighten(key: key, angle: angle, held: held) {
             extended = ext
+            invalidateDepthCaches()
             if !held { refreshHistoryAndState(label: String(format: "Straighten %.1f°", angle)) }
         }
     }
@@ -5443,6 +5469,7 @@ final class DuckDevelopModel {
         guard let editor, let key = currentKey, let rgba = latestFrameRGBA else { return }
         if let ext = try? editor.autoStraightenFrame(key: key, rgba: rgba, width: latestFrameWidth, height: latestFrameHeight) {
             extended = ext
+            invalidateDepthCaches()
             refreshHistoryAndState(label: String(format: "Auto Straighten (%.1f°)", ext.crop.straighten))
         }
     }
@@ -5451,6 +5478,7 @@ final class DuckDevelopModel {
         guard let editor, let key = currentKey else { return }
         if let ext = try? editor.rotate90(key: key, clockwise: clockwise) {
             extended = ext
+            invalidateDepthCaches()
             refreshHistoryAndState(label: clockwise ? "Rotate 90° CW" : "Rotate 90° CCW")
         }
     }
@@ -5459,6 +5487,7 @@ final class DuckDevelopModel {
         guard let editor, let key = currentKey else { return }
         if let ext = try? editor.flipAxis(key: key, horizontal: horizontal) {
             extended = ext
+            invalidateDepthCaches()
             refreshHistoryAndState(label: horizontal ? "Flip Horizontal" : "Flip Vertical")
         }
     }
@@ -5467,6 +5496,7 @@ final class DuckDevelopModel {
         guard let editor, let key = currentKey else { return }
         if let ext = try? editor.setConstrainCrop(key: key, on: on) {
             extended = ext
+            invalidateDepthCaches()
             refreshHistoryAndState(label: on ? "Constrain Crop On" : "Constrain Crop Off")
         }
     }
@@ -5480,6 +5510,7 @@ final class DuckDevelopModel {
         if let ext = try? editor.resetCrop(key: key) {
             extended = ext
             cropAspectRatio = .original
+            invalidateDepthCaches()
             refreshHistoryAndState(label: "Reset Crop")
         }
     }
@@ -6823,7 +6854,6 @@ final class DuckDevelopModel {
         let exportDepthFX = depthFX
         let runDepth = exportDepthFX.isActive && AIModelPack.depthAnythingV2.onnxModelURL != nil
         let depthModelURL = AIModelPack.depthAnythingV2.onnxModelURL
-        let exportCachedDepth = cachedDepthMap ?? cachedMaskSpaceDepthMap
         let exportDepthParams = Self.makeRustDepthParams(exportDepthFX)
         let exportSkin = skinRetouchStrokes.map {
             SkinRetouchStrokeFfi(radius: $0.radius, strength: $0.strength, texturePreserve: $0.texturePreserve, pointsXy: $0.pointsXY)
@@ -6968,17 +6998,12 @@ final class DuckDevelopModel {
                     await MainActor.run { [weak self] in
                         self?.statusBanner = "Applying 3D Depth Effects at full resolution..."
                     }
-                    let depthMap: DepthMapBuffer
-                    if let exportCachedDepth {
-                        depthMap = exportCachedDepth
-                    } else {
-                        depthMap = try estimateDepthMap(
-                            modelPath: depthModelURL.path,
-                            rgba: workRGBA,
-                            width: UInt32(workW),
-                            height: UInt32(workH)
-                        )
-                    }
+                    let depthMap = try estimateDepthMap(
+                        modelPath: depthModelURL.path,
+                        rgba: workRGBA,
+                        width: UInt32(workW),
+                        height: UInt32(workH)
+                    )
                     try applyDepthEffects(
                         rgba: &workRGBA,
                         depth: depthMap.depth,
