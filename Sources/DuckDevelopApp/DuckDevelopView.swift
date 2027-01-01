@@ -382,6 +382,7 @@ struct DuckDevelopView: View {
             }
             if keyUpMonitor == nil {
                 keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { event in
+                    guard let win = event.window, isWorkspaceEventWindow(win) else { return event }
                     if event.keyCode == 49 && model.isSpacePanning {
                         model.isSpacePanning = false
                         return nil

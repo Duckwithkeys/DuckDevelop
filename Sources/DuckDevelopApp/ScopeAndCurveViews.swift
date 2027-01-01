@@ -481,7 +481,18 @@ struct InteractiveToneCurveView: View {
                     }
 
                     // Responsive grab handles with hover & active feedback
-                    ForEach(Array(curve.points.enumerated()), id: \.offset) { idx, pt in
+                    let keyedCurvePoints: [(id: String, idx: Int, pt: CurvePoint)] = {
+                        var seen: [UInt64: Int] = [:]
+                        return curve.points.enumerated().map { idx, pt in
+                            let key = (UInt64(pt.x.bitPattern) << 32) | UInt64(pt.y.bitPattern)
+                            let dup = seen[key, default: 0]
+                            seen[key] = dup + 1
+                            return (id: "\(key)-\(dup)", idx: idx, pt: pt)
+                        }
+                    }()
+                    ForEach(keyedCurvePoints, id: \.id) { item in
+                        let idx = item.idx
+                        let pt = item.pt
                         let isActive = draggingIndex == UInt32(idx)
                         let isHovered = hoveredPointIndex == idx && draggingIndex == nil
                         let sz: CGFloat = isActive ? 14 : (isHovered ? 13 : 10.5)

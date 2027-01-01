@@ -367,12 +367,12 @@ struct CanvasInteractiveOverlay: View {
                         }
 
                     // Render + (green) and - (red) prompt pins (click any pin to remove it!)
-                    ForEach(Array(model.samPromptPoints.enumerated()), id: \.offset) { idx, pt in
+                    ForEach(model.samPromptPoints) { pt in
                         let viewPt = model.maskImageToView(x: pt.x, y: pt.y)
                         let px = imageRect.minX + CGFloat(viewPt.x) * imageRect.width
                         let py = imageRect.minY + CGFloat(viewPt.y) * imageRect.height
                         Button {
-                            model.removeSamPromptPoint(at: idx)
+                            model.removeSamPromptPoint(id: pt.id)
                         } label: {
                             ZStack {
                                 Circle()

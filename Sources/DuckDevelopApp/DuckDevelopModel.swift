@@ -336,78 +336,14 @@ enum XMPRatingFlagStore {
             pickVal = 0
             labelVal = ""
         }
-        if var text = try? String(contentsOf: xmpURL, encoding: .utf8), text.contains("rdf:Description") {
-            text = ensureXmlns(in: text, prefix: "xmp", uri: "http://ns.adobe.com/xap/1.0/")
-            text = ensureXmlns(in: text, prefix: "digiKam", uri: "http://www.digikam.org/ns/1.0/")
-            text = replaceOrInsertAttr(in: text, key: "xmp:Rating", value: "\(rating)")
-            text = replaceOrInsertAttr(in: text, key: "digiKam:PickLabel", value: "\(pickVal)")
-            if !labelVal.isEmpty {
-                text = replaceOrInsertAttr(in: text, key: "xmp:Label", value: labelVal)
-            } else {
-                text = removeAttr(in: text, key: "xmp:Label")
-            }
-            try text.write(to: xmpURL, atomically: true, encoding: .utf8)
-            return
-        }
-        let xml = """
-        <?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
-        <x:xmpmeta xmlns:x="adobe:ns:meta/">
-         <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-          <rdf:Description rdf:about=""
-            xmlns:xmp="http://ns.adobe.com/xap/1.0/"
-            xmlns:digiKam="http://www.digikam.org/ns/1.0/"
-            xmp:Rating="\(rating)"
-            digiKam:PickLabel="\(pickVal)"\(labelVal.isEmpty ? "" : "\n            xmp:Label=\"\(labelVal)\"")/>
-         </rdf:RDF>
-        </x:xmpmeta>
-        <?xpacket end="w"?>
-        """
-        try xml.write(to: xmpURL, atomically: true, encoding: .utf8)
-    }
-
-    private static func extractInt(pattern: String, in text: String) -> Int? {
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let range = Range(match.range(at: 1), in: text) else { return nil }
-        return Int(text[range])
-    }
-
-    private static func ensureXmlns(in text: String, prefix: String, uri: String) -> String {
-        if text.contains("xmlns:\(prefix)=") { return text }
-        if let range = text.range(of: "<rdf:Description") {
-            var copy = text
-            copy.insert(contentsOf: " xmlns:\(prefix)=\"\(uri)\"", at: range.upperBound)
-            return copy
-        }
-        return text
-    }
-
-    private static func removeAttr(in text: String, key: String) -> String {
-        let pattern = #"\s*"# + NSRegularExpression.escapedPattern(for: key) + #"="[^"]*""#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
-        return regex.stringByReplacingMatches(
-            in: text,
-            range: NSRange(text.startIndex..., in: text),
-            withTemplate: ""
+        let existing = try? String(contentsOf: xmpURL, encoding: .utf8)
+        let xml = XMPSidecarWriter.updatedXML(
+            existingXML: existing,
+            rating: rating,
+            pickLabel: pickVal,
+            label: labelVal
         )
-    }
-
-    private static func replaceOrInsertAttr(in text: String, key: String, value: String) -> String {
-        let pattern = "\(key)=\"[^\"]*\""
-        if let regex = try? NSRegularExpression(pattern: pattern),
-           regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
-            return regex.stringByReplacingMatches(
-                in: text,
-                range: NSRange(text.startIndex..., in: text),
-                withTemplate: "\(key)=\"\(value)\""
-            )
-        }
-        if let range = text.range(of: "<rdf:Description") {
-            var copy = text
-            copy.insert(contentsOf: " \(key)=\"\(value)\"", at: range.upperBound)
-            return copy
-        }
-        return text
+        try xml.write(to: xmpURL, atomically: true, encoding: .utf8)
     }
 }
 
@@ -1942,15 +1878,33 @@ final class DuckDevelopModel {
         let compIndex: UInt32
     }
 
+    struct SamPromptPin: Identifiable, Hashable, Sendable {
+        let id: UUID
+        let x: Float
+        let y: Float
+        let positive: Bool
+
+        init(id: UUID = UUID(), x: Float, y: Float, positive: Bool) {
+            self.id = id
+            self.x = x
+            self.y = y
+            self.positive = positive
+        }
+
+        var ffiPoint: SamPromptPoint {
+            SamPromptPoint(x: x, y: y, positive: positive)
+        }
+    }
+
     var isObjectSelectActive = false
     var isEncodingSAM = false
-    var samPromptPoints: [SamPromptPoint] = []
+    var samPromptPoints: [SamPromptPin] = []
     var samPreviewMask: MaskBuffer? = nil
     var samPreviewImage: NSImage? = nil
     var editingSamTarget: MaskComponentKey? = nil
     var samAddToMaskIndex: UInt32? = nil
     var samAddOp: String = "Add"
-    var samPointsByComponent: [MaskComponentKey: [SamPromptPoint]] = [:]
+    var samPointsByComponent: [MaskComponentKey: [SamPromptPin]] = [:]
     var portraitPartsByComponent: [MaskComponentKey: PortraitPartSelection] = [:]
     var refineParamsByComponent: [MaskComponentKey: (expand: Float, feather: Float, guided: Bool)] = [:]
     private var baseBitmapByComponent: [MaskComponentKey: MaskBuffer] = [:]
@@ -2101,9 +2055,14 @@ final class DuckDevelopModel {
     func addSamPromptPoint(viewU: CGFloat, viewV: CGFloat, positive: Bool) {
         guard isObjectSelectActive, !isEncodingSAM else { return }
         let imgPt = maskViewToImage(u: Float(viewU), v: Float(viewV))
-        let pt = SamPromptPoint(x: imgPt.x, y: imgPt.y, positive: positive)
+        let pt = SamPromptPin(x: imgPt.x, y: imgPt.y, positive: positive)
         samPromptPoints.append(pt)
         rerunSamPrediction()
+    }
+
+    func removeSamPromptPoint(id: UUID) {
+        guard let index = samPromptPoints.firstIndex(where: { $0.id == id }) else { return }
+        removeSamPromptPoint(at: index)
     }
 
     func removeSamPromptPoint(at index: Int) {
@@ -2147,10 +2106,11 @@ final class DuckDevelopModel {
                     )
                     mask = MaskBuffer(width: UInt32(res.width), height: UInt32(res.height), coverage: res.coverage)
                 } else if let decURL {
+                    let ffiPoints = pts.map(\.ffiPoint)
                     mask = try await Task.detached(priority: .userInitiated) {
                         try samPredictMask(
                             decoderPath: decURL.path,
-                            points: pts,
+                            points: ffiPoints,
                             guidedRefine: guided
                         )
                     }.value
@@ -7438,9 +7398,10 @@ final class DuckDevelopModel {
         let destDir = url.deletingLastPathComponent()
         try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
 
-        // Write to a temporary file first, verify non-empty output, then atomically replace `url`
-        let tmpURL = fm.temporaryDirectory
-            .appendingPathComponent("dd-write-\(UUID().uuidString).\(format.fileExtension)")
+        // Write to a sibling temporary file first so final replacement is an atomic
+        // same-volume rename even on external or network volumes.
+        let tmpURL = destDir
+            .appendingPathComponent(".dd-export-\(UUID().uuidString).\(format.fileExtension)")
         defer { try? fm.removeItem(at: tmpURL) }
 
         guard let dest = CGImageDestinationCreateWithURL(tmpURL as CFURL, utType.identifier as CFString, 1, nil) else {
@@ -7871,6 +7832,10 @@ final class DuckDevelopModel {
 
         let maxWorkers = Self.recommendedBatchExportConcurrency
         let total = sources.count
+        let outputFileNames = BatchExportNaming.uniqueFileNames(
+            baseNames: sources.map(\.baseName),
+            fileExtension: format.fileExtension
+        )
 
         return await withTaskGroup(of: Bool.self) { group in
             var nextIndex = 0
@@ -7880,14 +7845,16 @@ final class DuckDevelopModel {
 
             func launchNext() {
                 while inFlight < maxWorkers && nextIndex < total {
-                    let src = sources[nextIndex]
+                    let idx = nextIndex
+                    let src = sources[idx]
+                    let fileName = outputFileNames[idx]
                     nextIndex += 1
                     inFlight += 1
                     group.addTask {
                         guard let photoURL = src.activeURL else { return false }
                         let sidecar = src.recipeSidecarURL
                         let recipePath = sidecar.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0.path : nil }
-                        let destURL = outDir.appendingPathComponent("\(src.baseName).\(format.fileExtension)")
+                        let destURL = outDir.appendingPathComponent(fileName)
                         let isRAW = (src.active == .raw && src.rawURL != nil)
                         do {
                             try await exportSingleWithSidecarFX(
