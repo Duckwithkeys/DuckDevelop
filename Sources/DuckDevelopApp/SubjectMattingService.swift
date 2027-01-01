@@ -1570,21 +1570,28 @@ enum HairEdgeGuidedRefiner {
                                           let iiPtr = iiBuf.baseAddress,
                                           let ipPtr = ipBuf.baseAddress,
                                           let ePtr = eBuf.baseAddress else { return }
+                                    nonisolated(unsafe) let rSafe = rPtr
+                                    nonisolated(unsafe) let aSafe = aPtr
+                                    nonisolated(unsafe) let gSafe = gPtr
+                                    nonisolated(unsafe) let pSafe = pPtr
+                                    nonisolated(unsafe) let iiSafe = iiPtr
+                                    nonisolated(unsafe) let ipSafe = ipPtr
+                                    nonisolated(unsafe) let eSafe = ePtr
                                     DispatchQueue.concurrentPerform(iterations: h) { cy in
                                         let cRow = cy * w
                                         let fRow = (y0 + cy) * fullW + x0
                                         for cx in 0..<w {
                                             let ci = cRow + cx
                                             let o = ci * 4
-                                            let gv = (0.2126 * Float(rPtr[o]) + 0.7152 * Float(rPtr[o + 1]) + 0.0722 * Float(rPtr[o + 2])) * inv255
-                                            let av = aPtr[fRow + cx]
+                                            let gv = (0.2126 * Float(rSafe[o]) + 0.7152 * Float(rSafe[o + 1]) + 0.0722 * Float(rSafe[o + 2])) * inv255
+                                            let av = aSafe[fRow + cx]
                                             let pv = Float(av) * inv255
-                                            gPtr[ci] = gv
-                                            pPtr[ci] = pv
-                                            iiPtr[ci] = gv * gv
-                                            ipPtr[ci] = gv * pv
+                                            gSafe[ci] = gv
+                                            pSafe[ci] = pv
+                                            iiSafe[ci] = gv * gv
+                                            ipSafe[ci] = gv * pv
                                             if av > 2 && av < 253 {
-                                                ePtr[ci] = 1.0
+                                                eSafe[ci] = 1.0
                                             }
                                         }
                                     }
@@ -1618,17 +1625,23 @@ enum HairEdgeGuidedRefiner {
                                 guard let mi = miBuf.baseAddress, let mp = mpBuf.baseAddress,
                                       let ci = ciBuf.baseAddress, let cip = cipBuf.baseAddress,
                                       let aOut = aBuf.baseAddress, let bOut = bBuf.baseAddress else { return }
+                                nonisolated(unsafe) let miSafe = mi
+                                nonisolated(unsafe) let mpSafe = mp
+                                nonisolated(unsafe) let ciSafe = ci
+                                nonisolated(unsafe) let cipSafe = cip
+                                nonisolated(unsafe) let aSafe = aOut
+                                nonisolated(unsafe) let bSafe = bOut
                                 DispatchQueue.concurrentPerform(iterations: h) { cy in
                                     let row = cy * w
                                     for cx in 0..<w {
                                         let i = row + cx
-                                        let mI = mi[i]
-                                        let mP = mp[i]
-                                        let varI = max(0, ci[i] - mI * mI)
-                                        let covIP = cip[i] - mI * mP
+                                        let mI = miSafe[i]
+                                        let mP = mpSafe[i]
+                                        let varI = max(0, ciSafe[i] - mI * mI)
+                                        let covIP = cipSafe[i] - mI * mP
                                         let av = covIP / (varI + eps)
-                                        aOut[i] = av
-                                        bOut[i] = mP - av * mI
+                                        aSafe[i] = av
+                                        bSafe[i] = mP - av * mI
                                     }
                                 }
                             }
@@ -1657,16 +1670,22 @@ enum HairEdgeGuidedRefiner {
                                       let g = gBuf.baseAddress,
                                       let pv = pBuf.baseAddress,
                                       let eb = ebBuf.baseAddress else { return }
+                                nonisolated(unsafe) let oSafe = oPtr
+                                nonisolated(unsafe) let maSafe = ma
+                                nonisolated(unsafe) let mbSafe = mb
+                                nonisolated(unsafe) let gSafe = g
+                                nonisolated(unsafe) let pvSafe = pv
+                                nonisolated(unsafe) let ebSafe = eb
                                 DispatchQueue.concurrentPerform(iterations: h) { cy in
                                     let cRow = cy * w
                                     let fRow = (y0 + cy) * fullW + x0
                                     for cx in 0..<w {
                                         let ci = cRow + cx
-                                        let band = min(1.0, eb[ci] * 3.0)
+                                        let band = min(1.0, ebSafe[ci] * 3.0)
                                         if band <= 0.001 { continue }
-                                        let q = min(1.0, max(0.0, ma[ci] * g[ci] + mb[ci]))
-                                        let blended = pv[ci] * (1.0 - band) + q * band
-                                        oPtr[fRow + cx] = UInt8((blended * 255.0).rounded())
+                                        let q = min(1.0, max(0.0, maSafe[ci] * gSafe[ci] + mbSafe[ci]))
+                                        let blended = pvSafe[ci] * (1.0 - band) + q * band
+                                        oSafe[fRow + cx] = UInt8((blended * 255.0).rounded())
                                     }
                                 }
                             }

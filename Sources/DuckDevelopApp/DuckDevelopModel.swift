@@ -2669,18 +2669,21 @@ final class DuckDevelopModel {
                 guard let sPtr = src.baseAddress, let dPtr = dst.baseAddress else { return }
                 alphaLUT.withUnsafeBufferPointer { lutBuf in
                     guard let lut = lutBuf.baseAddress else { return }
+                    nonisolated(unsafe) let sSafe = sPtr
+                    nonisolated(unsafe) let dSafe = dPtr
+                    nonisolated(unsafe) let lutSafe = lut
                     DispatchQueue.concurrentPerform(iterations: height) { y in
                         let row = y * width
                         for x in 0..<width {
                             let i = row + x
-                            let rawA = Int(sPtr[i])
+                            let rawA = Int(sSafe[i])
                             guard rawA > 0 else { continue }
-                            let a = lut[rawA]
+                            let a = lutSafe[rawA]
                             let o = i * 4
-                            dPtr[o] = UInt8(a)
-                            dPtr[o + 1] = UInt8((28 * a) / 255)
-                            dPtr[o + 2] = UInt8((28 * a) / 255)
-                            dPtr[o + 3] = UInt8(a)
+                            dSafe[o] = UInt8(a)
+                            dSafe[o + 1] = UInt8((28 * a) / 255)
+                            dSafe[o + 2] = UInt8((28 * a) / 255)
+                            dSafe[o + 3] = UInt8(a)
                         }
                     }
                 }
@@ -2778,8 +2781,8 @@ final class DuckDevelopModel {
     private var latestFrameRGBA: Data?
     private var latestFrameWidth: UInt32 = 0
     private var latestFrameHeight: UInt32 = 0
-    nonisolated(unsafe) private var downloadPollTimer: Timer?
-    nonisolated(unsafe) private var duckSortObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var downloadPollTimer: Timer?
+    @ObservationIgnored nonisolated(unsafe) private var duckSortObserver: NSObjectProtocol?
     @ObservationIgnored nonisolated(unsafe) private var duckSortExportObserver: NSObjectProtocol?
     var duckSortExportStatus: DuckSortExportStatus?
     var isCancellingDuckSortExport: Bool = false
@@ -6057,18 +6060,21 @@ final class DuckDevelopModel {
                 rgba.withUnsafeMutableBufferPointer { dstBuf in
                     alphaLUT.withUnsafeBufferPointer { lutBuf in
                         guard let dPtr = dstBuf.baseAddress, let lut = lutBuf.baseAddress else { return }
+                        nonisolated(unsafe) let sSafe = ptr
+                        nonisolated(unsafe) let dSafe = dPtr
+                        nonisolated(unsafe) let lutSafe = lut
                         DispatchQueue.concurrentPerform(iterations: height) { y in
                             let row = y * width
                             for x in 0..<width {
                                 let i = row + x
-                                let rawA = Int(ptr[i])
+                                let rawA = Int(sSafe[i])
                                 guard rawA > 0 else { continue }
-                                let a = lut[rawA]
+                                let a = lutSafe[rawA]
                                 let o = i * 4
-                                dPtr[o] = UInt8(a)
-                                dPtr[o + 1] = UInt8((a * 28) / 255)
-                                dPtr[o + 2] = UInt8((a * 28) / 255)
-                                dPtr[o + 3] = UInt8(a)
+                                dSafe[o] = UInt8(a)
+                                dSafe[o + 1] = UInt8((a * 28) / 255)
+                                dSafe[o + 2] = UInt8((a * 28) / 255)
+                                dSafe[o + 3] = UInt8(a)
                             }
                         }
                     }
@@ -7084,7 +7090,7 @@ final class DuckDevelopModel {
         let sdrMode = UInt8(clamping: sdrRenditionMode)
         isExporting = true
         statusBanner = "Exporting \(dest.lastPathComponent)..."
-        Task.detached(priority: .userInitiated) {
+        Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let snap = try editor.snapshot(key: key)
                 let needsPostPass = format == .heif
@@ -7317,7 +7323,7 @@ final class DuckDevelopModel {
                         width: workW,
                         height: workH,
                         mode: superRes
-                    ) { done, total in
+                    ) { [weak self] done, total in
                         Task { @MainActor [weak self] in
                             self?.statusBanner = "Upscaling \(superRes.rawValue) with 2× SPAN (pass \(done)/\(total))..."
                         }

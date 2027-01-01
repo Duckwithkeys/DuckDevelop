@@ -746,12 +746,9 @@ struct DuckDevelopView: View {
         let group = DispatchGroup()
         for provider in matching {
             group.enter()
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
                 defer { group.leave() }
-                if let data = item as? Data,
-                   let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    collector.append(url)
-                } else if let url = item as? URL {
+                if let url {
                     collector.append(url)
                 }
             }
