@@ -243,14 +243,17 @@ struct MetalPreviewView: NSViewRepresentable {
         private var regionTexture: MTLTexture?
         private var regionTexWidth = 0
         private var regionTexHeight = 0
+        private var regionTexturePool: [(w: Int, h: Int, tex: MTLTexture)] = []
 
         private var maskTexture: MTLTexture?
         private var maskTexWidth = 0
         private var maskTexHeight = 0
+        private var maskTexturePool: [(w: Int, h: Int, tex: MTLTexture)] = []
 
         private var beforeTexture: MTLTexture?
         private var beforeTexWidth = 0
         private var beforeTexHeight = 0
+        private var beforeTexturePool: [(w: Int, h: Int, tex: MTLTexture)] = []
 
         private var lutTexture: MTLTexture?
         private var dummyLutTexture: MTLTexture?
@@ -345,25 +348,58 @@ struct MetalPreviewView: NSViewRepresentable {
             }
         }
 
-        private func upload(buffer: PreviewPixelBuffer, into texture: inout MTLTexture?, width: inout Int, height: inout Int) {
-            guard let device, buffer.width > 0, buffer.height > 0,
-                  buffer.rgba.count >= buffer.width * buffer.height * 4 else { return }
+        /// Acquires a rotating texture from a 2-slot-per-resolution pool so consecutive
+        /// uploads never overwrite a texture the GPU may still be sampling from an in-flight
+        /// command buffer.
+        private func acquireRotatingTexture(
+            from pool: inout [(w: Int, h: Int, tex: MTLTexture)],
+            width: Int,
+            height: Int,
+            pixelFormat: MTLPixelFormat,
+            maxEntries: Int = 4
+        ) -> MTLTexture? {
+            guard let device, width > 0, height > 0 else { return nil }
+            let matchingIndices = pool.indices.filter {
+                pool[$0].w == width && pool[$0].h == height
+            }
+            if matchingIndices.count >= 2, let lruIdx = matchingIndices.first {
+                let entry = pool.remove(at: lruIdx)
+                pool.append(entry)
+                return entry.tex
+            }
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: pixelFormat,
+                width: width,
+                height: height,
+                mipmapped: false
+            )
+            desc.usage = [.shaderRead]
+            guard let newTex = device.makeTexture(descriptor: desc) else { return nil }
+            if pool.count >= maxEntries {
+                pool.removeFirst()
+            }
+            pool.append((width, height, newTex))
+            return newTex
+        }
 
-            if texture == nil || width != buffer.width || height != buffer.height {
-                let desc = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .rgba8Unorm,
+        private func uploadRGBA(
+            buffer: PreviewPixelBuffer,
+            into texture: inout MTLTexture?,
+            pool: inout [(w: Int, h: Int, tex: MTLTexture)],
+            width: inout Int,
+            height: inout Int
+        ) {
+            guard buffer.width > 0, buffer.height > 0,
+                  buffer.rgba.count >= buffer.width * buffer.height * 4,
+                  let tex = acquireRotatingTexture(
+                    from: &pool,
                     width: buffer.width,
                     height: buffer.height,
-                    mipmapped: false
-                )
-                desc.usage = [.shaderRead]
-                guard let newTex = device.makeTexture(descriptor: desc) else { return }
-                texture = newTex
-                width = buffer.width
-                height = buffer.height
-            }
-
-            guard let tex = texture else { return }
+                    pixelFormat: .rgba8Unorm
+                  ) else { return }
+            texture = tex
+            width = buffer.width
+            height = buffer.height
             let region = MTLRegionMake2D(0, 0, buffer.width, buffer.height)
             buffer.rgba.withUnsafeBytes { raw in
                 guard let ptr = raw.baseAddress else { return }
@@ -377,45 +413,23 @@ struct MetalPreviewView: NSViewRepresentable {
         }
 
         func uploadBase(buffer: PreviewPixelBuffer) {
-            guard let device, buffer.width > 0, buffer.height > 0,
-                  buffer.rgba.count >= buffer.width * buffer.height * 4 else { return }
-            // Keep 2 rotating textures per resolution so consecutive async slider frames never
-            // overwrite a texture the GPU may still be sampling from the previous command buffer.
-            let matchingIndices = baseTexturePool.indices.filter {
-                baseTexturePool[$0].w == buffer.width && baseTexturePool[$0].h == buffer.height
-            }
-            let tex: MTLTexture
-            if matchingIndices.count >= 2, let lruIdx = matchingIndices.first {
-                let entry = baseTexturePool.remove(at: lruIdx)
-                baseTexturePool.append(entry)
-                tex = entry.tex
-            } else {
-                let desc = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .rgba8Unorm,
-                    width: buffer.width,
-                    height: buffer.height,
-                    mipmapped: false
-                )
-                desc.usage = [.shaderRead]
-                guard let newTex = device.makeTexture(descriptor: desc) else { return }
-                if baseTexturePool.count >= 4 {
-                    baseTexturePool.removeFirst()
-                }
-                baseTexturePool.append((buffer.width, buffer.height, newTex))
-                tex = newTex
-            }
-            baseTexture = tex
-            baseTexWidth = buffer.width
-            baseTexHeight = buffer.height
-            let region = MTLRegionMake2D(0, 0, buffer.width, buffer.height)
-            buffer.rgba.withUnsafeBytes { raw in
-                guard let ptr = raw.baseAddress else { return }
-                tex.replace(region: region, mipmapLevel: 0, withBytes: ptr, bytesPerRow: buffer.width * 4)
-            }
+            uploadRGBA(
+                buffer: buffer,
+                into: &baseTexture,
+                pool: &baseTexturePool,
+                width: &baseTexWidth,
+                height: &baseTexHeight
+            )
         }
 
         func uploadBefore(buffer: PreviewPixelBuffer) {
-            upload(buffer: buffer, into: &beforeTexture, width: &beforeTexWidth, height: &beforeTexHeight)
+            uploadRGBA(
+                buffer: buffer,
+                into: &beforeTexture,
+                pool: &beforeTexturePool,
+                width: &beforeTexWidth,
+                height: &beforeTexHeight
+            )
         }
 
         @discardableResult
@@ -453,36 +467,36 @@ struct MetalPreviewView: NSViewRepresentable {
         }
 
         func uploadRegion(buffer: PreviewPixelBuffer) {
-            upload(buffer: buffer, into: &regionTexture, width: &regionTexWidth, height: &regionTexHeight)
+            uploadRGBA(
+                buffer: buffer,
+                into: &regionTexture,
+                pool: &regionTexturePool,
+                width: &regionTexWidth,
+                height: &regionTexHeight
+            )
         }
 
         func clearRegion() {
             hasRegion = false
             regionTexture = nil
+            regionTexturePool.removeAll()
             regionTexWidth = 0
             regionTexHeight = 0
             lastRegionRevision = .max
         }
 
         func uploadMask(buffer: MaskOverlayBuffer) {
-            guard let device, buffer.width > 0, buffer.height > 0,
-                  buffer.alpha.count >= buffer.width * buffer.height else { return }
-
-            if maskTexture == nil || maskTexWidth != buffer.width || maskTexHeight != buffer.height {
-                let desc = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .r8Unorm,
+            guard buffer.width > 0, buffer.height > 0,
+                  buffer.alpha.count >= buffer.width * buffer.height,
+                  let tex = acquireRotatingTexture(
+                    from: &maskTexturePool,
                     width: buffer.width,
                     height: buffer.height,
-                    mipmapped: false
-                )
-                desc.usage = [.shaderRead]
-                guard let newTex = device.makeTexture(descriptor: desc) else { return }
-                maskTexture = newTex
-                maskTexWidth = buffer.width
-                maskTexHeight = buffer.height
-            }
-
-            guard let tex = maskTexture else { return }
+                    pixelFormat: .r8Unorm
+                  ) else { return }
+            maskTexture = tex
+            maskTexWidth = buffer.width
+            maskTexHeight = buffer.height
             let region = MTLRegionMake2D(0, 0, buffer.width, buffer.height)
             buffer.alpha.withUnsafeBytes { raw in
                 guard let ptr = raw.baseAddress else { return }
@@ -498,6 +512,7 @@ struct MetalPreviewView: NSViewRepresentable {
         func clearMask() {
             maskStyleCode = 0
             maskTexture = nil
+            maskTexturePool.removeAll()
             maskTexWidth = 0
             maskTexHeight = 0
             lastMaskRevision = .max
