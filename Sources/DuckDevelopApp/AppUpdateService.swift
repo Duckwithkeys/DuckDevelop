@@ -4,7 +4,7 @@
 //
 //  Native zero-dependency update checker backed by GitHub Releases.
 //  Checks https://api.github.com/repos/Duckwithkeys/DuckDevelop/releases/latest,
-//  compares semantic versions, verifies SHA-256 DMG digests when provided, and
+//  compares semantic versions, requires verified SHA-256 DMG digests, and
 //  installs updates in place with automatic relaunch (or opens the DMG).
 //
 
@@ -126,7 +126,7 @@ final class AppUpdateService: ObservableObject {
         }
     }
 
-    /// Downloads the release DMG, verifies its SHA-256 digest (when provided by GitHub),
+    /// Downloads the release DMG, requires a verified SHA-256 digest,
     /// extracts & verifies `DuckDevelop.app`, swaps it in place over the running bundle,
     /// and relaunches automatically. Falls back to opening the DMG if not running from a
     /// writable `.app` bundle.
@@ -140,9 +140,20 @@ final class AppUpdateService: ObservableObject {
             return
         }
 
+        let expectedHex: String
+        do {
+            expectedHex = try AppUpdateHelpers.requireSHA256Hex(fromDigest: asset.digest)
+        } catch {
+            state = .failed(message: error.localizedDescription)
+            return
+        }
+
         state = .downloading(release: release)
 
         let targetAppURL = Bundle.main.bundleURL
+        let expectedBundleID = Bundle.main.bundleIdentifier ?? "com.duckwithkeys.DuckDevelop"
+        let installedVersion = currentVersionString
+        let releaseTag = release.tagName
         let workDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("DuckDevelopUpdate-\(UUID().uuidString)", isDirectory: true)
         let dmgPath = workDir.appendingPathComponent("DuckDevelop.dmg")
@@ -159,15 +170,13 @@ final class AppUpdateService: ObservableObject {
             }
             try FileManager.default.moveItem(at: tempURL, to: dmgPath)
 
-            if let expectedHex = AppUpdateHelpers.expectedSHA256Hex(fromDigest: asset.digest) {
-                let valid = try await Task.detached(priority: .userInitiated) {
-                    try AppUpdateHelpers.verifySHA256(fileURL: dmgPath, expectedHex: expectedHex)
-                }.value
-                guard valid else {
-                    throw NSError(domain: "AppUpdateService", code: -2, userInfo: [
-                        NSLocalizedDescriptionKey: "Downloaded DMG failed SHA-256 verification."
-                    ])
-                }
+            let valid = try await Task.detached(priority: .userInitiated) {
+                try AppUpdateHelpers.verifySHA256(fileURL: dmgPath, expectedHex: expectedHex)
+            }.value
+            guard valid else {
+                throw NSError(domain: "AppUpdateService", code: -2, userInfo: [
+                    NSLocalizedDescriptionKey: "Downloaded DMG failed SHA-256 verification."
+                ])
             }
 
             state = .installing(release: release)
@@ -191,8 +200,16 @@ final class AppUpdateService: ObservableObject {
                     throw CocoaError(.fileNoSuchFile)
                 }
                 try Self.runTool("/usr/bin/ditto", arguments: [mountedApp.path, stagedAppURL.path])
-                _ = try? Self.runTool("/usr/bin/xattr", arguments: ["-cr", stagedAppURL.path])
                 try Self.runTool("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", stagedAppURL.path])
+                let stagedInfoPlistURL = stagedAppURL
+                    .appendingPathComponent("Contents", isDirectory: true)
+                    .appendingPathComponent("Info.plist")
+                try AppUpdateHelpers.validateStagedBundle(
+                    infoPlistURL: stagedInfoPlistURL,
+                    expectedBundleID: expectedBundleID,
+                    currentVersion: installedVersion,
+                    releaseTag: releaseTag
+                )
             }.value
 
             // Spawn a detached helper that waits for this PID to exit, swaps the bundle, and relaunches.
@@ -229,6 +246,9 @@ final class AppUpdateService: ObservableObject {
             try helper.run()
 
             NSApp.terminate(nil)
+        } catch let validationError as AppUpdateValidationError {
+            try? FileManager.default.removeItem(at: workDir)
+            state = .failed(message: validationError.localizedDescription)
         } catch {
             try? FileManager.default.removeItem(at: workDir)
             state = .failed(message: "Could not install \(release.tagName) automatically. Use Download DMG or GitHub Releases instead.")
@@ -238,6 +258,14 @@ final class AppUpdateService: ObservableObject {
     func downloadAndOpenDMG(for release: GitHubRelease) async {
         guard let asset = release.dmgAsset else {
             NSWorkspace.shared.open(release.htmlURL)
+            return
+        }
+
+        let expectedHex: String
+        do {
+            expectedHex = try AppUpdateHelpers.requireSHA256Hex(fromDigest: asset.digest)
+        } catch {
+            state = .failed(message: error.localizedDescription)
             return
         }
 
@@ -257,16 +285,14 @@ final class AppUpdateService: ObservableObject {
                 throw URLError(.badServerResponse)
             }
 
-            if let expectedHex = AppUpdateHelpers.expectedSHA256Hex(fromDigest: asset.digest) {
-                let valid = try await Task.detached(priority: .userInitiated) {
-                    try AppUpdateHelpers.verifySHA256(fileURL: tempURL, expectedHex: expectedHex)
-                }.value
-                guard valid else {
-                    try? FileManager.default.removeItem(at: tempURL)
-                    throw NSError(domain: "AppUpdateService", code: -2, userInfo: [
-                        NSLocalizedDescriptionKey: "Downloaded DMG failed SHA-256 verification."
-                    ])
-                }
+            let valid = try await Task.detached(priority: .userInitiated) {
+                try AppUpdateHelpers.verifySHA256(fileURL: tempURL, expectedHex: expectedHex)
+            }.value
+            guard valid else {
+                try? FileManager.default.removeItem(at: tempURL)
+                throw NSError(domain: "AppUpdateService", code: -2, userInfo: [
+                    NSLocalizedDescriptionKey: "Downloaded DMG failed SHA-256 verification."
+                ])
             }
 
             let fm = FileManager.default

@@ -130,4 +130,107 @@ struct AppUpdateCoreTests {
         #expect(try !AppUpdateHelpers.verifySHA256(fileURL: temp, expectedHex: String(repeating: "0", count: 64)))
         #expect(try !AppUpdateHelpers.verifySHA256(fileURL: temp, expectedHex: "short"))
     }
+
+    @Test("requireSHA256Hex fails closed on missing or malformed digests")
+    func requireSHA256HexFailsClosed() throws {
+        let validUpper = "SHA256:0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+        let hex = try AppUpdateHelpers.requireSHA256Hex(fromDigest: validUpper)
+        #expect(hex == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+        for bad in [nil, "", "   ", "md5:abc", "sha256:1234", "sha256:" + String(repeating: "g", count: 64)] {
+            #expect(throws: AppUpdateValidationError.missingOrMalformedDigest) {
+                _ = try AppUpdateHelpers.requireSHA256Hex(fromDigest: bad)
+            }
+        }
+    }
+
+    @Test("validateStagedBundle checks bundle ID, strictly newer version, and release tag match")
+    func validateStagedBundleChecks() throws {
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dd-staged-plist-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        func writePlist(_ dict: [String: Any], name: String) throws -> URL {
+            let url = temp.appendingPathComponent(name)
+            let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+            try data.write(to: url)
+            return url
+        }
+
+        let validURL = try writePlist([
+            "CFBundleIdentifier": "com.duckwithkeys.DuckDevelop",
+            "CFBundleShortVersionString": "0.4.6",
+        ], name: "Valid.plist")
+        try AppUpdateHelpers.validateStagedBundle(
+            infoPlistURL: validURL,
+            expectedBundleID: "com.duckwithkeys.DuckDevelop",
+            currentVersion: "0.4.5",
+            releaseTag: "v0.4.6"
+        )
+
+        let wrongIDURL = try writePlist([
+            "CFBundleIdentifier": "com.attacker.FakeApp",
+            "CFBundleShortVersionString": "0.4.6",
+        ], name: "WrongID.plist")
+        #expect(throws: AppUpdateValidationError.bundleIdentifierMismatch(
+            expected: "com.duckwithkeys.DuckDevelop",
+            actual: "com.attacker.FakeApp"
+        )) {
+            try AppUpdateHelpers.validateStagedBundle(
+                infoPlistURL: wrongIDURL,
+                expectedBundleID: "com.duckwithkeys.DuckDevelop",
+                currentVersion: "0.4.5",
+                releaseTag: "v0.4.6"
+            )
+        }
+
+        let sameVersionURL = try writePlist([
+            "CFBundleIdentifier": "com.duckwithkeys.DuckDevelop",
+            "CFBundleShortVersionString": "0.4.5",
+        ], name: "SameVersion.plist")
+        #expect(throws: AppUpdateValidationError.versionNotNewer(staged: "0.4.5", current: "0.4.5")) {
+            try AppUpdateHelpers.validateStagedBundle(
+                infoPlistURL: sameVersionURL,
+                expectedBundleID: "com.duckwithkeys.DuckDevelop",
+                currentVersion: "0.4.5",
+                releaseTag: "v0.4.5"
+            )
+        }
+
+        let downgradeURL = try writePlist([
+            "CFBundleIdentifier": "com.duckwithkeys.DuckDevelop",
+            "CFBundleShortVersionString": "0.4.4",
+        ], name: "Downgrade.plist")
+        #expect(throws: AppUpdateValidationError.versionNotNewer(staged: "0.4.4", current: "0.4.5")) {
+            try AppUpdateHelpers.validateStagedBundle(
+                infoPlistURL: downgradeURL,
+                expectedBundleID: "com.duckwithkeys.DuckDevelop",
+                currentVersion: "0.4.5",
+                releaseTag: "v0.4.4"
+            )
+        }
+
+        #expect(throws: AppUpdateValidationError.versionDoesNotMatchReleaseTag(
+            staged: "0.4.6",
+            releaseTag: "v0.4.7"
+        )) {
+            try AppUpdateHelpers.validateStagedBundle(
+                infoPlistURL: validURL,
+                expectedBundleID: "com.duckwithkeys.DuckDevelop",
+                currentVersion: "0.4.5",
+                releaseTag: "v0.4.7"
+            )
+        }
+
+        let missingURL = temp.appendingPathComponent("Missing.plist")
+        #expect(throws: AppUpdateValidationError.unreadableInfoPlist) {
+            try AppUpdateHelpers.validateStagedBundle(
+                infoPlistURL: missingURL,
+                expectedBundleID: "com.duckwithkeys.DuckDevelop",
+                currentVersion: "0.4.5",
+                releaseTag: "v0.4.6"
+            )
+        }
+    }
 }

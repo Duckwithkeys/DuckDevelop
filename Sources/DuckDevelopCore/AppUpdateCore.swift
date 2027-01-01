@@ -109,6 +109,38 @@ public struct GitHubRelease: Decodable, Equatable, Sendable {
     }
 }
 
+public enum AppUpdateValidationError: Error, LocalizedError, Equatable, Sendable {
+    case missingOrMalformedDigest
+    case unreadableInfoPlist
+    case missingBundleIdentifier
+    case bundleIdentifierMismatch(expected: String, actual: String)
+    case missingOrInvalidStagedVersion(String?)
+    case invalidCurrentVersion(String)
+    case versionNotNewer(staged: String, current: String)
+    case versionDoesNotMatchReleaseTag(staged: String, releaseTag: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .missingOrMalformedDigest:
+            return "This release is missing a valid SHA-256 digest. Please verify and download it manually from GitHub Releases."
+        case .unreadableInfoPlist:
+            return "The downloaded update bundle is missing a readable Info.plist."
+        case .missingBundleIdentifier:
+            return "The downloaded update bundle is missing CFBundleIdentifier."
+        case .bundleIdentifierMismatch(let expected, let actual):
+            return "Update bundle identifier mismatch (expected \(expected), got \(actual))."
+        case .missingOrInvalidStagedVersion(let raw):
+            return "The downloaded update has an invalid version (\(raw ?? "missing"))."
+        case .invalidCurrentVersion(let raw):
+            return "Could not parse installed app version (\(raw))."
+        case .versionNotNewer(let staged, let current):
+            return "Update version \(staged) is not newer than installed version \(current)."
+        case .versionDoesNotMatchReleaseTag(let staged, let releaseTag):
+            return "Update version \(staged) does not match release tag \(releaseTag)."
+        }
+    }
+}
+
 public enum AppUpdateHelpers {
     public static func isNewer(releaseTag: String, than installedVersion: String) -> Bool {
         guard let latest = AppVersion(releaseTag),
@@ -153,6 +185,63 @@ public enum AppUpdateHelpers {
             return nil
         }
         return hex
+    }
+
+    /// Fails closed when a release asset digest is missing or malformed.
+    public static func requireSHA256Hex(fromDigest digest: String?) throws -> String {
+        guard let hex = expectedSHA256Hex(fromDigest: digest) else {
+            throw AppUpdateValidationError.missingOrMalformedDigest
+        }
+        return hex
+    }
+
+    /// Validates a staged `.app` bundle's `Contents/Info.plist` before swapping it into place.
+    /// Rejects bundle ID mismatches, downgrades/same-version installs, and tag-vs-plist mismatches.
+    public static func validateStagedBundle(
+        infoPlistURL: URL,
+        expectedBundleID: String,
+        currentVersion: String,
+        releaseTag: String
+    ) throws {
+        let data: Data
+        let plistObject: Any
+        do {
+            data = try Data(contentsOf: infoPlistURL)
+            plistObject = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+        } catch {
+            throw AppUpdateValidationError.unreadableInfoPlist
+        }
+        guard let plist = plistObject as? [String: Any] else {
+            throw AppUpdateValidationError.unreadableInfoPlist
+        }
+
+        guard let actualBundleID = plist["CFBundleIdentifier"] as? String, !actualBundleID.isEmpty else {
+            throw AppUpdateValidationError.missingBundleIdentifier
+        }
+        guard actualBundleID == expectedBundleID else {
+            throw AppUpdateValidationError.bundleIdentifierMismatch(expected: expectedBundleID, actual: actualBundleID)
+        }
+
+        let rawStagedVersion = plist["CFBundleShortVersionString"] as? String
+        guard let stagedVersionString = rawStagedVersion,
+              let stagedVersion = AppVersion(stagedVersionString) else {
+            throw AppUpdateValidationError.missingOrInvalidStagedVersion(rawStagedVersion)
+        }
+        guard let installedVersion = AppVersion(currentVersion) else {
+            throw AppUpdateValidationError.invalidCurrentVersion(currentVersion)
+        }
+        guard stagedVersion > installedVersion else {
+            throw AppUpdateValidationError.versionNotNewer(
+                staged: stagedVersion.description,
+                current: installedVersion.description
+            )
+        }
+        if let tagVersion = AppVersion(releaseTag), stagedVersion != tagVersion {
+            throw AppUpdateValidationError.versionDoesNotMatchReleaseTag(
+                staged: stagedVersion.description,
+                releaseTag: releaseTag
+            )
+        }
     }
 
     /// Streams `fileURL` in 1 MiB chunks through CryptoKit SHA-256 and compares to `expectedHex`.
