@@ -43,12 +43,13 @@ When both apps are open, edits and navigation sync instantly over macOS distribu
 - **DuckDevelop → DuckSort (`com.ducksort.duckdevelop.edited`)** — Updates DuckSort's edited indicator badge the moment a `.duckdevelop` recipe is saved or reset.
 - **DuckDevelop → DuckSort (`com.ducksort.duckdevelop.xmpUpdated`)** — Syncs star ratings and Pick/Reject flags immediately when changed in DuckDevelop.
 - **DuckDevelop → DuckSort (`com.ducksort.duckdevelop.reveal`)** — Pressing **`G`** / **`⇧⌘R`** (or clicking the **DuckSort** toolbar button) brings DuckSort forward and reveals the current photo.
+- **DuckDevelop Export Worker → DuckDevelop UI (`com.duckdevelop.exportStatusChanged`)** — Streams live export progress and cancellation updates whenever DuckSort triggers a companion export.
 
-### 3. CLI & Headless Companion Exports
+### 3. CLI & Companion Exports
 DuckSort can also launch DuckDevelop via CLI arguments:
 
 - `--photo=<path>` / `--photos-file=<list.txt>` — Opens one photo or a list of photos straight into the editor.
-- `--export-job=<manifest.json>` — Runs headless without opening a GUI window so DuckSort's Export Rules render full-resolution developed copies (**JPEG**, **HEIF/HEIC**, **16-bit TIFF**, **JPEG XL**) with both `.duckdevelop` and `.duckdevelop-fx` applied and EXIF/XMP metadata preserved. Jobs are deduplicated by `(source, recipe, format, quality)` so a photo routed to multiple People folders is rendered **once** and fanned out atomically across `2–4` concurrent workers.
+- `--export-job=<manifest.json>` — Renders full-resolution developed copies (**JPEG**, **HEIF/HEIC**, **16-bit TIFF**, **JPEG XL** with ISO/IEC 18181-2 EXIF/XMP preservation) through the Metal GPU export pipeline with both `.duckdevelop` and `.duckdevelop-fx` applied. Automatically opens or surfaces a **live Liquid Glass export progress card** (or compact persistent banner when a photo is open) showing photo count, percentage, current filename, elapsed time, ETA, and a **Cancel** button (`SIGTERM`), while writing atomic progress to `~/Library/Application Support/DuckDevelop/active-export.json` and emitting per-photo NDJSON to `stdout` (set `DUCKDEVELOP_NO_AUTO_GUI=1` to keep runs strictly headless). Jobs are deduplicated by `(source, recipe, format, quality)` so a photo routed to multiple People folders is rendered **once** and fanned out atomically across `2–4` concurrent workers.
 
 ---
 
@@ -79,14 +80,14 @@ DuckSort can also launch DuckDevelop via CLI arguments:
 
 ### Under the Hood
 - **Native macOS 27 UI, Zero `egui`** — Every control, floating Inspector dock, modal sheet, and toolbar pill is native SwiftUI + Liquid Glass backed by `@Observable` for fine-grained per-property updates, while heavy image processing stays in Rust + Metal.
-- **Zero-CPU Metal Shaders** — Shadow/Highlight clipping overlays (`J`) and Ruby/Green/White/B&W mask overlays (`r8Unorm` 1-byte/px textures) composite directly inside the Metal fragment shader with zero CPU readback.
+- **Zero-CPU Metal Shaders & Texture Pooling** — Shadow/Highlight clipping overlays (`J`), Ruby/Green/White/B&W mask overlays (`r8Unorm` 1-byte/px textures), `.cube` 3D LUT sampling, and Before/After split compositing all run directly inside `MetalCanvasShader` with rotating 2-slot Metal texture pools and zero CPU readback.
 - **Hardware-Aware Two-Tier AI Matting** — Automatically profiles Apple Silicon unified memory and Metal working set at runtime (`SubjectMattingProvider`):
   - **Pro High-Res Hair (2048² MLX):** `BiRefNet_HR-matting-fp16` on 32 GB+ Macs (steps down gracefully if memory is tight).
   - **Standard Hair & Subject (1024² Core AI):** `cutout-birefnet-float16.aimodel` (~3.5 GB peak GPU) for 8–24 GB Macs.
   - **Zero-Download Fallback:** Built-in Apple Vision foreground segmentation while offline or before first download.
-  - All AI weights download on demand with SHA-256 verification to `~/Library/Application Support/DuckDevelop/Models/` and unload automatically after idle timeout so unified memory returns to RAW editing.
-- **Fast Large-Shoot Opening** — `CatalogDirectoryIndexer` pairs `RAW + JPEG/HEIC/HIF` companions and detects sidecars in a single $O(N)$ pass, hydrating off-screen XMP metadata asynchronously while decoding filmstrip thumbnails center-out into a bounded `NSCache`.
-- **Exact 1:1 Preview & Export Parity** — Both the interactive Metal canvas and final exports run through the exact same `rawmakase` pipeline and `.duckdevelop-fx` chain in memory without temp-TIFF disk round-trips.
+  - All AI weights download on demand with pinned commit SHAs and SHA-256 verification to `~/Library/Application Support/DuckDevelop/Models/` and unload automatically after idle timeout so unified memory returns to RAW editing.
+- **Fast Large-Shoot Opening** — `CatalogDirectoryIndexer` pairs `RAW + JPEG/HEIC/HIF` companions and detects sidecars in a single $O(N)$ pass, hydrating off-screen XMP metadata asynchronously while decoding filmstrip thumbnails center-out into a bounded `NSCache` (with automatic RAW embedded-preview fallback for 10-bit Fujifilm `.HIF` files).
+- **Exact 1:1 Preview & Metal GPU Export Parity** — Both the interactive Metal canvas and final exports (including 40+ MP HEIF, JPEG XL, and `.duckdevelop-fx` renders via RAWmakase's banded Metal GPU export pipeline) run in memory without temp-TIFF disk round-trips.
 
 ---
 
@@ -95,37 +96,38 @@ DuckSort can also launch DuckDevelop via CLI arguments:
 ### Color, Tone & Grading
 - **White Balance** — `As Shot`, `Auto`, presets, gradient Temp/Tint tracks, and **WB Eyedropper (`W`)**.
 - **Tone & Auto Enhance** — One-click **Auto Tone** in both the Inspector header and the Tone card (persists its active state across photo, `RAW`/`JPEG`, and tab switches), **HDR** toggle, Exposure, Contrast, Highlights, Shadows, Whites, and Blacks.
-- **Presence, Curve, Refine & Levels** — Texture, Clarity, Dehaze, Vibrance, Saturation; interactive Point Tone Curve with presets and Targeted Adjustment Tool (TAT); Refine Saturation + 4-band Parametric Tone; Levels (Black Point, Midtone, White Point).
-- **Color Mixer & Color Grading** — 8-channel HSL / Color / B&W Gray Mix with TAT, **Point Color** eyedropper swatches, 3-Way + Global interactive Color Grading wheels with Blending/Balance, Camera Calibration, **`.cube` 3D LUTs** (direct RGBA Core Image path), and 28 built-in + XMP Presets & Camera Profiles.
-- **Precision Darkroom Sliders** — Color-neutral silver tracks across every tab and sheet, **click-to-type** exact numeric readouts, **Shift-drag** fine mode (0.2× sensitivity), double-click to reset, and per-section on/off switches + `↺` section resets.
+- **Presence, Curve, Refine & Levels** — Texture, Clarity, Dehaze, Vibrance, Saturation; interactive Point Tone Curve with live Luminance + RGB histogram backdrop, tonal zone readout, labeled preset picker, and Targeted Adjustment Tool (TAT); Refine Saturation + 4-band Parametric Tone; Levels (Black Point, Midtone, White Point).
+- **Color Mixer & Color Grading** — 8-channel HSL / Color / B&W Gray Mix with TAT, **Point Color** eyedropper swatches, 3-Way + Global interactive Color Grading wheels with Blending/Balance, Camera Calibration, **`.cube` 3D LUTs** (direct GPU sampling in `MetalCanvasShader` with a zero-allocation cached parser + **Export Active Grade as `.cube` 3D LUT** in `17³` / `33³` / `65³`), and 28 built-in + XMP Presets & Camera Profiles.
+- **Precision Darkroom Sliders** — Color-neutral silver tracks across every tab and sheet with **magnetic neutral detents** (bypassed while holding `Shift`), **click-to-type** exact numeric readouts, **Shift-drag** fine mode (0.2× sensitivity), double-click to reset, and non-destructive per-section on/off switches + `↺` section resets.
 
 ### Detail, Optics & Denoise
 - **Sharpening & Noise Reduction** — Amount, Radius, Detail, Masking; Luminance & Color Noise Reduction.
-- **AI Denoise** — RAW sensor AI Denoise and **NIND UTNet** JPEG/HEIF AI Denoise.
+- **AI Denoise & Non-Destructive AI Upscale** — RAW sensor AI Denoise, **NIND UTNet** JPEG/HEIF AI Denoise (CoreML accelerated), and non-destructive **2× AI Upscale (`spanx2_ch48`)** right in the Detail panel.
 - **Optics & Effects** — Lens Corrections (with downloadable Lensfun DB), Distortion, Defringe (purple/green amount + thresholds), Vignetting, Transform, Post-Crop Vignette, and Film Grain.
 
 ### Hair-Preserving AI Masking & Local Adjustments
 - **AI Masks** — **Subject** & **Background** (Core AI / MLX hair-preserving soft alpha matte + 4096px hair-crown refinement & Guided Filter edge snap), **Sky**, **Object Click-to-Select** (macOS 27 Core AI **SAM 2.1** with BiRefNet edge fusion), **Portrait Parts** (Hair, Face Skin, Body Skin, Clothes, Accessories), and **Depth Range** (live depth-band preview).
 - **Manual & Range Masks** — Paint/Erase **Brush** (live cursor, `[`/`]` resize, `⌥` invert, Auto-Mask, Flow/Density), **Linear** & **Radial** gradients, **Color Range**, and **Luminance Range**.
-- **Multi-Component Layer Tree** — Combine unlimited `+ Add` / `− Subtract` / `∩ Intersect` components per mask with grouped Light / Color / Detail local adjustments, Refine Edges (Expand/Contract, Feather, Guided Filter), and Ruby/Green/White/B&W GPU overlays (`O`).
+- **Multi-Component Layer Tree** — Combine unlimited `+ Add` / `− Subtract` / `∩ Intersect` components per mask with grouped Light / Color / Detail local adjustments, **Per-Mask Point Tone Curves & 4-Way Color Grading**, Refine Edges (Expand/Contract, Feather, Guided Filter), and Ruby/Green/White/B&W GPU overlays (`O`).
 
 ### 3D Depth Studio
-- Powered by on-demand **Depth Anything V2** + multi-core Rayon rendering:
+- Powered by on-demand **Depth Anything V2** + multi-core Rayon rendering (recomputed at full resolution on export and invalidated automatically on crop/rotate/geometry edits):
   - **Background Blur (Lens Blur)** with click-to-focus picker, focal range, and bokeh glow.
   - **3D Light (Relight)** with draggable sun pin and Warm Sun / Studio / Cool Moon presets.
   - **Atmospheric Fog** with Morning Mist / Soft Haze / Golden Hour presets and ground-hug falloff.
 
 ### Repair, Retouching, Crop & Merges
-- **Clean Up & Clone** — macOS 27 Core AI **Big-LaMa** object/blemish removal (`Paint`/`Erase` + `⌥` invert) and aligned **Clone Stamp** (`⌥`-click source picker with live sampled brush preview).
+- **Clean Up & Clone** — macOS 27 Core AI **Big-LaMa** object/blemish removal (`Paint`/`Erase` + `⌥` invert) and aligned **Clone Stamp** (`⌥`-click source picker with live sampled brush preview), both persisted non-destructively in `.duckdevelop-fx` across photo switches and replayed identically on direct, batch, and DuckSort exports.
 - **Skin Smooth** — Frequency-separated skin smoothing brush with Smoothness, Keep Pores, Show Area, and Compare toggles.
 - **Crop & Perspective** — Locked aspect ratios, visual Straighten ruler + Auto Straighten, Rotate/Flip, **Guided Perspective Upright** (draw 2–4 vertical/horizontal guides), and 7 composition overlays.
 - **HDR & Panorama Merges** — Merge bracketed RAWs to 32-bit linear HDR DNG (alignment + deghosting) or stitch RAW panoramas (Auto/Spherical/Cylindrical/Perspective).
 
-### Workspace & Export
+### Workspace, Export & Updates
 - **Connected Darkroom UI** — Seamless `#18181A` window chrome, floating right Inspector dock with integrated 6-tab bar (`Edits`, `Crop`, `Masks`, `Depth`, `Repair`, `History`), Solo Mode, Modified-Only filter, Copy/Paste adjustments, and a `1260×740` minimum window size so toolbar controls never collapse.
 - **Histogram & Clipping HUD** — Live RGB/Luminance Histogram with labeled **Shadows** and **Highlights** GPU clipping reveal pills (`J`) and header-only EXIF readout.
 - **Filmstrip & Companion Switching** — `58×58` Liquid Glass filmstrip with `RAW`/`JPEG` badges, star/flag/edited badges, filter menu, hide toggle (`F`), and a dedicated top-left `RAW | JPEG` Liquid Glass toolbar pill.
-- **Multi-Format Export** — Redesigned Export sheet & Settings Export tab with live resolution/megapixel preview, **JPEG**, **HEIF (`.heic`)**, **16-bit TIFF**, and native Rust **JPEG XL (`.jxl`)**, plus **2× / 4× SPAN Super Resolution** and zero-download **Sky & Gradient Debanding**.
+- **Multi-Format Metal GPU Export** — Redesigned Export sheet & Settings Export tab with live resolution/megapixel preview, **JPEG**, **HEIF (`.heic`)**, **16-bit TIFF**, and native Rust **JPEG XL (`.jxl`)** (wrapped in an ISO/IEC 18181-2 container preserving EXIF & XMP metadata), **Camera Raw HDR-to-SDR Rendition**, **2× / 4× SPAN Super Resolution**, and zero-download **Sky & Gradient Debanding**.
+- **Built-In GitHub Releases Auto-Updater** — Check for updates from **DuckDevelop → Check for Updates…** or **Settings → Updates** with mandatory SHA-256 DMG digest verification, code-signature & bundle validation, and in-place install with automatic rollback.
 
 ---
 
@@ -201,7 +203,7 @@ Verified working versions:
 | --- | --- | --- |
 | **DuckDevelop** | `0.4.6` | Reads & writes native RAWmakase `Recipe` JSON + `.duckdevelop-fx` |
 | **RAWmakase** | `0.15.0` (tag `v0.15.0` / `b77a5e37b`) | Base `schema: 11` (newest supported: `19+`) |
-| **DuckSort** | `2.1.3` | Companion culling, XMP tagging, live IPC & routed headless export |
+| **DuckSort** | `2.4.2` | Companion culling, XMP tagging, live IPC & routed companion export |
 
 Run `swift test` after any RAWmakase submodule update to verify `RawmakaseRecipeCompatibilityTests` still passes and the saved recipe envelope hasn't changed.
 
