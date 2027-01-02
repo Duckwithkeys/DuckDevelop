@@ -2,6 +2,8 @@
 
 A **Develop-only**, native **macOS 27 SwiftUI + Liquid Glass** RAW photo editor built as a companion to [**DuckSort**](https://github.com/Duckwithkeys/DuckSort), powered by [**RAWmakase**](https://github.com/pch/rawmakase)'s Rust + Metal + ONNX engine (`vendor/rawmakase`) via UniFFI, plus macOS 27 native **Core AI** and **MLX** models.
 
+![DuckDevelop darkroom workspace with Liquid Glass inspector, live RGB histogram, Auto Tone, and bottom filmstrip](docs/screenshots/duckdevelop-edits.webp)
+
 > **v0.4.6 — Sidecar & Export Parity Hardening, Persistent AI Repairs, JXL EXIF/XMP Preservation, Hardened Auto-Updater & Zero Swift 6 Warnings!** Actively evolving — contributions, bug reports, and ideas are very welcome.
 >
 > **100% open source (MIT)** — huge thanks to the [RAWmakase](https://github.com/pch/rawmakase) team and contributors for the fast, cross-platform Rust/Metal developing engine that powers DuckDevelop.
